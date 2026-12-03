@@ -21,9 +21,18 @@ crate-type = ["rlib"]
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2.12", features = ["tray-icon", "macos-private-api", "image-png"] }
+# default-features = false drops Windows (`common-controls-v6`), Linux
+# (`dbus`, `x11`), runtime `dynamic-acl` (capabilities are static), and
+# `compression` (brotli code outweighs the ~150 KB frontend; verified by
+# size benchmark). Tray PNGs are decoded directly with `png` (already in
+# the tree via tray-icon/muda) instead of pulling in `image` + `moxcms`.
+tauri = { version = "2.12", default-features = false, features = [
+    "wry",
+    "tray-icon",
+    "macos-private-api",
+] }
 tauri-plugin-autostart = "2.7"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 dirs = "7.0"
 # Only the features this crate uses directly: Notify (sync), JoinSet (rt),
@@ -31,7 +40,9 @@ dirs = "7.0"
 # (tauri, kube) pull in their own tokio features via Cargo feature unification.
 # process: exec credential plugins and the login shell (k8s/exec_auth.rs).
 tokio = { version = "1.54", features = ["rt", "macros", "time", "sync", "process"] }
-russh = "0.65.2"
+# default-features = false drops `flate2` (SSH zlib compression, unused for
+# tiny metrics commands) while keeping aws-lc-rs and rsa key support.
+russh = { version = "0.65.2", default-features = false, features = ["aws-lc-rs", "rsa"] }
 # `aws-lc-rs` makes kube install aws-lc-rs as rustls' process default before
 # it builds a TLS config. Without it, kube's default `ring` and reqwest's
 # aws-lc-rs leave rustls with two providers and no default, and
@@ -47,10 +58,20 @@ kube = { version = "5.1", default-features = false, features = [
 ] }
 k8s-openapi = { version = "0.29", features = ["v1_34"] }
 http = "1"
-tauri-plugin-clipboard-manager = "2.5"
 tauri-plugin-notification = "2.8"
-tracing = "0.1"
-tracing-subscriber = "0.3"
+# Statically strip debug/trace spans and events in release builds across
+# this crate and all dependencies (hyper, tower, kube, rustls). Dropping
+# `attributes` removes the unused `tracing-attributes` proc-macro.
+tracing = { version = "0.1", default-features = false, features = [
+    "std",
+    "release_max_level_info",
+] }
+# Dropping `ansi` and `tracing-log` removes `nu-ansi-term` and `tracing-log`;
+# launchd logs do not render ANSI escape codes.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Already in the tree via russh/tauri/reqwest; compiles out all transitive
+# `log::*!` calls in release builds (no `log` logger is installed).
+log = { version = "0.4", default-features = false, features = ["release_max_level_off"] }
 thiserror = "2"
 # Direct HTTP client for the Grafana alerts API. 0.13 is the version Tauri
 # 2.12 already links, so the build carries one reqwest. `rustls` uses the
@@ -61,32 +82,61 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # Only for naming `url::ParseError` in GrafanaError; already in the tree
 # via reqwest, so it adds no new crate.
 url = "2.5"
-# OS keychain for the Grafana service-account token (a secret, so it is
-# never written to config.json). keyring 4.2's default `v1` feature
-# initializes the macOS Keychain on the first `Entry::new`.
-keyring = "4.2"
+# Already in the tree via tray-icon and muda; decoding the bundled tray
+# PNGs directly avoids pulling in `image` (and its color-management stack).
+png = "0.18"
+# OS keychain abstraction for the Grafana service-account token (a secret,
+# never written to config.json). Pairing `keyring-core` directly with the
+# macOS store avoids pulling Windows and Linux Secret Service crates into
+# Cargo.lock.
+keyring-core = "1.0"
 # Native file pickers for the kubeconfig and SSH key fields (a webview
 # <input type=file> cannot return a real filesystem path).
-tauri-plugin-dialog = "2.8"
+# default-features = false drops Linux `gtk3`.
+tauri-plugin-dialog = { version = "2.8", default-features = false }
 
-# macOS only. Tauri 2.12 already links objc2-foundation 0.3.2; this
-# direct edge is so the process can call NSProcessInfo. Pin the exact
-# crate already in Cargo.lock: a newer 0.3 would replace the objc2
-# Tauri is built against.
+# macOS only. Tauri 2.12 already links objc2-foundation and objc2-app-kit
+# 0.3.2; these direct edges let the process call NSProcessInfo and
+# NSPasteboard without extra plugins. Pin the exact version already in
+# Cargo.lock so Cargo does not resolve a second objc2 graph.
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", default-features = false, features = ["keychain"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "NSProcessInfo",
     "NSString",
+] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "NSPasteboard",
 ] }
 
 [dev-dependencies]
 tempfile = "3.25"
 proptest = "1"
 
+[profile.release]
+# Optimize aggressively for binary size and strip all debug/unwind metadata.
+# Note: `panic = "abort"` removes ~3 MiB of unwind tables; in release builds
+# any panic aborts immediately rather than unwinding into tokio's `JoinSet`
+# (production code denies `unwrap`, `expect`, and `panic` via clippy).
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
-expect_used = "warn"
+expect_used = "deny"
 panic = "deny"
 panic_in_result_fn = "deny"
 unimplemented = "deny"
@@ -99,5 +149,9 @@ await_holding_lock = "deny"
 large_futures = "deny"
 exit = "deny"
 mem_forget = "deny"
+clone_on_ref_ptr = "warn"
+inefficient_to_string = "warn"
+suboptimal_flops = "warn"
+rc_buffer = "warn"
 module_name_repetitions = "allow"
 similar_names = "allow"

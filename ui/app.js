@@ -66,6 +66,34 @@ const nav = {
 const DEPTH = { home: 0, cluster: 1, settings: 1, add: 2, namespace: 2 };
 const FORM_PAGES = new Set(["add", "settings"]);
 
+/** Whether the tray popover is currently visible; the window starts hidden. */
+let popoverVisible = false;
+/** True when backend events arrived while hidden and need a render on show. */
+let renderDirty = false;
+/** 1Hz live-timestamp interval, active only while the popover is visible. */
+let liveTimer = null;
+/** Last fitted window height sent over IPC to avoid redundant resizes. */
+let lastFittedHeight = null;
+
+function setPopoverVisible(visible) {
+  popoverVisible = visible;
+  els.win.classList.toggle("window-hidden", !visible);
+  if (visible) {
+    if (renderDirty) {
+      renderDirty = false;
+      render();
+    } else {
+      updateLive();
+    }
+    if (liveTimer === null) {
+      liveTimer = setInterval(updateLive, 1000);
+    }
+  } else if (liveTimer !== null) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+}
+
 // ── Rendering ───────────────────────────────────
 
 /**
@@ -75,6 +103,7 @@ const FORM_PAGES = new Set(["add", "settings"]);
  * page's first control.
  */
 function render({ direction = null } = {}) {
+  renderDirty = false;
   validateNav();
   const issues = attention();
   const focus = direction ? null : focusKey(document.activeElement);
@@ -188,7 +217,12 @@ function resize() {
     height = Math.max(height, els.sheet.scrollHeight + 2 * SHEET_MARGIN);
   }
   const fitted = Math.round(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height)));
+  if (fitted === lastFittedHeight) {
+    return;
+  }
+  lastFittedHeight = fitted;
   invoke("resize_window", { width: WIN_WIDTH, height: fitted }).catch((err) => {
+    lastFittedHeight = null;
     console.warn("resize_window failed:", err);
   });
 }
@@ -676,6 +710,13 @@ els.overlay.addEventListener("keydown", (e) => {
 // ── Init ────────────────────────────────────────
 
 async function init() {
+  els.win.classList.add("window-hidden");
+  // Register before any await so a tray click during startup is never missed.
+  window.addEventListener("focus", () => {
+    if (!popoverVisible) {
+      setPopoverVisible(true);
+    }
+  });
   try {
     setConfig(await invoke("get_config"));
   } catch (err) {
@@ -683,18 +724,36 @@ async function init() {
   }
   render();
 
+  await listen("popover-visibility", (event) => {
+    setPopoverVisible(Boolean(event.payload));
+  });
+  if (document.hasFocus() && !popoverVisible) {
+    setPopoverVisible(true);
+  }
   await listen("poll-start", () => {
     state.syncing = true;
-    document.querySelector(".pulse")?.classList.add("busy");
-    updateLive();
+    if (popoverVisible) {
+      document.querySelector(".pulse")?.classList.add("busy");
+      updateLive();
+    } else {
+      renderDirty = true;
+    }
   });
   await listen("metrics-update", (event) => {
     ingestMetrics(event.payload ?? {});
-    render();
+    if (popoverVisible) {
+      render();
+    } else {
+      renderDirty = true;
+    }
   });
   await listen("alerts-update", (event) => {
     ingestAlerts(event.payload ?? null);
-    render();
+    if (popoverVisible) {
+      render();
+    } else {
+      renderDirty = true;
+    }
   });
 
   try {
@@ -710,7 +769,6 @@ async function init() {
     console.error("Failed to load cached results:", err);
   }
   render();
-  setInterval(updateLive, 1000);
 }
 
 init();

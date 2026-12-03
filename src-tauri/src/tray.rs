@@ -9,7 +9,9 @@ use std::time::Instant;
 use objc2_foundation::{NSProcessInfo, NSString};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow};
+use tauri::{
+    App, AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow,
+};
 use tokio::sync::Notify;
 
 /// Skip hide-on-blur for this long after a tray click shows the window.
@@ -41,13 +43,23 @@ struct TrayIcons {
     restart: Image<'static>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum IconDecodeError {
+    #[error("failed to decode tray PNG")]
+    Png(#[from] png::DecodingError),
+    #[error("tray PNG dimensions exceed memory limits")]
+    TooLarge,
+    #[error("unsupported tray PNG color type: {0:?}")]
+    UnsupportedColorType(png::ColorType),
+}
+
 impl TrayIcons {
-    fn decode() -> tauri::Result<Self> {
+    fn decode() -> Result<Self, IconDecodeError> {
         Ok(Self {
-            default: Image::from_bytes(include_bytes!("../icons/tray-default.png"))?,
-            warn: Image::from_bytes(include_bytes!("../icons/tray-warn.png"))?,
-            crit: Image::from_bytes(include_bytes!("../icons/tray-crit.png"))?,
-            restart: Image::from_bytes(include_bytes!("../icons/tray-restart.png"))?,
+            default: decode_png(include_bytes!("../icons/tray-default.png"))?,
+            warn: decode_png(include_bytes!("../icons/tray-warn.png"))?,
+            crit: decode_png(include_bytes!("../icons/tray-crit.png"))?,
+            restart: decode_png(include_bytes!("../icons/tray-restart.png"))?,
         })
     }
 
@@ -61,6 +73,39 @@ impl TrayIcons {
             TrayIconKind::Restart => (&self.restart, false),
         }
     }
+}
+
+/// Decode an embedded PNG into an owned 4-byte-per-pixel RGBA [`Image`] using
+/// `png` directly (already linked by `tray-icon` and `muda`) so the build does
+/// not pull in the full `image` crate and its color-management stack.
+fn decode_png(bytes: &[u8]) -> Result<Image<'static>, IconDecodeError> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info()?;
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or(IconDecodeError::TooLarge)?;
+    let mut buf = vec![0; buf_size];
+    let info = reader.next_frame(&mut buf)?;
+    buf.truncate(info.buffer_size());
+
+    // `EXPAND | STRIP_16 | ALPHA` turns RGB and indexed images into `Rgba`,
+    // but leaves grayscale images as 2-byte `GrayscaleAlpha`. Expand those so
+    // `tauri::image::Image::new_owned` always receives 4-byte RGBA pixels.
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(buf.len() * 2);
+            for &[l, a] in buf.as_chunks::<2>().0 {
+                out.extend_from_slice(&[l, l, l, a]);
+            }
+            out
+        }
+        other => return Err(IconDecodeError::UnsupportedColorType(other)),
+    };
+    Ok(Image::new_owned(rgba, info.width, info.height))
 }
 
 fn tooltip(kind: TrayIconKind) -> &'static str {
@@ -209,6 +254,9 @@ pub(crate) struct TrayState {
     /// dialogs does not re-enable hide-on-blur under the other. Changed
     /// only through [`NativeDialogGuard`].
     native_dialogs_open: AtomicUsize,
+    /// Last tray-icon rectangle clicked, so `resize_window` can re-anchor a
+    /// visible popover if its height changes (e.g. on a bottom menu bar).
+    last_icon: Mutex<Option<TrayIconRect>>,
 }
 
 impl TrayState {
@@ -265,6 +313,25 @@ impl Drop for NativeDialogGuard {
                         Some(n.saturating_sub(1))
                     });
         }
+    }
+}
+
+/// Re-anchor `window` to the last clicked tray icon when it is visible, so
+/// a deferred render that changes popover height keeps bottom-edge placement
+/// aligned.
+pub(crate) fn reanchor_popover(window: &WebviewWindow) {
+    if !window.is_visible().unwrap_or(false) {
+        return;
+    }
+    let Some(state) = window.app_handle().try_state::<TrayState>() else {
+        return;
+    };
+    let icon = *state
+        .last_icon
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(icon) = icon {
+        place_popover(window, icon);
     }
 }
 
@@ -326,6 +393,7 @@ pub(crate) fn setup_tray_and_window(
         last_tray_show_ms: AtomicU64::new(NEVER),
         last_blur_hide_ms: AtomicU64::new(NEVER),
         native_dialogs_open: AtomicUsize::new(0),
+        last_icon: Mutex::new(None),
     });
 
     let blur_handle = app.handle().clone();
@@ -369,6 +437,9 @@ fn hide_tray_window(window: &WebviewWindow, visible: &AtomicBool, wake: &Notify)
     if let Err(e) = window.hide() {
         tracing::warn!("failed to hide window: {e}");
     }
+    if let Err(e) = window.emit("popover-visibility", false) {
+        tracing::warn!("failed to emit popover-visibility(false): {e}");
+    }
     visible.store(false, Ordering::Release);
     wake.notify_one();
 }
@@ -389,12 +460,21 @@ fn show_tray_window(
         .store(state.now_ms(), Ordering::Relaxed);
 
     match icon {
-        Some(icon) => place_popover(window, icon),
+        Some(icon) => {
+            *state
+                .last_icon
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(icon);
+            place_popover(window, icon);
+        }
         None => {
             tracing::warn!("tray click had no physical icon rect; leaving the popover where it is");
         }
     }
 
+    if let Err(e) = window.emit("popover-visibility", true) {
+        tracing::warn!("failed to emit popover-visibility(true): {e}");
+    }
     if let Err(e) = window.show() {
         tracing::warn!("failed to show window: {e}");
     }
@@ -431,9 +511,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::disable_automatic_termination;
     use super::{
-        NEVER, PopoverSize, TRAY_CLICK_CLOSE_GRACE_MS, TRAY_SHOW_BLUR_GRACE_MS, TrayIconRect,
-        TrayIcons, TrayLeftClickAction, popover_origin, popover_size, should_skip_blur_hide,
-        tray_icon_rect, tray_left_click_action,
+        NEVER, PopoverSize, TRAY_CLICK_CLOSE_GRACE_MS, TRAY_SHOW_BLUR_GRACE_MS, TrayIconKind,
+        TrayIconRect, TrayIcons, TrayLeftClickAction, decode_png, popover_origin, popover_size,
+        should_skip_blur_hide, tray_icon_rect, tray_left_click_action,
     };
     use tauri::{PhysicalPosition, PhysicalSize, Position, Rect, Size};
 
@@ -446,8 +526,75 @@ mod tests {
     }
 
     #[test]
-    fn bundled_tray_icons_decode() {
-        assert!(TrayIcons::decode().is_ok());
+    #[expect(
+        clippy::expect_used,
+        reason = "panicking on failure is standard in tests"
+    )]
+    fn bundled_tray_icons_decode_as_rgba() {
+        let icons = TrayIcons::decode().expect("bundled tray icons decode");
+        for kind in [
+            TrayIconKind::Default,
+            TrayIconKind::Warn,
+            TrayIconKind::Crit,
+            TrayIconKind::Restart,
+        ] {
+            let (image, _) = icons.get(kind);
+            assert_eq!(image.width(), 64);
+            assert_eq!(image.height(), 64);
+            assert_eq!(image.rgba().len(), 64 * 64 * 4);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "panicking on failure is standard in tests"
+    )]
+    fn decode_png_normalizes_all_color_types_to_rgba() {
+        let encode = |color: png::ColorType, palette: Option<&[u8]>, pixels: &[u8]| {
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, 2, 1);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            if let Some(palette) = palette {
+                encoder.set_palette(palette);
+            }
+            let mut writer = encoder.write_header().expect("header");
+            writer.write_image_data(pixels).expect("data");
+            drop(writer);
+            out
+        };
+
+        let gray =
+            decode_png(&encode(png::ColorType::Grayscale, None, &[0x20, 0xF0])).expect("grayscale");
+        assert_eq!(
+            gray.rgba(),
+            &[0x20, 0x20, 0x20, 0xFF, 0xF0, 0xF0, 0xF0, 0xFF]
+        );
+
+        let gray_alpha = decode_png(&encode(
+            png::ColorType::GrayscaleAlpha,
+            None,
+            &[0x40, 0x80, 0xCC, 0x00],
+        ))
+        .expect("grayscale+alpha");
+        assert_eq!(
+            gray_alpha.rgba(),
+            &[0x40, 0x40, 0x40, 0x80, 0xCC, 0xCC, 0xCC, 0x00]
+        );
+
+        let rgb = decode_png(&encode(png::ColorType::Rgb, None, &[1, 2, 3, 4, 5, 6])).expect("rgb");
+        assert_eq!(rgb.rgba(), &[1, 2, 3, 0xFF, 4, 5, 6, 0xFF]);
+
+        let indexed = decode_png(&encode(
+            png::ColorType::Indexed,
+            Some(&[10, 20, 30, 40, 50, 60]),
+            &[0, 1],
+        ))
+        .expect("indexed");
+        assert_eq!(indexed.rgba(), &[10, 20, 30, 0xFF, 40, 50, 60, 0xFF]);
+
+        assert!(decode_png(b"not a png").is_err());
     }
 
     #[test]

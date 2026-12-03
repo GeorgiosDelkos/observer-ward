@@ -6,8 +6,8 @@ version = 2
 # Only flag UNMAINTAINED crates we depend on directly. The transitive ones
 # (checked 2026-11-18 with unmaintained = "all") cannot be replaced from here:
 # - proc-macro-error (via glib) and zvariant, zvariant_derive, zbus_names (via
-#   zbus 5, from keyring's Secret Service store and tauri-plugin-notification)
-#   build only for Linux, which this macOS app does not ship;
+#   zbus 5, from tauri-plugin-notification) build only for Linux, which this
+#   macOS app does not ship;
 # - chrono (RUSTSEC-2026-0543) is a wasm32-only dependency of russh-util, so
 #   it is not built here either.
 unmaintained = "workspace"
@@ -21,9 +21,7 @@ allow = [
     "0BSD",
     "Apache-2.0",
     "BSD-1-Clause",
-    "BSD-2-Clause",
     "BSD-3-Clause",
-    "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "ISC",

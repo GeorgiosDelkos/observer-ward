@@ -50,12 +50,17 @@ pub(super) fn assemble_pods(
         .iter()
         .filter_map(|s| s.metadata.name.as_deref().map(|n| (n, s)))
         .collect();
+    let cluster_allocatable = {
+        let alloc = node_totals(ctx.nodes).allocatable;
+        (alloc != Resources::default()).then_some(alloc)
+    };
 
     let mut pods: Vec<PodMetrics> = specs
         .iter()
         .filter_map(|spec| {
             let name = spec.metadata.name.as_deref()?;
-            if derive_pod_status(spec) == Some(PodStatus::Succeeded) {
+            let status = derive_pod_status(spec);
+            if status == Some(PodStatus::Succeeded) {
                 return None;
             }
             let workload = pod_workload(name, spec, ctx.job_owners);
@@ -63,7 +68,7 @@ pub(super) fn assemble_pods(
                 return None;
             }
             let usage = sample_by_name.get(name).and_then(|sample| {
-                sample_usage(name, sample, spec, ctx)
+                sample_usage_with(name, sample, spec, ctx, cluster_allocatable)
                     .inspect_err(|e| {
                         tracing::warn!(
                             "ignoring metrics for pod {name}: {}",
@@ -73,7 +78,7 @@ pub(super) fn assemble_pods(
                     .ok()
                     .flatten()
             });
-            Some(pod_card(name, spec, workload, usage, ctx))
+            Some(pod_card(name, spec, status, workload, usage, ctx))
         })
         .collect();
 
@@ -93,10 +98,9 @@ fn is_hidden(workload: &WorkloadRef, ctx: &PodContext<'_>) -> bool {
         return false;
     }
     cron_job_by_name(&workload.name).is_some_and(|cron_job| {
-        ctx.hidden.contains(&WorkloadRef {
-            kind: CRON_JOB.to_string(),
-            name: cron_job.to_string(),
-        })
+        ctx.hidden
+            .iter()
+            .any(|w| w.kind == CRON_JOB && w.name == cron_job)
     })
 }
 
@@ -110,6 +114,7 @@ fn cron_job_by_name(job: &str) -> Option<&str> {
 fn pod_card(
     name: &str,
     spec: &Pod,
+    status: Option<PodStatus>,
     workload: WorkloadRef,
     usage: Option<PodUsage>,
     ctx: &PodContext<'_>,
@@ -118,7 +123,7 @@ fn pod_card(
     PodMetrics {
         name: name.to_string(),
         workload,
-        status: derive_pod_status(spec),
+        status,
         restart_count: pod_restart_count(spec),
         start_time: pod_start_time(spec),
         last_event: ctx.events.get(name).cloned(),
@@ -131,11 +136,24 @@ fn pod_card(
 
 /// Usage of one pod from its metrics-server sample, as a share of its
 /// [`pod_ceiling`]; `None` when it has none.
+#[cfg(test)]
 fn sample_usage(
     name: &str,
     sample: &PodMetricsSample,
     spec: &Pod,
     ctx: &PodContext<'_>,
+) -> Result<Option<PodUsage>, K8sError> {
+    let alloc = node_totals(ctx.nodes).allocatable;
+    let cluster_allocatable = (alloc != Resources::default()).then_some(alloc);
+    sample_usage_with(name, sample, spec, ctx, cluster_allocatable)
+}
+
+fn sample_usage_with(
+    name: &str,
+    sample: &PodMetricsSample,
+    spec: &Pod,
+    ctx: &PodContext<'_>,
+    cluster_allocatable: Option<Resources>,
 ) -> Result<Option<PodUsage>, K8sError> {
     let mut used = Resources::default();
     for container in &sample.containers {
@@ -145,7 +163,7 @@ fn sample_usage(
         });
     }
 
-    let Some(ceiling) = pod_ceiling(spec, ctx.nodes) else {
+    let Some(ceiling) = pod_ceiling(spec, ctx.nodes, cluster_allocatable) else {
         return Ok(None);
     };
     let disk = ctx.pvc.get(name);
@@ -168,14 +186,21 @@ fn sample_usage(
 /// Requests are never the ceiling. A request only reserves room on the
 /// node; a pod without a limit may run past it, so usage against a request
 /// reads over 100% for a pod that is merely busy.
-fn pod_ceiling(pod: &Pod, nodes: &[NodeMetrics]) -> Option<Ceiling> {
+fn pod_ceiling(
+    pod: &Pod,
+    nodes: &[NodeMetrics],
+    cluster_allocatable: Option<Resources>,
+) -> Option<Ceiling> {
     let limits = pod_limits(pod);
-    // The node is looked up only for a resource without a limit.
-    let node = || node_allocatable(pod, nodes);
+    // Look up the node/cluster fallback at most once, only when at least one
+    // resource lacks a limit.
+    let fallback = (limits.cpu_millicores.is_none() || limits.memory_bytes.is_none())
+        .then(|| node_allocatable(pod, nodes, cluster_allocatable))
+        .flatten();
     let cpu = if let Some(limit) = limits.cpu_millicores {
         Bound::limit(limit)
     } else {
-        let (node, source) = node()?;
+        let (node, source) = fallback?;
         Bound {
             amount: node.cpu_millicores,
             source,
@@ -184,7 +209,7 @@ fn pod_ceiling(pod: &Pod, nodes: &[NodeMetrics]) -> Option<Ceiling> {
     let memory = if let Some(limit) = limits.memory_bytes {
         Bound::limit(limit)
     } else {
-        let (node, source) = node()?;
+        let (node, source) = fallback?;
         Bound {
             amount: node.memory_bytes,
             source,
@@ -199,7 +224,11 @@ fn pod_ceiling(pod: &Pod, nodes: &[NodeMetrics]) -> Option<Ceiling> {
 /// cluster is a ceiling the pod cannot reach, so the fallback understates
 /// usage and never raises a false warning. `None` when no node reports
 /// allocatable.
-fn node_allocatable(pod: &Pod, nodes: &[NodeMetrics]) -> Option<(Resources, CeilingSource)> {
+fn node_allocatable(
+    pod: &Pod,
+    nodes: &[NodeMetrics],
+    cluster_allocatable: Option<Resources>,
+) -> Option<(Resources, CeilingSource)> {
     let on_node = pod
         .spec
         .as_ref()
@@ -208,8 +237,7 @@ fn node_allocatable(pod: &Pod, nodes: &[NodeMetrics]) -> Option<(Resources, Ceil
     if let Some(node) = on_node {
         return Some((node, CeilingSource::Node));
     }
-    let cluster = node_totals(nodes).allocatable;
-    (cluster != Resources::default()).then_some((cluster, CeilingSource::Cluster))
+    cluster_allocatable.map(|cluster| (cluster, CeilingSource::Cluster))
 }
 
 /// PVC usage per pod name, summed over the claims each pod in `specs`

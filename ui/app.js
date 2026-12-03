@@ -313,7 +313,9 @@ const actions = {
     server: el.dataset.cluster,
     namespace: el.dataset.namespace,
     pod: el.dataset.pod,
+    previous: el.dataset.previous === "true",
   }).catch(report),
+  refresh: () => refreshNow(),
   hide: (el) => hideWorkload(el.dataset.cluster, el.dataset.namespace, {
     kind: el.dataset.kind,
     name: el.dataset.workload,
@@ -354,6 +356,14 @@ function flash(message) {
   toast.textContent = message;
   els.win.append(toast);
   setTimeout(() => toast.remove(), 3200);
+}
+
+/** Request an immediate poll cycle, clearing non-login backoff. */
+function refreshNow() {
+  state.syncing = true;
+  document.querySelector(".pulse")?.classList.add("busy");
+  updateLive();
+  invoke("refresh_now").catch(report);
 }
 
 /** Sign in through the cluster's credential plugin; the backend then polls it at once. */
@@ -689,6 +699,11 @@ els.win.addEventListener("dblclick", (e) => {
 // ── Keyboard ────────────────────────────────────
 
 document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "r") {
+    e.preventDefault();
+    refreshNow();
+    return;
+  }
   if (e.key !== "Escape") {
     return;
   }

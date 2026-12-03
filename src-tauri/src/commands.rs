@@ -474,7 +474,7 @@ pub(crate) async fn open_ssh_terminal(
 }
 
 /// Tail the logs of `pod` in a namespace the saved cluster `server`
-/// watches.
+/// watches. When `previous` is true, shows the terminated container's logs.
 #[tauri::command]
 pub(crate) async fn open_pod_logs(
     store: State<'_, Arc<ConfigStore>>,
@@ -482,6 +482,7 @@ pub(crate) async fn open_pod_logs(
     server: String,
     namespace: String,
     pod: String,
+    previous: Option<bool>,
 ) -> CommandResult<()> {
     let config = store.snapshot().await;
     let target = match config.server(&server) {
@@ -495,8 +496,21 @@ pub(crate) async fn open_pod_logs(
     {
         return Err(unknown_namespace(server, &namespace));
     }
-    terminal::run_in_terminal(&terminal::pod_logs_command(target, &namespace, &pod)?)?;
+    let cmd = terminal::pod_logs_command(target, &namespace, &pod, previous.unwrap_or(false))?;
+    terminal::run_in_terminal(&cmd)?;
     Ok(())
+}
+
+/// Trigger an immediate poll cycle, clearing non-login backoff so reachable
+/// servers recover right away without waiting for the backoff timer.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro requires owned State parameters"
+)]
+pub(crate) fn refresh_now(wake: State<'_, WakeState>, retry: State<'_, RetryState>) {
+    retry.0.request_all();
+    wake.0.notify_one();
 }
 
 /// Sign in to the saved cluster `server` through its kubeconfig's

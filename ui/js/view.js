@@ -18,6 +18,7 @@ import {
   rate,
 } from "./format.js";
 import {
+  FAILED_STATUSES,
   clusterLevel,
   clusters,
   errorOf,
@@ -26,7 +27,6 @@ import {
   hiddenOf,
   hostLevel,
   hosts,
-  isAnomaly,
   isAutoDiscover,
   metricsOf,
   namespaceLevel,
@@ -131,14 +131,13 @@ function spark(series, percent, id) {
   const line = points.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
   const [ex, ey] = points[points.length - 1];
   const color = LEVEL_COLOR[level(percent)];
-  const spike = isAnomaly(series) ? '<circle class="spike" r="6" fill="none" stroke-width="1.2"/>' : "";
   return `<svg class="spark" viewBox="0 0 ${w} ${h}" aria-hidden="true">
     <defs><linearGradient id="g-${id}" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="${color}" stop-opacity="0.28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/>
     </linearGradient></defs>
     <path d="M0 ${h} L${line.slice(1)} L${w} ${h} Z" fill="url(#g-${id})"/>
     <path d="${line}" fill="none" stroke="${color}" stroke-width="1.5" filter="url(#glow)"/>
-    <g transform="translate(${ex} ${ey})" stroke="${color}">${spike}<circle r="2.5" fill="${color}" stroke="none" filter="url(#glow)"/></g>
+    <g transform="translate(${ex} ${ey})" stroke="${color}"><circle r="2.5" fill="${color}" stroke="none" filter="url(#glow)"/></g>
   </svg>`;
 }
 
@@ -154,7 +153,7 @@ function liveText() {
 }
 
 function livePill() {
-  return `<span class="live" id="live"><span class="pulse${state.syncing ? " busy" : ""}"></span><span id="live-text">${liveText()}</span></span>`;
+  return `<button class="live" id="live" data-action="refresh" title="Refresh now (⌘R)" aria-label="Refresh now"><span class="pulse${state.syncing ? " busy" : ""}"></span><span id="live-text">${liveText()}</span></button>`;
 }
 
 export function updateLive() {
@@ -658,9 +657,14 @@ function podDetail(nav, pod) {
   ].join("");
   const event = pod.last_event ? `<div class="event">● ${escapeHtml(pod.last_event)}</div>` : "";
   const ids = `data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}"`;
+  const hasPrevious = pod.restart_count > 0 || FAILED_STATUSES.has(pod.status);
+  const prevBtn = hasPrevious
+    ? `<button class="pill" data-action="logs" ${ids} data-pod="${escapeHtml(pod.name)}" data-previous="true">Prev logs</button>`
+    : "";
   return `<div class="detail">${bars}<dl class="kv">${rows}</dl>${event}
     <div class="actions">
       <button class="pill primary" data-action="logs" ${ids} data-pod="${escapeHtml(pod.name)}">Logs</button>
+      ${prevBtn}
       <button class="pill" data-action="hide" ${ids} data-kind="${escapeHtml(pod.workload.kind)}" data-workload="${escapeHtml(pod.workload.name)}">Hide ${escapeHtml(pod.workload.kind.toLowerCase())}</button>
     </div></div>`;
 }

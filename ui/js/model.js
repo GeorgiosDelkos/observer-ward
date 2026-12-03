@@ -4,14 +4,12 @@
 import { level, worse } from "./format.js";
 
 const HISTORY_MAX = 20;
-const ANOMALY_MIN_SAMPLES = 10;
-const ANOMALY_SIGMA = 3;
 
 /** A restart this recent puts the pod on the attention list. */
 const RECENT_RESTART_MS = 60 * 60 * 1000;
 
 /** Pod statuses that mean the pod is not doing its job. */
-const FAILED_STATUSES = new Set([
+export const FAILED_STATUSES = new Set([
   "CrashLoopBackOff",
   "ImagePullBackOff",
   "ErrImagePull",
@@ -259,17 +257,6 @@ function trackRestarts(key, cluster, count, now) {
   const before = state.restarts.get(key);
   const raisedAt = before && count > before.count ? now : before?.raisedAt ?? 0;
   state.restarts.set(key, { cluster, count, raisedAt });
-}
-
-/** Whether the newest sample is more than 3σ from the window's mean. */
-export function isAnomaly(series) {
-  if (!series || series.length < ANOMALY_MIN_SAMPLES) {
-    return false;
-  }
-  const mean = series.reduce((a, b) => a + b, 0) / series.length;
-  const variance = series.reduce((a, v) => a + (v - mean) ** 2, 0) / (series.length - 1);
-  const latest = series[series.length - 1];
-  return Math.abs(latest - mean) > ANOMALY_SIGMA * Math.sqrt(variance);
 }
 
 // ── Health ──────────────────────────────────────

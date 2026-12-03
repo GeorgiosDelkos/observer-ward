@@ -185,21 +185,72 @@ fn tray_icon_rect(rect: &Rect) -> Option<TrayIconRect> {
     Some(TrayIconRect { x, y, width })
 }
 
-/// Top-left of a popover centered on a menu-bar icon.
+/// Horizontal physical-pixel bounds of the monitor holding the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorBounds {
+    left: i32,
+    right: i32,
+}
+
+/// Top-left of a popover centered on a menu-bar icon, clamped horizontally
+/// inside `bounds` when known so a status icon near the right edge of the
+/// menu bar never clips the popover off-screen.
 ///
 /// The rect is already global physical pixels, so no monitor origin is added.
 /// When `icon.y - popover.height` would be negative or overflow, the top is
 /// pinned to the icon so the popover hangs downward.
-fn popover_origin(icon: TrayIconRect, popover: PopoverSize) -> (i32, i32) {
-    let x = icon
+fn popover_origin(
+    icon: TrayIconRect,
+    popover: PopoverSize,
+    bounds: Option<MonitorBounds>,
+) -> (i32, i32) {
+    let centered = icon
         .x
         .saturating_add(icon.width / 2)
         .saturating_sub(popover.width / 2);
+    let x = match bounds {
+        Some(b) => {
+            let max_x = b.right.saturating_sub(popover.width);
+            if max_x <= b.left {
+                b.left
+            } else {
+                centered.clamp(b.left, max_x)
+            }
+        }
+        None => centered,
+    };
     let y = match icon.y.checked_sub(popover.height) {
         Some(y) if y >= 0 => y,
         Some(_) | None => icon.y,
     };
     (x, y)
+}
+
+fn monitor_bounds_for_icon(window: &WebviewWindow, icon: TrayIconRect) -> Option<MonitorBounds> {
+    let icon_center_x = icon.x.saturating_add(icon.width / 2);
+    let to_bounds = |monitor: &tauri::Monitor| -> Option<MonitorBounds> {
+        let left = monitor.position().x;
+        let width = i32::try_from(monitor.size().width).ok()?;
+        Some(MonitorBounds {
+            left,
+            right: left.saturating_add(width),
+        })
+    };
+    if let Ok(monitors) = window.available_monitors() {
+        for monitor in &monitors {
+            if let Some(bounds) = to_bounds(monitor)
+                && icon_center_x >= bounds.left
+                && icon_center_x < bounds.right
+            {
+                return Some(bounds);
+            }
+        }
+    }
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| to_bounds(&m))
 }
 
 fn popover_size(outer_width: u32, outer_height: u32) -> Option<PopoverSize> {
@@ -223,7 +274,8 @@ fn place_popover(window: &WebviewWindow, icon: TrayIconRect) {
         tracing::warn!("popover size does not fit in a screen coordinate");
         return;
     };
-    let (x, y) = popover_origin(icon, popover);
+    let bounds = monitor_bounds_for_icon(window, icon);
+    let (x, y) = popover_origin(icon, popover, bounds);
     if let Err(e) = window.set_position(PhysicalPosition::new(x, y)) {
         tracing::warn!("failed to position window: {e}");
     }
@@ -511,9 +563,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::disable_automatic_termination;
     use super::{
-        NEVER, PopoverSize, TRAY_CLICK_CLOSE_GRACE_MS, TRAY_SHOW_BLUR_GRACE_MS, TrayIconKind,
-        TrayIconRect, TrayIcons, TrayLeftClickAction, decode_png, popover_origin, popover_size,
-        should_skip_blur_hide, tray_icon_rect, tray_left_click_action,
+        MonitorBounds, NEVER, PopoverSize, TRAY_CLICK_CLOSE_GRACE_MS, TRAY_SHOW_BLUR_GRACE_MS,
+        TrayIconKind, TrayIconRect, TrayIcons, TrayLeftClickAction, decode_png, popover_origin,
+        popover_size, should_skip_blur_hide, tray_icon_rect, tray_left_click_action,
     };
     use tauri::{PhysicalPosition, PhysicalSize, Position, Rect, Size};
 
@@ -686,9 +738,64 @@ mod tests {
                 width: 380,
                 height: 120,
             },
+            None,
         );
         assert_eq!(x, 999 + 35 / 2 - 380 / 2);
         assert_eq!(y, 4);
+    }
+
+    #[test]
+    fn popover_clamps_horizontally_to_monitor_edges() {
+        let screen = MonitorBounds {
+            left: 0,
+            right: 2560,
+        };
+        let popover = PopoverSize {
+            width: 800,
+            height: 400,
+        };
+        // Icon near the right edge of the menu bar: right edge must not overflow 2560.
+        let (x, _) = popover_origin(
+            TrayIconRect {
+                x: 2450,
+                y: 4,
+                width: 40,
+            },
+            popover,
+            Some(screen),
+        );
+        assert_eq!(x, 2560 - 800);
+
+        // Icon near the left edge of a secondary display with a negative origin.
+        let left_display = MonitorBounds {
+            left: -1920,
+            right: 0,
+        };
+        let (x, _) = popover_origin(
+            TrayIconRect {
+                x: -1900,
+                y: 4,
+                width: 40,
+            },
+            popover,
+            Some(left_display),
+        );
+        assert_eq!(x, -1920);
+
+        // Narrower monitor than popover falls back to the monitor's left edge.
+        let (x, _) = popover_origin(
+            TrayIconRect {
+                x: 100,
+                y: 4,
+                width: 20,
+            },
+            popover,
+            Some(MonitorBounds {
+                left: 50,
+                right: 400,
+            }),
+        );
+        assert_eq!(x, 50);
     }
 
     #[test]
@@ -703,6 +810,7 @@ mod tests {
                 width: 380,
                 height: 120,
             },
+            None,
         );
         assert_eq!(x, 1_000 + 36 / 2 - 380 / 2);
         assert_eq!(y, 800 - 120);
@@ -720,6 +828,7 @@ mod tests {
                 width: 10,
                 height: 120,
             },
+            None,
         );
         assert_eq!(y, 0);
     }
@@ -736,6 +845,7 @@ mod tests {
                 width: i32::MAX,
                 height: 1,
             },
+            None,
         );
         assert_eq!(y, i32::MIN);
     }

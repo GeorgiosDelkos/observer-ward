@@ -102,18 +102,24 @@ pub(crate) fn ssh_command(target: &SshTarget) -> Result<String, TerminalError> {
     Ok(cmd)
 }
 
-/// `kubectl logs -f` invocation for `pod` in `namespace` of a saved cluster.
+/// `kubectl logs` invocation for `pod` in `namespace` of a saved cluster.
+/// Uses `--all-containers=true --prefix=true` so multi-container pods (with
+/// sidecars) work without failing on a missing `-c`. When `previous` is true,
+/// fetches the terminated container's logs with `--previous` instead of `-f`
+/// (kubectl rejects `-f --previous`).
 pub(crate) fn pod_logs_command(
     target: &K8sTarget,
     namespace: &str,
     pod: &str,
+    previous: bool,
 ) -> Result<String, TerminalError> {
     validate_pod_name(pod)?;
     validate_shell_safe(namespace, "namespace")?;
     validate_shell_safe(&target.context, "context")?;
 
+    let mode = if previous { "--previous" } else { "-f" };
     let mut cmd = format!(
-        "kubectl logs -f '{pod}' -n '{namespace}' --context '{}'",
+        "kubectl logs {mode} --all-containers=true --prefix=true '{pod}' -n '{namespace}' --context '{}'",
         target.context
     );
     if let Some(kubeconfig) = &target.kubeconfig {
@@ -300,18 +306,27 @@ mod tests {
 
     #[test]
     fn pod_logs_command_with_and_without_kubeconfig() {
-        let cmd = pod_logs_command(&k8s_target(None), "s3", "web-1").expect("command");
-        assert_eq!(cmd, "kubectl logs -f 'web-1' -n 's3' --context 'prod-ctx'");
+        let cmd = pod_logs_command(&k8s_target(None), "s3", "web-1", false).expect("command");
+        assert_eq!(
+            cmd,
+            "kubectl logs -f --all-containers=true --prefix=true 'web-1' -n 's3' --context 'prod-ctx'"
+        );
+
+        let prev = pod_logs_command(&k8s_target(None), "s3", "web-1", true).expect("previous");
+        assert_eq!(
+            prev,
+            "kubectl logs --previous --all-containers=true --prefix=true 'web-1' -n 's3' --context 'prod-ctx'"
+        );
 
         let target = k8s_target(Some("/etc/kube/prod"));
-        let cmd = pod_logs_command(&target, "s3", "web-1").expect("command");
+        let cmd = pod_logs_command(&target, "s3", "web-1", false).expect("command");
         assert!(cmd.ends_with(" --kubeconfig '/etc/kube/prod'"), "{cmd}");
     }
 
     #[test]
     fn pod_logs_command_rejects_flag_shaped_pod_and_namespace_names() {
         let target = k8s_target(None);
-        assert!(pod_logs_command(&target, "s3", "--kubeconfig=/evil").is_err());
-        assert!(pod_logs_command(&target, "-n;rm", "web-1").is_err());
+        assert!(pod_logs_command(&target, "s3", "--kubeconfig=/evil", false).is_err());
+        assert!(pod_logs_command(&target, "-n;rm", "web-1", false).is_err());
     }
 }

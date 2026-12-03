@@ -79,6 +79,14 @@ pub(crate) struct AppConfig {
     pub(crate) crit_threshold: u8,
     #[serde(default)]
     pub(crate) terminal: TerminalApp,
+    /// Optional global shortcut (e.g. `CmdOrCtrl+Shift+O`) that toggles the
+    /// popover from anywhere. Unset by default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_trimmed_option"
+    )]
+    pub(crate) global_shortcut: Option<String>,
     #[serde(default)]
     pub(crate) servers: Vec<ServerConfig>,
     #[serde(default)]
@@ -111,6 +119,7 @@ impl Default for AppConfig {
             warn_threshold: default_warn_threshold(),
             crit_threshold: default_crit_threshold(),
             terminal: TerminalApp::default(),
+            global_shortcut: None,
             servers: Vec::new(),
             notifications_enabled: false,
             grafana: None,
@@ -774,6 +783,14 @@ impl SshTarget {
     }
 }
 
+fn deserialize_trimmed_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
 fn deserialize_optional_path<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -896,6 +913,8 @@ pub(crate) struct Settings {
     pub(crate) crit_threshold: u8,
     #[serde(default)]
     pub(crate) terminal: TerminalApp,
+    #[serde(default, deserialize_with = "deserialize_trimmed_option")]
+    pub(crate) global_shortcut: Option<String>,
     pub(crate) notifications_enabled: bool,
     pub(crate) grafana: Option<GrafanaConfig>,
 }
@@ -907,6 +926,7 @@ impl Settings {
         config.warn_threshold = self.warn_threshold;
         config.crit_threshold = self.crit_threshold;
         config.terminal = self.terminal;
+        config.global_shortcut = self.global_shortcut;
         config.notifications_enabled = self.notifications_enabled;
         config.grafana = self.grafana;
     }
@@ -1770,6 +1790,7 @@ mod tests {
             warn_threshold: 70,
             crit_threshold: 90,
             terminal: TerminalApp::ITerm2,
+            global_shortcut: Some("CmdOrCtrl+Shift+O".to_string()),
             notifications_enabled: true,
             grafana: None,
         };

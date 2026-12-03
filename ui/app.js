@@ -2,7 +2,7 @@
 // window sizing, and the Tauri events that feed the model.
 
 import { escapeHtml, percentText } from "./js/format.js";
-import { mountAdd, mountSettings } from "./js/forms.js";
+import { mountAdd, mountEdit, mountSettings } from "./js/forms.js";
 import {
   attention,
   displayName,
@@ -41,6 +41,9 @@ const SHEET_MARGIN = 24;
 const els = {
   win: document.getElementById("win"),
   top: document.getElementById("top"),
+  filterBar: document.getElementById("filter-bar"),
+  filterInput: document.getElementById("filter-input"),
+  filterClear: document.getElementById("filter-clear"),
   page: document.getElementById("page"),
   content: document.getElementById("content"),
   bottom: document.getElementById("bottom"),
@@ -51,20 +54,24 @@ const els = {
 
 /**
  * Where the popover is. `open` is the expanded node or pod row; `back` is
- * the page the add and settings pages return to.
+ * the page the add, edit and settings pages return to.
  */
 const nav = {
   page: "home",
   cluster: null,
   namespace: null,
+  edit: null,
   tab: "nodes",
   open: null,
   allIssues: false,
+  filter: "",
+  filterOpen: false,
   back: null,
 };
 
-const DEPTH = { home: 0, cluster: 1, settings: 1, add: 2, namespace: 2 };
-const FORM_PAGES = new Set(["add", "settings"]);
+const DEPTH = { home: 0, cluster: 1, settings: 1, add: 2, edit: 2, namespace: 2 };
+const FORM_PAGES = new Set(["add", "edit", "settings"]);
+const FILTER_PAGES = new Set(["cluster", "namespace"]);
 
 /** Whether the tray popover is currently visible; the window starts hidden. */
 let popoverVisible = false;
@@ -105,6 +112,7 @@ function setPopoverVisible(visible) {
 function render({ direction = null } = {}) {
   renderDirty = false;
   validateNav();
+  syncFilterBar();
   const issues = attention();
   const focus = direction ? null : focusKey(document.activeElement);
   const editing = Boolean(els.win.querySelector("input.rename"));
@@ -214,8 +222,28 @@ function animate(direction) {
 }
 
 /** Fit the window to its content, between MIN_HEIGHT and MAX_HEIGHT. */
+function syncFilterBar() {
+  const show = FILTER_PAGES.has(nav.page) && (nav.filterOpen || nav.filter.length > 0);
+  els.filterBar.hidden = !show;
+  if (els.filterInput.value !== nav.filter) {
+    els.filterInput.value = nav.filter;
+  }
+  const placeholder = nav.page === "cluster"
+    ? (nav.tab === "namespaces" ? "Filter namespaces…" : "Filter nodes…")
+    : (nav.tab === "resources" ? "Filter resources…" : "Filter pods…");
+  els.filterInput.placeholder = placeholder;
+}
+
+function clearFilter() {
+  nav.filter = "";
+  nav.filterOpen = false;
+  els.filterInput.value = "";
+  syncFilterBar();
+  render();
+}
+
 function resize() {
-  const chrome = els.top.offsetHeight + els.bottom.offsetHeight;
+  const chrome = els.top.offsetHeight + els.filterBar.offsetHeight + els.bottom.offsetHeight;
   const pagePad = parseFloat(getComputedStyle(els.page).paddingBottom) || 0;
   let height = chrome + els.content.offsetHeight + pagePad;
   if (!els.overlay.hidden) {
@@ -239,7 +267,7 @@ function resize() {
 function go(next) {
   const from = nav.page;
   const tabDefault = next.page === "namespace" && !next.tab ? { tab: null } : {};
-  Object.assign(nav, { open: null, allIssues: false }, tabDefault, next);
+  Object.assign(nav, { open: null, allIssues: false, filter: "", filterOpen: false }, tabDefault, next);
   closeMenu();
   const direction = DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back";
   if (nav.page === "add") {
@@ -250,6 +278,20 @@ function go(next) {
     mountAdd(els.content, {
       cluster: nav.cluster,
       onAdded: (config) => {
+        setConfig(config);
+        goBack();
+      },
+      onResize: resize,
+    });
+  } else if (nav.page === "edit") {
+    const target = serverConfig(nav.edit);
+    els.top.innerHTML = subTop({
+      title: `Edit ${displayName(nav.edit)}`,
+      sub: target?.type === "k8s" ? "Kubernetes cluster" : "SSH host",
+    });
+    mountEdit(els.content, {
+      name: nav.edit,
+      onSaved: (config) => {
         setConfig(config);
         goBack();
       },
@@ -274,8 +316,9 @@ function goBack() {
       go({ page: "cluster", namespace: null, tab: "namespaces" });
       break;
     case "add":
+    case "edit":
     case "settings":
-      go({ page: nav.back ?? "home" });
+      go({ page: nav.back ?? "home", edit: null });
       break;
     default:
       go({ page: "home", cluster: null });
@@ -294,7 +337,7 @@ const actions = {
   namespace: (el) => go({ page: "namespace", cluster: el.dataset.cluster, namespace: el.dataset.namespace }),
   go: (el) => go(JSON.parse(el.dataset.go)),
   tab: (el) => {
-    Object.assign(nav, { tab: el.dataset.tab, open: null });
+    Object.assign(nav, { tab: el.dataset.tab, open: null, filter: "", filterOpen: false });
     render();
   },
   toggle: (el) => {
@@ -452,6 +495,7 @@ function clusterMenu(cluster) {
     { label: "Copy metrics", run: () => copy(metricsSummary(cluster)), hidden: !totals },
     { label: "Copy error", run: () => copy(error), hidden: !error },
     { label: "Watch another namespace", hidden: !canAddNamespace, run: () => go({ page: "add", cluster, back: "cluster" }) },
+    { label: "Edit cluster…", run: () => go({ page: "edit", edit: cluster, back: "cluster" }) },
     { label: "Prometheus…", run: () => openPrometheusSheet(cluster) },
     { label: "Remove cluster…", danger: true, run: () => confirmRemove(cluster, "cluster") },
   ];
@@ -476,6 +520,7 @@ function hostMenu(host) {
     { label: "Open terminal", run: () => invoke("open_ssh_terminal", { name: host }).catch(report) },
     { label: "Copy metrics", run: () => copy(metricsSummary(host)), hidden: Boolean(error) },
     { label: "Copy error", run: () => copy(error), hidden: !error },
+    { label: "Edit host…", run: () => go({ page: "edit", edit: host, back: "home" }) },
     { label: "Remove host…", danger: true, run: () => confirmRemove(host, "host") },
   ];
 }
@@ -714,12 +759,40 @@ els.win.addEventListener("dblclick", (e) => {
 
 // ── Keyboard ────────────────────────────────────
 
+els.filterInput.addEventListener("input", () => {
+  nav.filter = els.filterInput.value;
+  render();
+});
+
+els.filterClear.addEventListener("click", () => {
+  clearFilter();
+});
+
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "r") {
     e.preventDefault();
     if (!e.repeat) {
       refreshNow();
     }
+    return;
+  }
+  const typing = e.target?.matches?.("input, textarea, select");
+  if (
+    e.key === "/"
+    && !typing
+    && !e.metaKey
+    && !e.ctrlKey
+    && !e.altKey
+    && els.menu.hidden
+    && els.overlay.hidden
+    && FILTER_PAGES.has(nav.page)
+  ) {
+    e.preventDefault();
+    nav.filterOpen = true;
+    syncFilterBar();
+    resize();
+    els.filterInput.focus();
+    els.filterInput.select();
     return;
   }
   if (e.key !== "Escape") {
@@ -729,6 +802,8 @@ document.addEventListener("keydown", (e) => {
     closeMenu();
   } else if (!els.overlay.hidden) {
     closeSheet();
+  } else if (nav.filterOpen || nav.filter) {
+    clearFilter();
   } else if (nav.page !== "home") {
     goBack();
   }

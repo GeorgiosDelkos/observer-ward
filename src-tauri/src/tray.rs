@@ -12,6 +12,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{
     App, AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow,
 };
+use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, Shortcut};
 use tokio::sync::Notify;
 
 /// Skip hide-on-blur for this long after a tray click shows the window.
@@ -357,6 +358,10 @@ pub(crate) struct TrayState {
     /// Last tray-icon rectangle clicked, so `resize_window` can re-anchor a
     /// visible popover if its height changes (e.g. on a bottom menu bar).
     last_icon: Mutex<Option<TrayIconRect>>,
+    /// Shared visibility flag and poller wake handle so global shortcuts can
+    /// toggle the popover with the exact same semantics as a tray click.
+    is_visible: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 impl TrayState {
@@ -494,6 +499,8 @@ pub(crate) fn setup_tray_and_window(
         last_blur_hide_ms: AtomicU64::new(NEVER),
         native_dialogs_open: AtomicUsize::new(0),
         last_icon: Mutex::new(None),
+        is_visible: Arc::clone(is_visible),
+        wake: Arc::clone(wake),
     });
 
     let blur_handle = app.handle().clone();
@@ -508,6 +515,65 @@ pub(crate) fn setup_tray_and_window(
         });
     }
 
+    Ok(())
+}
+
+/// Toggle the popover from a global keyboard shortcut. Reuses the last clicked
+/// tray-icon anchor when known, or anchors near the top-right of the primary
+/// monitor before the tray icon has ever been clicked.
+pub(crate) fn toggle_popover(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(state) = app.try_state::<TrayState>() else {
+        return;
+    };
+    if window.is_visible().unwrap_or(false) {
+        hide_tray_window(&window, &state.is_visible, &state.wake);
+        return;
+    }
+    let last_icon = *state
+        .last_icon
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let anchor = last_icon.or_else(|| fallback_top_right_anchor(&window));
+    show_tray_window(&state, &window, &state.is_visible, &state.wake, anchor);
+}
+
+fn fallback_top_right_anchor(window: &WebviewWindow) -> Option<TrayIconRect> {
+    let monitor = window.primary_monitor().ok().flatten()?;
+    let width = i32::try_from(monitor.size().width).ok()?;
+    let right = monitor.position().x.saturating_add(width);
+    Some(TrayIconRect {
+        x: right.saturating_sub(48),
+        y: monitor.position().y.saturating_add(32),
+        width: 32,
+    })
+}
+
+/// Replace any active global shortcut with `shortcut` (or unregister all when
+/// `None`). Parses the shortcut first so a syntax error leaves any existing
+/// shortcut untouched.
+///
+/// # Errors
+///
+/// Returns a [`tauri_plugin_global_shortcut::Error`] if `shortcut` cannot be
+/// parsed or the OS refuses registration (e.g. already taken by another app).
+pub(crate) fn apply_global_shortcut(
+    app: &AppHandle,
+    shortcut: Option<&str>,
+) -> Result<(), tauri_plugin_global_shortcut::Error> {
+    let parsed = shortcut
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<Shortcut>)
+        .transpose()
+        .map_err(|e| tauri_plugin_global_shortcut::Error::GlobalHotkey(e.to_string()))?;
+    let manager = app.global_shortcut();
+    manager.unregister_all()?;
+    if let Some(hotkey) = parsed {
+        manager.register(hotkey)?;
+    }
     Ok(())
 }
 

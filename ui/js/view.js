@@ -366,17 +366,34 @@ export function clusterPage(nav) {
   if (!metrics) {
     return `<div class="card"><p class="wait">Waiting for the first poll…</p></div>`;
   }
+  const term = (nav.filter ?? "").trim().toLowerCase();
   if (!hasCapacity(metrics)) {
+    const filteredNs = term
+      ? metrics.namespaces.filter((ns) => ns.name.toLowerCase().includes(term))
+      : metrics.namespaces;
     return `<div class="card"><p class="wait">No access to nodes: showing namespaces only.</p></div>
-      ${namespaceList(name, metrics.namespaces)}`;
+      ${namespaceList(name, filteredNs, term)}`;
   }
   const nodesTab = nav.tab !== "namespaces";
+  const filteredNodes = term
+    ? metrics.nodes.filter((n) => matchesNode(n, term))
+    : metrics.nodes;
+  const filteredNs = term
+    ? metrics.namespaces.filter((ns) => ns.name.toLowerCase().includes(term))
+    : metrics.namespaces;
   const seg = `<div class="seg" role="group" aria-label="Cluster view">
-    <button data-action="tab" data-tab="nodes" aria-pressed="${nodesTab}">Nodes <span class="n">${metrics.nodes.length}</span></button>
-    <button data-action="tab" data-tab="namespaces" aria-pressed="${!nodesTab}">Namespaces <span class="n">${metrics.namespaces.length}</span></button>
+    <button data-action="tab" data-tab="nodes" aria-pressed="${nodesTab}">Nodes <span class="n">${filteredNodes.length}</span></button>
+    <button data-action="tab" data-tab="namespaces" aria-pressed="${!nodesTab}">Namespaces <span class="n">${filteredNs.length}</span></button>
   </div>`;
-  const body = nodesTab ? nodeList(name, metrics.nodes, nav.open) : namespaceList(name, metrics.namespaces);
+  const body = nodesTab ? nodeList(name, filteredNodes, nav.open, term) : namespaceList(name, filteredNs, term);
   return `<div class="card"><div class="tele">${telemetry(name, metrics)}</div></div>${seg}${body}`;
+}
+
+function matchesNode(node, term) {
+  return node.name.toLowerCase().includes(term)
+    || node.roles.some((r) => r.toLowerCase().includes(term))
+    || node.problems.some((p) => p.toLowerCase().includes(term))
+    || (node.kubelet_version ?? "").toLowerCase().includes(term);
 }
 
 function telemetry(name, metrics) {
@@ -396,7 +413,10 @@ function telemetry(name, metrics) {
   }).join("");
 }
 
-function nodeList(cluster, nodes, open) {
+function nodeList(cluster, nodes, open, term = "") {
+  if (nodes.length === 0 && term) {
+    return `<div class="card"><p class="wait">No nodes match “${escapeHtml(term)}”.</p></div>`;
+  }
   const rows = nodes.map((node) => {
     const expanded = open === node.name;
     const u = node.usage;
@@ -452,12 +472,14 @@ function nodeDetail(cluster, node) {
     <dl class="kv"><dt>Allocatable</dt><dd>${alloc}</dd>${usedLine}${diskLine}<dt>Your pods</dt><dd>${podList}</dd></dl></div>`;
 }
 
-function namespaceList(cluster, namespaces) {
+function namespaceList(cluster, namespaces, term = "") {
   const metrics = metricsOf(cluster);
   const listForbidden = Boolean(metrics?.namespace_list_forbidden);
-  const emptyText = listForbidden
-    ? "Cannot list namespaces (403); add namespaces manually."
-    : "No accessible namespaces found.";
+  const emptyText = term
+    ? `No namespaces match “${escapeHtml(term)}”.`
+    : listForbidden
+      ? "Cannot list namespaces (403); add namespaces manually."
+      : "No accessible namespaces found.";
   const card = namespaces.length > 0
     ? `<div class="card"><div class="list lead">${nsColumns("Ready")}${namespaces.map((ns) => nsRow(cluster, ns, true)).join("")}</div></div>`
     : `<div class="card"><p class="wait">${emptyText}</p></div>`;
@@ -508,27 +530,45 @@ export function namespacePage(nav) {
         <button data-action="tab" data-tab="resources" aria-pressed="${resourcesTab}">Resources <span class="n">${resourceCount(ns)}</span></button>
       </div>`
     : "";
+  const term = (nav.filter ?? "").trim().toLowerCase();
   const hidden = hiddenOf(nav.cluster, nav.namespace).length;
   const hiddenButton = hidden > 0
     ? `<button class="ghost" data-action="hidden" data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}">${hidden} hidden ${hidden === 1 ? "workload" : "workloads"}</button>`
     : "";
   if (resourcesTab) {
-    return `${summary}${seg}${resourcesView(ns.resources)}${hiddenButton}`;
+    return `${summary}${seg}${resourcesView(ns.resources, term)}${hiddenButton}`;
   }
-  const groups = workloads(ns.pods);
+  const filteredPods = Array.isArray(ns.pods) && term
+    ? ns.pods.filter((p) => matchesPod(p, term))
+    : ns.pods;
+  const groups = workloads(filteredPods);
   const emptyPods = ns.pods === null
     ? "Pods could not be listed in this namespace."
-    : "No pods to show in this namespace.";
+    : term
+      ? `No pods match “${escapeHtml(term)}”.`
+      : "No pods to show in this namespace.";
   const body = groups.length > 0
     ? groups.map((group) => workloadCard(nav, group)).join("")
     : `<div class="card"><p class="wait">${emptyPods}</p></div>`;
   return `${summary}${seg}${stale}${body}${hiddenButton}`;
 }
 
-function resourcesView(res) {
+function matchesPod(pod, term) {
+  return pod.name.toLowerCase().includes(term)
+    || pod.workload.name.toLowerCase().includes(term)
+    || pod.workload.kind.toLowerCase().includes(term)
+    || (pod.status ?? "").toLowerCase().includes(term)
+    || (pod.node ?? "").toLowerCase().includes(term);
+}
+
+function resourcesView(res, term = "") {
+  const match = (s) => !term || s.toLowerCase().includes(term);
+  const wlList = (res.workloads ?? []).filter((w) => match(w.name) || match(w.kind));
+  const svcList = (res.services ?? []).filter((s) => match(s.name) || match(s.kind));
+  const pvcList = (res.pvcs ?? []).filter((p) => match(p.name) || match(p.phase));
   const parts = [];
-  if (res.workloads?.length > 0) {
-    const rows = res.workloads.map((w) => {
+  if (wlList.length > 0) {
+    const rows = wlList.map((w) => {
       const lvl = workloadLevel(w);
       const status = w.kind === "CronJob"
         ? (w.suspended ? "suspended" : `${w.ready} active`)
@@ -539,12 +579,12 @@ function resourcesView(res) {
         <span class="r num${tone}">${escapeHtml(status)}</span></div>`;
     });
     parts.push(
-      sectionLabel("Workloads", res.workloads.length),
+      sectionLabel("Workloads", wlList.length),
       `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
     );
   }
-  if (res.services?.length > 0) {
-    const rows = res.services.map((svc) => {
+  if (svcList.length > 0) {
+    const rows = svcList.map((svc) => {
       const ports = svc.ports?.length ? svc.ports.slice(0, 2).join(", ") : "–";
       const allPorts = svc.ports?.join(", ") ?? "";
       return `<div class="row static res-svc-grid"><span class="name m" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</span>
@@ -552,12 +592,12 @@ function resourcesView(res) {
         <span class="r num" title="${escapeHtml(allPorts)}">${escapeHtml(ports)}</span></div>`;
     });
     parts.push(
-      sectionLabel("Services", res.services.length),
+      sectionLabel("Services", svcList.length),
       `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
     );
   }
-  if (res.pvcs?.length > 0) {
-    const rows = res.pvcs.map((pvc) => {
+  if (pvcList.length > 0) {
+    const rows = pvcList.map((pvc) => {
       const lvl = pvcLevel(pvc);
       const tone = lvl === "ok" ? "" : ` ${lvl}`;
       return `<div class="row static res-pvc-grid">${dot(lvl)}<span class="name m" title="${escapeHtml(pvc.name)}">${escapeHtml(pvc.name)}</span>
@@ -565,12 +605,15 @@ function resourcesView(res) {
         <span class="r num${tone}">${escapeHtml(pvc.phase)}</span></div>`;
     });
     parts.push(
-      sectionLabel("Volumes", res.pvcs.length),
+      sectionLabel("Volumes", pvcList.length),
       `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
     );
   }
-  if (res.configmaps != null) {
+  if (res.configmaps != null && !term) {
     parts.push(`<div class="card"><div class="srow"><span class="label">ConfigMaps</span><span class="num">${res.configmaps}</span></div></div>`);
+  }
+  if (parts.length === 0 && term) {
+    return `<div class="card"><p class="wait">No resources match “${escapeHtml(term)}”.</p></div>`;
   }
   return parts.join("");
 }

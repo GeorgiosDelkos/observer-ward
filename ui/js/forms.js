@@ -2,7 +2,7 @@
 // while open: a metrics update must not re-render a half-filled form.
 
 import { escapeHtml } from "./format.js";
-import { clusters } from "./model.js";
+import { clusters, serverConfig } from "./model.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -426,6 +426,316 @@ function addHtml(fixed) {
   </form>`;
 }
 
+// ── Edit ────────────────────────────────────────
+
+/**
+ * Render the edit form for an existing cluster or SSH host into `root`.
+ * Preserves hidden workloads, `display_name`, and `prometheus` on the backend.
+ */
+export function mountEdit(root, { name, onSaved, onResize }) {
+  const existing = serverConfig(name);
+  if (!existing) {
+    root.innerHTML = '<div class="card"><p class="err">Source not found.</p></div>';
+    return;
+  }
+  const isK8s = existing.type === "k8s";
+  root.innerHTML = editHtml(existing);
+  const formEl = root.querySelector("form");
+  const $ = (id) => formEl.querySelector(`#${id}`);
+  const error = $("e-error");
+
+  function showError(message) {
+    error.textContent = message;
+    error.hidden = !message;
+    onResize();
+  }
+
+  async function browse(command, input) {
+    showError("");
+    const buttons = formEl.querySelectorAll("[data-browse]");
+    for (const b of buttons) {
+      b.disabled = true;
+    }
+    try {
+      const path = await invoke(command, { current: input.value.trim() || null });
+      if (path) {
+        input.value = path;
+      }
+      return path;
+    } catch (err) {
+      showError(String(err));
+      return null;
+    } finally {
+      for (const b of buttons) {
+        b.disabled = false;
+      }
+    }
+  }
+
+  if (isK8s) {
+    const kubeconfig = $("e-kubeconfig");
+    const context = $("e-context");
+    const autoDiscover = $("e-auto-discover");
+    const filter = $("e-ns-filter");
+    const form = {
+      available: [],
+      selected: new Set((existing.namespaces ?? []).map((ns) => ns.name)),
+      seq: 0,
+    };
+
+    function syncAuto() {
+      const enabled = autoDiscover.checked;
+      $("e-ns-field").hidden = enabled;
+      onResize();
+    }
+
+    function renderChips() {
+      const term = filter.value.trim().toLowerCase();
+      const names = new Set([...form.available, ...form.selected]);
+      const chips = [...names]
+        .filter((n) => !term || n.toLowerCase().includes(term))
+        .sort()
+        .map((n) => {
+          const on = form.selected.has(n);
+          return `<button type="button" class="ns-chip" data-ns="${escapeHtml(n)}" aria-pressed="${on}">${escapeHtml(n)}</button>`;
+        });
+      $("e-ns-chips").innerHTML = chips.length > 0
+        ? chips.join("")
+        : '<span class="hint">Type a namespace and press Enter.</span>';
+      $("e-ns-count").textContent = form.selected.size > 0 ? `${form.selected.size} selected` : "";
+      onResize();
+    }
+
+    async function loadNamespaces() {
+      form.seq += 1;
+      const seq = form.seq;
+      const ctx = context.value.trim();
+      if (!ctx || autoDiscover.checked) {
+        renderChips();
+        return;
+      }
+      $("e-ns-state").textContent = "Loading namespaces…";
+      try {
+        const names = await invoke("list_namespaces", {
+          kubeconfig: kubeconfig.value.trim() || null,
+          context: ctx,
+        });
+        if (seq !== form.seq) {
+          return;
+        }
+        form.available = names;
+        $("e-ns-state").textContent = "";
+      } catch {
+        if (seq !== form.seq) {
+          return;
+        }
+        $("e-ns-state").textContent = "Could not list namespaces; type them instead.";
+      }
+      renderChips();
+    }
+
+    async function loadContexts(path) {
+      form.seq += 1;
+      const seq = form.seq;
+      try {
+        const summary = await invoke("inspect_kubeconfig", { path });
+        if (seq !== form.seq) {
+          return;
+        }
+        $("e-contexts").innerHTML = summary.contexts
+          .map((c) => `<option value="${escapeHtml(c)}"></option>`)
+          .join("");
+      } catch (err) {
+        if (seq === form.seq && path) {
+          showError(String(err));
+        }
+      }
+    }
+
+    function addTyped() {
+      const n = filter.value.trim();
+      if (!n) {
+        return true;
+      }
+      if (n.includes("/")) {
+        showError("A namespace name cannot contain '/'.");
+        return false;
+      }
+      form.selected.add(n);
+      filter.value = "";
+      renderChips();
+      return true;
+    }
+
+    formEl.addEventListener("click", async (e) => {
+      const chip = e.target.closest(".ns-chip");
+      if (chip) {
+        const n = chip.dataset.ns;
+        if (form.selected.has(n)) {
+          form.selected.delete(n);
+        } else {
+          form.selected.add(n);
+        }
+        renderChips();
+        return;
+      }
+      if (e.target.closest('[data-browse="kubeconfig"]')) {
+        const path = await browse("pick_kubeconfig", kubeconfig);
+        if (path) {
+          await loadContexts(path);
+          await loadNamespaces();
+        }
+      }
+    });
+
+    kubeconfig.addEventListener("change", () => {
+      const path = kubeconfig.value.trim() || null;
+      loadContexts(path);
+      loadNamespaces();
+    });
+    context.addEventListener("change", () => loadNamespaces());
+    autoDiscover.addEventListener("change", () => {
+      syncAuto();
+      if (!autoDiscover.checked && form.available.length === 0) {
+        loadNamespaces();
+      }
+    });
+    filter.addEventListener("input", renderChips);
+    filter.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addTyped();
+      }
+    });
+
+    formEl.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showError("");
+      if (!autoDiscover.checked && filter.value.trim() && !addTyped()) {
+        return;
+      }
+      const ctx = context.value.trim();
+      if (!ctx) {
+        showError("Pick a context.");
+        return;
+      }
+      const auto = autoDiscover.checked;
+      if (!auto && form.selected.size === 0) {
+        showError("Pick at least one namespace to watch.");
+        return;
+      }
+      const submit = $("e-submit");
+      submit.disabled = true;
+      try {
+        const config = await invoke("update_server", {
+          originalName: existing.name,
+          server: {
+            type: "k8s",
+            name: existing.name,
+            kubeconfig: kubeconfig.value.trim() || null,
+            context: ctx,
+            auto_discover: auto,
+            namespaces: auto ? [] : [...form.selected].map((ns) => ({ name: ns })),
+          },
+        });
+        onSaved(config);
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+
+    syncAuto();
+    renderChips();
+    loadContexts(existing.kubeconfig ?? null);
+    if (!autoDiscover.checked) {
+      loadNamespaces();
+    }
+    context.focus();
+  } else {
+    formEl.addEventListener("click", async (e) => {
+      if (e.target.closest('[data-browse="key"]')) {
+        await browse("pick_ssh_key", $("e-key"));
+      }
+    });
+
+    formEl.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showError("");
+      const val = (id) => $(id).value.trim();
+      const port = Number.parseInt(val("e-port"), 10);
+      if (!val("e-host") || !val("e-user")) {
+        showError("Fill in host and user.");
+        return;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        showError("The port must be between 1 and 65535.");
+        return;
+      }
+      const submit = $("e-submit");
+      submit.disabled = true;
+      try {
+        const config = await invoke("update_server", {
+          originalName: existing.name,
+          server: {
+            type: "ssh",
+            name: existing.name,
+            host: val("e-host"),
+            port,
+            user: val("e-user"),
+            key_path: val("e-key") || null,
+          },
+        });
+        onSaved(config);
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+
+    $("e-host").focus();
+  }
+}
+
+function editHtml(server) {
+  if (server.type === "k8s") {
+    const checked = server.auto_discover === true ? " checked" : "";
+    return `<form class="form" novalidate autocomplete="off">
+      <div class="card fields">
+        <div class="field"><label for="e-kubeconfig">Kubeconfig</label>
+          <div class="with-button"><input id="e-kubeconfig" type="text" placeholder="~/.kube/config" value="${escapeHtml(server.kubeconfig ?? "")}" spellcheck="false">
+          <button type="button" class="pill" data-browse="kubeconfig">Browse</button></div></div>
+        <div class="field"><label for="e-context">Context</label>
+          <input id="e-context" type="text" list="e-contexts" value="${escapeHtml(server.context ?? "")}" spellcheck="false"><datalist id="e-contexts"></datalist></div>
+        <div class="srow"><label for="e-auto-discover">Auto-discover allowed namespaces</label>
+          <label class="toggle"><input type="checkbox" id="e-auto-discover"${checked}><span></span></label></div>
+        <div class="field" id="e-ns-field"><label for="e-ns-filter">Namespaces <span class="hint" id="e-ns-count"></span></label>
+          <input id="e-ns-filter" type="text" placeholder="Filter, or type one and press Enter" spellcheck="false">
+          <div class="ns-chips" id="e-ns-chips"></div>
+          <span class="hint" id="e-ns-state"></span></div>
+      </div>
+      <p class="form-error" id="e-error" role="alert" hidden></p>
+      <button type="submit" class="pill primary wide" id="e-submit">Save changes</button>
+    </form>`;
+  }
+  return `<form class="form" novalidate autocomplete="off">
+    <div class="card fields">
+      <div class="field split">
+        <div><label for="e-host">Host</label><input id="e-host" type="text" value="${escapeHtml(server.host ?? "")}" spellcheck="false"></div>
+        <div class="port"><label for="e-port">Port</label><input id="e-port" type="number" value="${escapeHtml(String(server.port ?? 22))}" min="1" max="65535"></div>
+      </div>
+      <div class="field"><label for="e-user">User</label><input id="e-user" type="text" value="${escapeHtml(server.user ?? "")}" spellcheck="false"></div>
+      <div class="field"><label for="e-key">Private key</label>
+        <div class="with-button"><input id="e-key" type="text" placeholder="~/.ssh/id_ed25519 (optional; uses ssh-agent)" value="${escapeHtml(server.key_path ?? "")}" spellcheck="false">
+        <button type="button" class="pill" data-browse="key">Browse</button></div></div>
+    </div>
+    <p class="form-error" id="e-error" role="alert" hidden></p>
+    <button type="submit" class="pill primary wide" id="e-submit">Save changes</button>
+  </form>`;
+}
+
 // ── Settings ────────────────────────────────────
 
 /** Render the settings page into `root`; `onSaved()` runs after a save. */
@@ -543,6 +853,7 @@ export function mountSettings(root, { onSaved, onResize }) {
       warn_threshold: warn,
       crit_threshold: crit,
       terminal: $("s-terminal").value || "terminal",
+      global_shortcut: $("s-shortcut").value.trim() || null,
       notifications_enabled: $("s-notify").checked,
       grafana: url
         ? { name: GRAFANA_CONN_NAME, url, verify_tls: $("s-tls").checked, enabled: $("s-grafana").checked }
@@ -596,6 +907,7 @@ async function loadSettings($, error) {
     $("s-warn").value = config.warn_threshold ?? 60;
     $("s-crit").value = config.crit_threshold ?? 85;
     $("s-terminal").value = config.terminal ?? "terminal";
+    $("s-shortcut").value = config.global_shortcut ?? "";
     $("s-notify").checked = config.notifications_enabled ?? false;
     const grafana = config.grafana ?? null;
     $("s-grafana").checked = Boolean(grafana?.enabled);
@@ -641,6 +953,8 @@ function settingsHtml() {
           <option value="wezterm">WezTerm</option>
         </select>
       </label>
+      <div class="field"><label for="s-shortcut">Global shortcut</label>
+        <input id="s-shortcut" type="text" placeholder="CmdOrCtrl+Shift+O (blank to disable)" spellcheck="false"></div>
     </div>
     <div class="sec"><span class="label">Grafana alerts</span></div>
     <div class="card rows">

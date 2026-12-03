@@ -23,7 +23,7 @@ use commands::{
     has_grafana_token, hide_workload, inspect_kubeconfig, k8s_login, list_namespaces,
     open_pod_logs, open_ssh_terminal, open_url, pick_kubeconfig, pick_ssh_key, quit_app,
     refresh_now, remove_server, rename_server, resize_window, save_settings, set_grafana_token,
-    set_prometheus, show_workload, test_grafana_connection, unwatch_namespace,
+    set_prometheus, show_workload, test_grafana_connection, unwatch_namespace, update_server,
 };
 use config::ConfigStore;
 use grafana::TokenEpoch;
@@ -50,6 +50,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = config::config_path()?;
     let initial_config = config::load_config_or_default(&config_path);
+    let initial_shortcut = initial_config.global_shortcut.clone();
     let config = Arc::new(ConfigStore::new(config_path, initial_config));
     let is_window_visible = Arc::new(AtomicBool::new(false));
     let poll_wake = Arc::new(Notify::new());
@@ -63,6 +64,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        tray::toggle_popover(app);
+                    }
+                })
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(Arc::clone(&config))
@@ -75,6 +85,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             get_config,
             save_settings,
             add_server,
+            update_server,
             pick_kubeconfig,
             pick_ssh_key,
             inspect_kubeconfig,
@@ -102,6 +113,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .setup(move |app| {
             setup_tray_and_window(app, &is_window_visible, &poll_wake)?;
+            if let Some(hotkey) = initial_shortcut.as_deref()
+                && let Err(e) = tray::apply_global_shortcut(app.handle(), Some(hotkey))
+            {
+                tracing::warn!("could not register global shortcut '{hotkey}': {e}");
+            }
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);

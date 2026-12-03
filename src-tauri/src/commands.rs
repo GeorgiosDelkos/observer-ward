@@ -73,6 +73,8 @@ pub(crate) enum CommandError {
     UrlScheme,
     #[error("failed to open url")]
     OpenUrl(#[source] std::io::Error),
+    #[error("invalid or unavailable global shortcut")]
+    GlobalShortcut(#[from] tauri_plugin_global_shortcut::Error),
 }
 
 impl Serialize for CommandError {
@@ -99,6 +101,7 @@ pub(crate) async fn get_config(store: State<'_, Arc<ConfigStore>>) -> CommandRes
 
 #[tauri::command]
 pub(crate) async fn save_settings(
+    app: tauri::AppHandle,
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
     settings: Settings,
@@ -107,14 +110,106 @@ pub(crate) async fn save_settings(
     if let Some(grafana) = settings.grafana.as_ref().filter(|g| g.enabled) {
         grafana::validate_url(&grafana.url)?;
     }
-    let next = store
+    let previous = store.snapshot().await.global_shortcut;
+    let next_shortcut = settings.global_shortcut.clone();
+    if next_shortcut != previous {
+        crate::tray::apply_global_shortcut(&app, next_shortcut.as_deref())?;
+    }
+    let next = match store
         .update(|config| {
             settings.apply_to(config);
             Ok::<_, CommandError>(())
         })
+        .await
+    {
+        Ok(next) => next,
+        Err(err) => {
+            if next_shortcut != previous {
+                let _ = crate::tray::apply_global_shortcut(&app, previous.as_deref());
+            }
+            return Err(err);
+        }
+    };
+    wake.0.notify_one();
+    Ok(next)
+}
+
+/// Update an existing cluster or SSH host in place without losing its position,
+/// `display_name`, `prometheus` setting, or hidden workloads.
+#[tauri::command]
+pub(crate) async fn update_server(
+    store: State<'_, Arc<ConfigStore>>,
+    wake: State<'_, WakeState>,
+    original_name: String,
+    server: ServerConfig,
+) -> CommandResult<AppConfig> {
+    let existing = store.snapshot().await;
+    let Some(before) = existing.server(&original_name) else {
+        return Err(CommandError::UnknownServer(original_name));
+    };
+    if let (ServerConfig::K8s(prev), ServerConfig::K8s(next)) = (before, &server)
+        && (prev.kubeconfig != next.kubeconfig || prev.context != next.context)
+    {
+        validate_new_server(&server).await?;
+    }
+    let next = store
+        .update(|config| apply_server_edit(config, &original_name, server))
         .await?;
     wake.0.notify_one();
     Ok(next)
+}
+
+fn apply_server_edit(
+    config: &mut AppConfig,
+    original_name: &str,
+    mut updated: ServerConfig,
+) -> CommandResult<()> {
+    let Some(slot) = config
+        .servers
+        .iter_mut()
+        .find(|s| s.name().as_str() == original_name)
+    else {
+        return Err(CommandError::UnknownServer(original_name.to_string()));
+    };
+    match (&*slot, &mut updated) {
+        (ServerConfig::K8s(prev), ServerConfig::K8s(next)) => {
+            next.validate_namespaces()?;
+            if next.display_name.is_none() {
+                next.display_name.clone_from(&prev.display_name);
+            }
+            if next.prometheus.is_none() {
+                next.prometheus.clone_from(&prev.prometheus);
+            }
+            // Carry over hidden workloads for namespaces that remain watched.
+            for ns in &mut next.namespaces {
+                if let Some(old_ns) = prev.namespace(&ns.name) {
+                    ns.hidden.extend(old_ns.hidden.iter().cloned());
+                }
+            }
+            // In auto-discover mode, hidden-workload slots live in `namespaces`;
+            // keep any previously stored hidden rules when switching/staying on.
+            if next.auto_discover == Some(true) {
+                for old_ns in &prev.namespaces {
+                    if !old_ns.hidden.is_empty() && next.namespace(&old_ns.name).is_none() {
+                        next.namespaces.push(old_ns.clone());
+                    }
+                }
+            }
+        }
+        (ServerConfig::Ssh(prev), ServerConfig::Ssh(next)) => {
+            if next.display_name.is_none() {
+                next.display_name.clone_from(&prev.display_name);
+            }
+        }
+        (ServerConfig::K8s(_), ServerConfig::Ssh(_)) => {
+            return Err(wrong_kind(original_name.to_string(), "a Kubernetes"));
+        }
+        (ServerConfig::Ssh(_), ServerConfig::K8s(_)) => {
+            return Err(wrong_kind(original_name.to_string(), "an SSH"));
+        }
+    }
+    *slot = updated;
+    Ok(())
 }
 
 /// Set or clear the user-facing `display_name` of server `name`, persisted in
@@ -722,8 +817,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        CommandError, hidden_mut, is_http_url, open_url, prometheus_field, unhide_workload,
-        unwatch, validate_new_server,
+        CommandError, apply_server_edit, hidden_mut, is_http_url, open_url, prometheus_field,
+        unhide_workload, unwatch, validate_new_server,
     };
     use crate::config::{
         AppConfig, K8sTarget, ServerConfig, SshTarget, WatchedNamespace, WorkloadRef,
@@ -913,6 +1008,39 @@ mod tests {
         let json = serde_json::to_value(&err).expect("serialize");
 
         assert_eq!(json, "failed to open url: no browser");
+    }
+
+    #[test]
+    fn apply_server_edit_preserves_hidden_workloads_and_display_name() {
+        let mut config = AppConfig {
+            servers: vec![cluster("prod", "prod", &["default", "s3"]), bastion()],
+            ..AppConfig::default()
+        };
+        let api = WorkloadRef {
+            kind: "Deployment".to_string(),
+            name: "api".to_string(),
+        };
+        hidden_mut(&mut config, "prod".to_string(), "s3", false)
+            .expect("hide")
+            .insert(api.clone());
+        config.servers[0].set_display_name(Some("Production".to_string()));
+
+        // Edit the cluster: change context and drop `default`, keeping `s3`.
+        let edited = cluster("prod", "prod-v2", &["s3", "payments"]);
+        apply_server_edit(&mut config, "prod", edited).expect("edit cluster");
+        let ServerConfig::K8s(prod) = &config.servers[0] else {
+            panic!("expected k8s");
+        };
+        assert_eq!(prod.context, "prod-v2");
+        assert_eq!(prod.display_name.as_deref(), Some("Production"));
+        assert!(prod.namespace("s3").expect("s3").hidden.contains(&api));
+        assert!(prod.namespace("payments").is_some());
+
+        // Switching kind is refused.
+        assert!(matches!(
+            apply_server_edit(&mut config, "prod", bastion()),
+            Err(CommandError::WrongServerKind { .. })
+        ));
     }
 
     #[test]

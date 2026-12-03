@@ -17,9 +17,11 @@ pub(crate) enum SshError {
     KeyLoadTask(#[source] tokio::task::JoinError),
     #[error("failed to connect to ssh-agent ($SSH_AUTH_SOCK)")]
     AgentConnect(#[source] russh::keys::Error),
+    #[error("ssh-agent timed out")]
+    AgentTimeout,
     #[error("failed to list identities from ssh-agent")]
     AgentIdentities(#[source] russh::keys::Error),
-    #[error("ssh-agent has no identities loaded")]
+    #[error("ssh-agent has no identities loaded (add your key with ssh-add)")]
     NoAgentIdentities,
     #[error("SSH connection to {addr} failed")]
     Connect {

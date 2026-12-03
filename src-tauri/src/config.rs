@@ -1638,7 +1638,14 @@ mod tests {
         ] {
             let parsed: ServerConfig = serde_json::from_str(raw).expect(raw);
             match parsed {
-                ServerConfig::Ssh(target) => assert_eq!(target.key_path, None, "{raw}"),
+                ServerConfig::Ssh(target) => {
+                    assert_eq!(target.key_path, None, "{raw}");
+                    let out = serde_json::to_value(&target).expect("serialize");
+                    assert!(
+                        out.get("key_path").is_none(),
+                        "unset key_path omitted from JSON"
+                    );
+                }
                 ServerConfig::K8s(_) => panic!("expected ssh"),
             }
         }

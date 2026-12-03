@@ -4,11 +4,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use russh::client;
+use russh::client::{self, AuthResult};
+use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::key::PrivateKeyWithHashAlg;
-use russh::keys::{PublicKey, load_public_key, load_secret_key};
-use russh::{Channel, ChannelMsg, Disconnect};
+use russh::keys::{HashAlg, PublicKey, load_public_key, load_secret_key};
+use russh::{AgentAuthError, Channel, ChannelMsg, Disconnect, MethodKind};
 
 use crate::config::{SshTarget, expand_tilde};
 use crate::metrics::{HostMetrics, NetSample, Usage};
@@ -25,6 +26,10 @@ use parse::{CpuSample, parse_cpu_stat, parse_disk, parse_meminfo, parse_network}
 
 const SEPARATOR: &str = "---SEPARATOR---";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Upper bound on local `ssh-agent` connect / identity list / sign calls so a
+/// dead agent socket or unanswered hardware touch never blocks the whole poll.
+const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a channel close may take before it is abandoned.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -52,14 +57,14 @@ fn ssh_connect_addr(host: &str, port: u16) -> String {
 
 /// Run on the remote host; the sections are split on [`SEPARATOR`].
 /// Reads `/proc/stat` and `/proc/meminfo` directly so CPU and memory figures
-/// are locale-independent, accurate across intervals, and require no `top`
-/// or `free` invocation.
+/// are locale-independent, accurate across intervals, and portable across GNU
+/// and BusyBox/Alpine hosts.
 const METRICS_COMMAND: &str = "\
-    head -1 /proc/stat; \
+    head -n 1 /proc/stat; \
     echo '---SEPARATOR---'; \
     cat /proc/meminfo; \
     echo '---SEPARATOR---'; \
-    df -P -B1 /; \
+    df -P /; \
     echo '---SEPARATOR---'; \
     cat /proc/net/dev";
 
@@ -133,12 +138,20 @@ impl SshBackend {
     }
 
     /// Establish an SSH connection and authenticate with either an unencrypted
-    /// private key file or `ssh-agent` (`$SSH_AUTH_SOCK`). Passphrase-protected
-    /// key files fall back to `ssh-agent` automatically, prioritizing the
-    /// matching `.pub` identity when present.
+    /// private key file or `ssh-agent` (`$SSH_AUTH_SOCK`). Local key loading
+    /// and agent identity checks run before the remote handshake so a missing
+    /// or empty agent never spams the remote `sshd`.
     async fn connect(&self) -> Result<client::Handle<SshHandler>, SshError> {
         let target = &self.target;
         let auth_mode = load_auth_mode(target.key_path.as_deref()).await?;
+
+        let prepared = match auth_mode {
+            AuthMode::Key(key) => PreparedAuth::Key(key),
+            AuthMode::Agent { preferred } => {
+                let (agent, identities) = connect_agent_and_list(preferred.as_ref()).await?;
+                PreparedAuth::Agent { agent, identities }
+            }
+        };
 
         let config = Arc::new(client::Config::default());
         let addr = ssh_connect_addr(&target.host, target.port);
@@ -147,14 +160,17 @@ impl SshBackend {
             .await
             .map_err(|source| SshError::Connect { addr, source })?;
 
-        let rsa_hash = handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(SshError::Auth)?
-            .flatten();
-
-        match auth_mode {
-            AuthMode::Key(key) => {
+        match prepared {
+            PreparedAuth::Key(key) => {
+                let rsa_hash = if key.algorithm().is_rsa() {
+                    handle
+                        .best_supported_rsa_hash()
+                        .await
+                        .map_err(SshError::Auth)?
+                        .flatten()
+                } else {
+                    None
+                };
                 let key_with_alg = PrivateKeyWithHashAlg::new(key, rsa_hash);
                 let auth_result = handle
                     .authenticate_publickey(&target.user, key_with_alg)
@@ -166,9 +182,11 @@ impl SshBackend {
                     });
                 }
             }
-            AuthMode::Agent { preferred } => {
-                authenticate_with_agent(&mut handle, &target.user, preferred.as_ref(), rsa_hash)
-                    .await?;
+            PreparedAuth::Agent {
+                mut agent,
+                identities,
+            } => {
+                authenticate_with_agent(&mut handle, &target.user, &mut agent, identities).await?;
             }
         }
 
@@ -195,6 +213,7 @@ impl SshBackend {
     }
 
     async fn disconnect(&mut self) {
+        self.prev_cpu = None;
         let Some(session) = self.session.take() else {
             return;
         };
@@ -214,69 +233,156 @@ enum AuthMode {
     Agent { preferred: Option<PublicKey> },
 }
 
+enum PreparedAuth {
+    Key(Arc<russh::keys::PrivateKey>),
+    Agent {
+        agent: AgentClient<tokio::net::UnixStream>,
+        identities: Vec<AgentIdentity>,
+    },
+}
+
+/// Whether `path` looks like a passphrase-protected private key file that
+/// `russh::keys::load_secret_key(..., None)` cannot decrypt directly (OpenSSH,
+/// PKCS#8 `ENCRYPTED PRIVATE KEY`, legacy PEM `DEK-Info`, or encrypted `.ppk`).
+fn looks_encrypted_key(path: &Path, err: &russh::keys::Error) -> bool {
+    if matches!(err, russh::keys::Error::KeyIsEncrypted) {
+        return true;
+    }
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    contents.contains("BEGIN ENCRYPTED PRIVATE KEY")
+        || contents.contains("Proc-Type: 4,ENCRYPTED")
+        || contents.contains("DEK-Info:")
+        || (contents.starts_with("PuTTY-User-Key-File")
+            && contents
+                .lines()
+                .any(|line| line.starts_with("Encryption:") && !line.ends_with("none")))
+}
+
 async fn load_auth_mode(key_path: Option<&Path>) -> Result<AuthMode, SshError> {
     let Some(path) = key_path else {
         return Ok(AuthMode::Agent { preferred: None });
     };
-    let expanded = expand_tilde(path);
-    let load_path = expanded.clone();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let key = load_secret_key(&load_path, None);
-        match key {
-            Ok(key) => Ok(AuthMode::Key(Arc::new(key))),
-            Err(russh::keys::Error::KeyIsEncrypted) => {
-                // Passphrase-protected key: fall back to ssh-agent, preferring
-                // the matching `.pub` key if it sits beside the private key.
-                let mut pub_os = load_path.into_os_string();
-                pub_os.push(".pub");
-                let preferred = load_public_key(Path::new(&pub_os)).ok();
-                Ok(AuthMode::Agent { preferred })
-            }
-            Err(source) => Err(SshError::LoadKey {
-                path: load_path,
-                source,
-            }),
+    let load_path = expand_tilde(path);
+    tokio::task::spawn_blocking(move || match load_secret_key(&load_path, None) {
+        Ok(key) => Ok(AuthMode::Key(Arc::new(key))),
+        Err(source) if looks_encrypted_key(&load_path, &source) => {
+            // Passphrase-protected key: fall back to ssh-agent, preferring
+            // the matching `.pub` key if it sits beside the private key.
+            let mut pub_os = load_path.into_os_string();
+            pub_os.push(".pub");
+            let preferred = load_public_key(Path::new(&pub_os)).ok();
+            Ok(AuthMode::Agent { preferred })
         }
+        Err(source) => Err(SshError::LoadKey {
+            path: load_path,
+            source,
+        }),
     })
     .await
-    .map_err(SshError::KeyLoadTask)??;
-    Ok(loaded)
+    .map_err(SshError::KeyLoadTask)?
+}
+
+/// Reorder `identities` so an identity matching `preferred`'s key material
+/// (ignoring comment differences between `.pub` files and `ssh-agent`) is
+/// tried first.
+fn prioritize_identity(identities: &mut [AgentIdentity], preferred: Option<&PublicKey>) {
+    let Some(wanted) = preferred else {
+        return;
+    };
+    if let Some(pos) = identities
+        .iter()
+        .position(|id| id.public_key().key_data() == wanted.key_data())
+    {
+        identities.swap(0, pos);
+    }
+}
+
+async fn connect_agent_and_list(
+    preferred: Option<&PublicKey>,
+) -> Result<(AgentClient<tokio::net::UnixStream>, Vec<AgentIdentity>), SshError> {
+    let mut agent = tokio::time::timeout(AGENT_TIMEOUT, AgentClient::connect_env())
+        .await
+        .map_err(|_| SshError::AgentTimeout)?
+        .map_err(SshError::AgentConnect)?;
+    let mut identities = tokio::time::timeout(AGENT_TIMEOUT, agent.request_identities())
+        .await
+        .map_err(|_| SshError::AgentTimeout)?
+        .map_err(SshError::AgentIdentities)?;
+    if identities.is_empty() {
+        return Err(SshError::NoAgentIdentities);
+    }
+    prioritize_identity(&mut identities, preferred);
+    Ok((agent, identities))
 }
 
 async fn authenticate_with_agent(
     handle: &mut client::Handle<SshHandler>,
     user: &str,
-    preferred: Option<&PublicKey>,
-    rsa_hash: Option<russh::keys::HashAlg>,
+    agent: &mut AgentClient<tokio::net::UnixStream>,
+    identities: Vec<AgentIdentity>,
 ) -> Result<(), SshError> {
-    let mut agent = AgentClient::connect_env()
-        .await
-        .map_err(SshError::AgentConnect)?;
-    let identities = agent
-        .request_identities()
-        .await
-        .map_err(SshError::AgentIdentities)?;
-    if identities.is_empty() {
-        return Err(SshError::NoAgentIdentities);
-    }
-    let mut keys: Vec<PublicKey> = identities
-        .into_iter()
-        .map(|id| id.public_key().into_owned())
-        .collect();
-    if let Some(wanted) = preferred
-        && let Some(pos) = keys.iter().position(|key| key == wanted)
-    {
-        keys.swap(0, pos);
-    }
-    for key in keys {
-        let hash = key.algorithm().is_rsa().then_some(rsa_hash).flatten();
-        let result = handle
-            .authenticate_publickey_with(user, key, hash, &mut agent)
-            .await
-            .map_err(SshError::AgentAuth)?;
-        if result.success() {
-            return Ok(());
+    let mut cached_rsa_hash: Option<Option<HashAlg>> = None;
+    let mut last_key_err: Option<AgentAuthError> = None;
+
+    for identity in identities {
+        let is_rsa = identity.public_key().algorithm().is_rsa();
+        let hash = if is_rsa {
+            if let Some(h) = cached_rsa_hash {
+                h
+            } else {
+                let h = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(SshError::Auth)?
+                    .flatten();
+                cached_rsa_hash = Some(h);
+                h
+            }
+        } else {
+            None
+        };
+
+        let attempt = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                tokio::time::timeout(
+                    AGENT_TIMEOUT,
+                    handle.authenticate_publickey_with(user, key, hash, agent),
+                )
+                .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                tokio::time::timeout(
+                    AGENT_TIMEOUT,
+                    handle.authenticate_certificate_with(user, certificate, hash, agent),
+                )
+                .await
+            }
+        };
+
+        match attempt {
+            Ok(Ok(AuthResult::Success)) => return Ok(()),
+            Ok(Ok(AuthResult::Failure {
+                remaining_methods, ..
+            })) => {
+                // Stop immediately once sshd closes publickey auth (e.g.
+                // MaxAuthTries reached) instead of sending on a dead session.
+                if !remaining_methods.contains(&MethodKind::PublicKey) {
+                    break;
+                }
+            }
+            Ok(Err(AgentAuthError::Key(err))) => {
+                tracing::debug!("ssh-agent declined signing with an identity: {err}");
+                last_key_err = Some(AgentAuthError::Key(err));
+            }
+            Ok(Err(err @ AgentAuthError::Send(_))) => return Err(SshError::AgentAuth(err)),
+            Err(_) => return Err(SshError::AgentTimeout),
         }
+    }
+
+    if let Some(err) = last_key_err {
+        return Err(SshError::AgentAuth(err));
     }
     Err(SshError::AuthRejected {
         user: user.to_string(),
@@ -402,6 +508,39 @@ mod tests {
     #[tokio::test]
     async fn empty_key_path_selects_agent_auth() {
         let mode = load_auth_mode(None).await.expect("agent mode");
+        assert!(matches!(mode, AuthMode::Agent { preferred: None }));
+    }
+
+    #[test]
+    fn prioritize_identity_ignores_public_key_comment() {
+        const ED_A: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIDycHHcyGYpjMSjryJMZnj8VW3vMaGXrJhpx2LI77tJk";
+        const ED_B: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIMPTQHEjtDcwWq5BXYA2mbO+OS77TWQ1FWTZOWrR+12u";
+
+        let agent_a = russh::keys::parse_public_key_base64(ED_A).expect("a");
+        let agent_b = russh::keys::parse_public_key_base64(ED_B).expect("b");
+        let pub_file_b =
+            PublicKey::from_openssh(&format!("ssh-ed25519 {ED_B} user@workstation")).expect("pub");
+        assert_ne!(
+            agent_b, pub_file_b,
+            "PublicKey PartialEq includes comment, so naive == would fail"
+        );
+
+        let mut identities = vec![AgentIdentity::from(agent_a), AgentIdentity::from(agent_b)];
+        prioritize_identity(&mut identities, Some(&pub_file_b));
+        assert_eq!(identities[0].public_key().key_data(), pub_file_b.key_data());
+    }
+
+    #[tokio::test]
+    async fn pkcs8_encrypted_key_falls_back_to_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = dir.path().join("id_pkcs8");
+        std::fs::write(
+            &key,
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        )
+        .expect("write");
+
+        let mode = load_auth_mode(Some(&key)).await.expect("fallback");
         assert!(matches!(mode, AuthMode::Agent { preferred: None }));
     }
 }

@@ -8,20 +8,23 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Namespace, Node, Pod};
 use kube::Client;
 use kube::api::{Api, ListParams};
 use kube::config::Kubeconfig;
+use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::config::K8sTarget;
+use crate::config::{K8sTarget, PrometheusService};
 use crate::metrics::{
-    ClusterCapacity, ClusterMetrics, NamespaceMetrics, NetRate, NetSample, NodeMetrics, PodMetrics,
-    Requested, ResourceUsage, Resources, Usage,
+    ClusterCapacity, ClusterMetrics, NamespaceMetrics, NamespaceResources, NetRate, NetSample,
+    NodeMetrics, PodMetrics, Requested, ResourceUsage, Resources, Usage,
 };
 
+mod discover;
 mod error;
 mod events;
 mod exec_auth;
@@ -34,6 +37,7 @@ mod pods;
 mod prometheus;
 mod quantity;
 mod requests;
+mod resources;
 mod stats;
 
 pub(crate) use error::K8sError;
@@ -56,6 +60,24 @@ use stats::{
 
 const KUBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KUBE_READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum number of namespaces polled concurrently per cluster so clusters
+/// with dozens of auto-discovered namespaces stay lightweight on sockets and
+/// API server load.
+const MAX_CONCURRENT_NAMESPACES: usize = 8;
+
+/// Per-namespace budget for listing pods and pod metrics.
+const PODS_BUDGET: Duration = Duration::from_secs(8);
+
+/// Auto-discovery state for an in-cluster Prometheus service under the current
+/// client. Reset whenever the client is rebuilt or the user edits `prometheus`.
+#[derive(Debug, Default)]
+enum PrometheusDiscovery {
+    #[default]
+    Pending,
+    Found(PrometheusService),
+    None,
+}
 
 /// CPU (fractional cores) and memory (bytes).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -108,21 +130,75 @@ pub(crate) struct K8sBackend {
     /// when connecting, before the plugin first runs, so a poll that times
     /// out while the plugin waits can still be told apart.
     credential_plugin: bool,
+    /// Default namespace configured on the kubeconfig context, used as a
+    /// fallback seed when cluster-wide namespace listing is forbidden.
+    context_namespace: Option<String>,
+    /// Auto-discovered Prometheus service for exec-auth / `auto_discover`
+    /// clusters when `target.prometheus` is unset and kubelet stats are
+    /// forbidden.
+    discovered_prometheus: PrometheusDiscovery,
 }
 
-/// Cluster-wide reads the current client was refused.
+/// Cluster-wide reads the current client was refused, packed into a bitmask.
 #[derive(Debug, Default)]
-struct Refusals {
+struct Refusals(u8);
+
+impl Refusals {
     /// Listing pods in all namespaces; not retried until reconnect.
-    requests: bool,
+    const REQUESTS: u8 = 1 << 0;
     /// Listing nodes, which was logged. Unlike the others the node list is
     /// still requested every poll: with nothing else required, it is what
     /// notices expired credentials or an unreachable cluster, since failed
     /// namespace listings only degrade.
-    nodes: bool,
+    const NODES: u8 = 1 << 1;
     /// Kubelet stats on every node (no `nodes/proxy`); not retried until
     /// reconnect.
-    stats: bool,
+    const STATS: u8 = 1 << 2;
+    /// Cluster-wide `list namespaces` for auto-discovery; not retried until
+    /// reconnect.
+    const NAMESPACES: u8 = 1 << 3;
+    /// Cluster-wide `metrics.k8s.io/nodes`; not retried until reconnect.
+    const NODE_METRICS: u8 = 1 << 4;
+
+    fn has(&self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    fn clear(&mut self, bit: u8) {
+        self.0 &= !bit;
+    }
+}
+
+/// Per-namespace reads refused (`403`/`404`) under the current client, packed
+/// into a bitmask. Reset on reconnect.
+#[derive(Debug, Clone, Copy, Default)]
+struct NamespaceRefusals(u8);
+
+impl NamespaceRefusals {
+    const JOBS: u8 = 1 << 0;
+    /// Listing pods returned `403 Forbidden`; skips pod & event fetches for
+    /// this namespace until reconnect while still reading allowed resources.
+    const PODS: u8 = 1 << 1;
+    /// `metrics.k8s.io/pods` returned `403`/`404`; pods are still listed with
+    /// `usage: None`.
+    const POD_METRICS: u8 = 1 << 2;
+    /// Listing pod events returned `403 Forbidden`.
+    const EVENTS: u8 = 1 << 3;
+    /// Both pods and all auxiliary resource kinds were refused/unreadable in
+    /// auto-discover mode; skips the entire namespace until reconnect.
+    const NAMESPACE: u8 = 1 << 4;
+
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
 }
 
 /// What a backend remembers about one watched namespace between polls.
@@ -131,8 +207,10 @@ struct NamespaceState {
     prev_pod_net: HashMap<String, NetSample>,
     /// From the last Job list, kept until a Job with pods is missing from it.
     job_owners: JobOwners,
-    /// Reading Jobs was refused; not retried until the client is rebuilt.
-    jobs_forbidden: bool,
+    /// Per-namespace pod/event/job/metrics refusals under the current client.
+    refused: NamespaceRefusals,
+    /// Auxiliary resource kinds refused in this namespace.
+    resources_refused: resources::ResourceRefusals,
 }
 
 /// Where a poll's disk, network and PVC figures came from, before they are
@@ -144,12 +222,35 @@ enum HostSource {
     Unavailable,
 }
 
-/// One namespace's pod listing and events, read concurrently with the
-/// other namespaces.
+/// Outcome of listing pods (and optionally pod metrics) for one namespace.
+enum PodListing {
+    Listed {
+        samples: Vec<PodMetricsSample>,
+        specs: Vec<Pod>,
+        metrics_forbidden: bool,
+    },
+    /// Listing pods itself returned `403 Forbidden`.
+    Forbidden,
+    Failed(K8sError),
+}
+
+/// One namespace's pod listing, events, and optional auxiliary resources, read
+/// concurrently with the other namespaces.
 struct NamespaceListing {
     name: String,
-    pods: Result<(Vec<PodMetricsSample>, Vec<Pod>), K8sError>,
+    pods: PodListing,
     events: HashMap<String, String>,
+    events_forbidden: bool,
+    resources: Option<NamespaceResources>,
+    resources_refused: resources::ResourceRefusals,
+}
+
+/// Per-namespace flags passed into concurrent namespace fetch tasks.
+#[derive(Clone, Copy, Default)]
+struct NamespaceFetchOpts {
+    refused: NamespaceRefusals,
+    collect_resources: bool,
+    resources_refused: resources::ResourceRefusals,
 }
 
 impl K8sBackend {
@@ -162,6 +263,8 @@ impl K8sBackend {
             refused: Refusals::default(),
             prometheus_failing: false,
             credential_plugin: false,
+            context_namespace: None,
+            discovered_prometheus: PrometheusDiscovery::Pending,
         }
     }
 
@@ -173,7 +276,8 @@ impl K8sBackend {
     pub(crate) fn set_target(&mut self, target: K8sTarget) {
         if target.prometheus != self.target.prometheus {
             self.prometheus_failing = false;
-            self.refused.stats = false;
+            self.refused.clear(Refusals::STATS);
+            self.discovered_prometheus = PrometheusDiscovery::Pending;
         }
         self.target = target;
     }
@@ -188,6 +292,14 @@ impl K8sBackend {
         self.credential_plugin
     }
 
+    /// Whether this cluster automatically discovers all accessible namespaces,
+    /// in-cluster Prometheus, and auxiliary namespace resources. Explicit
+    /// config (`Some(true)` / `Some(false)`) always wins; `None` defaults to
+    /// `true` for exec-auth (`OpenBao` / `kubectl-bao`) clusters.
+    fn auto_discover_enabled(&self) -> bool {
+        self.target.auto_discover.unwrap_or(self.credential_plugin)
+    }
+
     /// Collect node reports, cluster totals and pod cards. Any failure
     /// drops the client so the next poll rebuilds it from the kubeconfig
     /// (picking up refreshed credentials).
@@ -195,19 +307,24 @@ impl K8sBackend {
     /// # Errors
     ///
     /// [`K8sError`] if the client cannot be built, listing nodes fails
-    /// other than by a refusal, or listing node metrics fails. Pod, event,
-    /// Job and request listing failures only degrade the result.
+    /// other than by a refusal, or listing node metrics fails other than by
+    /// `403`/`404`. Pod, event, Job and request listing failures only degrade
+    /// the result.
     pub(crate) async fn collect(&mut self) -> Result<ClusterMetrics, K8sError> {
         let client = if let Some(client) = &self.client {
             client.clone()
         } else {
             // New credentials may be allowed what the old ones were not.
             self.refused = Refusals::default();
+            self.discovered_prometheus = PrometheusDiscovery::Pending;
             for state in self.namespaces.values_mut() {
-                state.jobs_forbidden = false;
+                state.refused = NamespaceRefusals::default();
+                state.resources_refused = resources::ResourceRefusals::default();
             }
             let kubeconfig = load_kubeconfig(self.target.kubeconfig.clone()).await?;
             self.credential_plugin = exec_auth::uses_plugin(&kubeconfig, &self.target.context);
+            self.context_namespace =
+                kubeconfig::context_namespace(&kubeconfig, &self.target.context);
             build_client(kubeconfig, &self.target.context).await?
         };
         let result = self
@@ -219,39 +336,67 @@ impl K8sBackend {
     }
 
     async fn collect_with(&mut self, client: &Client) -> Result<ClusterMetrics, K8sError> {
-        let watched: Vec<String> = self
-            .target
-            .namespaces
-            .iter()
-            .map(|ns| ns.name.clone())
-            .collect();
+        let auto_discover = self.auto_discover_enabled();
+        let watched = self.resolve_watched_namespaces(client, auto_discover).await;
 
         let Some(nodes) = self.read_nodes(client).await? else {
+            self.maybe_discover_prometheus(client, &watched, true).await;
+            let fetch_opts = self.namespace_fetch_opts(&watched, auto_discover);
             let (listings, source) = tokio::join!(
-                fetch_namespaces(client, &watched),
+                fetch_namespaces(client, &watched, &fetch_opts),
                 self.fetch_host(client, &[], &watched),
             );
             let figures = self.host_figures(source, &watched);
             let namespaces = self
-                .namespace_reports(client, listings, &figures, &[])
+                .namespace_reports(client, listings, &figures, &[], auto_discover)
                 .await;
             return Ok(ClusterMetrics {
                 capacity: None,
                 namespaces,
+                auto_discover,
+                namespace_list_forbidden: auto_discover && self.refused.has(Refusals::NAMESPACES),
             });
         };
 
-        let (source, node_usage, requests, listings) = tokio::join!(
+        if self.refused.has(Refusals::STATS) {
+            self.maybe_discover_prometheus(client, &watched, false)
+                .await;
+        }
+        let fetch_opts = self.namespace_fetch_opts(&watched, auto_discover);
+        let skip_node_metrics = self.refused.has(Refusals::NODE_METRICS);
+        let (mut source, node_usage, requests, listings) = tokio::join!(
             self.fetch_host(client, &nodes, &watched),
-            fetch_node_usage(client),
+            fetch_node_usage(client, skip_node_metrics),
             self.read_requests(client),
-            fetch_namespaces(client, &watched),
+            fetch_namespaces(client, &watched, &fetch_opts),
         );
+        let node_usage = self.resolve_node_usage(node_usage)?;
+        // When kubelet stats were just refused for the first time in
+        // auto-discover mode, probe for an in-cluster Prometheus immediately
+        // so this poll already gets disk/network/PVC figures.
+        if matches!(source, HostSource::Kubelet(StatsList::Forbidden))
+            && auto_discover
+            && self.target.prometheus.is_none()
+        {
+            self.refused.set(Refusals::STATS);
+            if let Some(service) = self
+                .maybe_discover_prometheus(client, &watched, false)
+                .await
+            {
+                let names: Vec<String> = nodes
+                    .iter()
+                    .filter_map(|n| n.metadata.name.clone())
+                    .collect();
+                source = HostSource::Prometheus(
+                    prometheus::host_figures(client, &service, &names, &watched).await,
+                );
+            }
+        }
         let figures = self.host_figures(source, &watched);
-        let nodes = node_metrics(&nodes, &node_usage?, &figures.node_disks);
+        let nodes = node_metrics(&nodes, &node_usage, &figures.node_disks);
         let totals = node_totals(&nodes);
         let namespaces = self
-            .namespace_reports(client, listings, &figures, &nodes)
+            .namespace_reports(client, listings, &figures, &nodes, auto_discover)
             .await;
 
         let disk = figures.cluster_disk();
@@ -271,14 +416,148 @@ impl K8sBackend {
         Ok(ClusterMetrics {
             capacity: Some(capacity),
             namespaces,
+            auto_discover,
+            namespace_list_forbidden: auto_discover && self.refused.has(Refusals::NAMESPACES),
         })
     }
 
+    fn resolve_node_usage(
+        &mut self,
+        outcome: NodeMetricsList,
+    ) -> Result<HashMap<String, CpuMem>, K8sError> {
+        match outcome {
+            NodeMetricsList::Listed(map) => Ok(map),
+            NodeMetricsList::Forbidden => {
+                if !self.refused.has(Refusals::NODE_METRICS) {
+                    tracing::warn!(
+                        "node metrics unavailable for {} (metrics.k8s.io/nodes): \
+                         showing nodes without CPU/memory samples",
+                        self.target.name
+                    );
+                    self.refused.set(Refusals::NODE_METRICS);
+                }
+                Ok(HashMap::new())
+            }
+            NodeMetricsList::Failed(e) => Err(e),
+        }
+    }
+
+    /// Namespaces to poll this cycle: configured ones in manual mode, or every
+    /// accessible namespace (excluding ones already refused with `403`) in
+    /// auto-discover mode.
+    async fn resolve_watched_namespaces(
+        &mut self,
+        client: &Client,
+        auto_discover: bool,
+    ) -> Vec<String> {
+        let configured: Vec<String> = self
+            .target
+            .namespaces
+            .iter()
+            .map(|ns| ns.name.clone())
+            .collect();
+        if !auto_discover {
+            return configured;
+        }
+
+        let forbidden: HashSet<String> = self
+            .namespaces
+            .iter()
+            .filter(|(_, state)| state.refused.has(NamespaceRefusals::NAMESPACE))
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        let discovered = if self.refused.has(Refusals::NAMESPACES) {
+            Vec::new()
+        } else {
+            match discover::discover_namespaces(client).await {
+                discover::NamespaceDiscovery::Listed(names) => names,
+                discover::NamespaceDiscovery::Forbidden => {
+                    tracing::warn!(
+                        "no permission to list namespaces of {}: watching configured/default namespaces",
+                        self.target.name
+                    );
+                    self.refused.set(Refusals::NAMESPACES);
+                    Vec::new()
+                }
+                discover::NamespaceDiscovery::Failed => self
+                    .namespaces
+                    .iter()
+                    .filter(|(_, state)| !state.refused.has(NamespaceRefusals::NAMESPACE))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            }
+        };
+
+        discover::merge_namespace_names(
+            &discovered,
+            &configured,
+            self.context_namespace.as_deref(),
+            &forbidden,
+        )
+    }
+
+    fn namespace_fetch_opts(
+        &self,
+        watched: &[String],
+        collect_resources: bool,
+    ) -> Vec<NamespaceFetchOpts> {
+        watched
+            .iter()
+            .map(|ns| {
+                let state = self.namespaces.get(ns);
+                NamespaceFetchOpts {
+                    refused: state.map_or_default(|s| s.refused),
+                    collect_resources,
+                    resources_refused: state.map_or_default(|s| s.resources_refused),
+                }
+            })
+            .collect()
+    }
+
+    /// Run in-cluster Prometheus discovery at most once per client when
+    /// auto-discovery is active and no explicit Prometheus is configured.
+    async fn maybe_discover_prometheus(
+        &mut self,
+        client: &Client,
+        watched: &[String],
+        nodes_forbidden: bool,
+    ) -> Option<PrometheusService> {
+        if !self.auto_discover_enabled() || self.target.prometheus.is_some() {
+            return None;
+        }
+        if !nodes_forbidden && !self.refused.has(Refusals::STATS) {
+            return None;
+        }
+        match &self.discovered_prometheus {
+            PrometheusDiscovery::Found(service) => Some(service.clone()),
+            PrometheusDiscovery::None => None,
+            PrometheusDiscovery::Pending => {
+                let found = discover::discover_prometheus(client, watched).await;
+                self.discovered_prometheus = match &found {
+                    Some(service) => PrometheusDiscovery::Found(service.clone()),
+                    None => PrometheusDiscovery::None,
+                };
+                found
+            }
+        }
+    }
+
+    fn active_prometheus(&self) -> Option<&PrometheusService> {
+        self.target
+            .prometheus
+            .as_ref()
+            .or(match &self.discovered_prometheus {
+                PrometheusDiscovery::Found(service) => Some(service),
+                PrometheusDiscovery::Pending | PrometheusDiscovery::None => None,
+            })
+    }
+
     /// Read disk, network and PVC figures from where the target says:
-    /// Prometheus when configured, else kubelet stats of `nodes` unless
-    /// those were refused before.
+    /// explicit or auto-discovered Prometheus when present, else kubelet stats
+    /// of `nodes` unless those were refused before.
     async fn fetch_host(&self, client: &Client, nodes: &[Node], watched: &[String]) -> HostSource {
-        if let Some(service) = &self.target.prometheus {
+        if let Some(service) = self.active_prometheus() {
             let names: Vec<String> = nodes
                 .iter()
                 .filter_map(|n| n.metadata.name.clone())
@@ -286,7 +565,7 @@ impl K8sBackend {
             let reading = prometheus::host_figures(client, service, &names, watched).await;
             return HostSource::Prometheus(reading);
         }
-        if self.refused.stats || nodes.is_empty() {
+        if self.refused.has(Refusals::STATS) || nodes.is_empty() {
             return HostSource::Unavailable;
         }
         HostSource::Kubelet(fetch_all_node_stats(client, nodes).await)
@@ -307,15 +586,27 @@ impl K8sBackend {
             HostSource::Prometheus(prometheus::Reading { figures, failure }) => {
                 match failure {
                     None => self.prometheus_failing = false,
-                    Some(e) if !self.prometheus_failing => {
-                        tracing::warn!(
-                            "missing disk or network figures for {}: {}",
-                            self.target.name,
-                            crate::error::error_chain(&e)
-                        );
-                        self.prometheus_failing = true;
+                    Some(e) => {
+                        // If an auto-discovered Prometheus disappears (404/403),
+                        // re-discover on the next poll instead of sticking to it.
+                        if self.target.prometheus.is_none()
+                            && matches!(
+                                &e,
+                                K8sError::QueryPrometheus { source, .. }
+                                    if matches!(&**source, kube::Error::Api(s) if s.is_not_found() || s.is_forbidden())
+                            )
+                        {
+                            self.discovered_prometheus = PrometheusDiscovery::Pending;
+                        }
+                        if !self.prometheus_failing {
+                            tracing::warn!(
+                                "missing disk or network figures for {}: {}",
+                                self.target.name,
+                                crate::error::error_chain(&e)
+                            );
+                            self.prometheus_failing = true;
+                        }
                     }
-                    Some(_) => {}
                 }
                 figures
             }
@@ -328,7 +619,7 @@ impl K8sBackend {
                      figures need a Prometheus service set for the cluster",
                     self.target.name
                 );
-                self.refused.stats = true;
+                self.refused.set(Refusals::STATS);
                 HostFigures::default()
             }
             HostSource::Unavailable => HostFigures::default(),
@@ -367,12 +658,12 @@ impl K8sBackend {
         match nodes_api.list(&ListParams::default()).await {
             Ok(nodes) => Ok(Some(nodes.items)),
             Err(kube::Error::Api(status)) if status.is_forbidden() => {
-                if !self.refused.nodes {
+                if !self.refused.has(Refusals::NODES) {
                     tracing::warn!(
                         "no permission to list nodes of {}: showing its namespaces only",
                         self.target.name
                     );
-                    self.refused.nodes = true;
+                    self.refused.set(Refusals::NODES);
                 }
                 Ok(None)
             }
@@ -380,28 +671,32 @@ impl K8sBackend {
         }
     }
 
-    /// One report per listing, in listing order. Forgets namespaces no
-    /// longer watched and refreshes Job owners first, so hidden cron job
-    /// runs are matched.
+    /// One report per accessible listing, in listing order. Forgets namespaces
+    /// no longer watched (keeping `pods_forbidden` markers in auto-discover
+    /// mode so refused namespaces are not re-queried until reconnect) and
+    /// refreshes Job owners first, so hidden cron job runs are matched.
     async fn namespace_reports(
         &mut self,
         client: &Client,
         listings: Vec<NamespaceListing>,
         figures: &HostFigures,
         nodes: &[NodeMetrics],
+        auto_discover: bool,
     ) -> Vec<NamespaceMetrics> {
-        self.namespaces
-            .retain(|name, _| listings.iter().any(|listing| listing.name == *name));
+        self.namespaces.retain(|name, state| {
+            (auto_discover && state.refused.has(NamespaceRefusals::NAMESPACE))
+                || listings.iter().any(|listing| listing.name == *name)
+        });
         self.resolve_jobs(client, &listings).await;
         listings
             .into_iter()
-            .map(|listing| self.namespace_metrics(listing, figures, nodes))
+            .filter_map(|listing| self.namespace_metrics(listing, figures, nodes, auto_discover))
             .collect()
     }
 
     /// Requests across the cluster, unless that was refused before.
     async fn read_requests(&self, client: &Client) -> RequestList {
-        if self.refused.requests {
+        if self.refused.has(Refusals::REQUESTS) {
             return RequestList::Forbidden;
         }
         list_requests(client).await
@@ -419,13 +714,13 @@ impl K8sBackend {
                 })
             }
             RequestList::Forbidden => {
-                if !self.refused.requests {
+                if !self.refused.has(Refusals::REQUESTS) {
                     tracing::warn!(
                         "no permission to list pods in all namespaces of {}: \
                          requested capacity is not shown",
                         self.target.name
                     );
-                    self.refused.requests = true;
+                    self.refused.set(Refusals::REQUESTS);
                 }
                 None
             }
@@ -445,21 +740,62 @@ impl K8sBackend {
         net
     }
 
-    /// Pod cards for one namespace. A failed pod listing leaves `pods`
-    /// `None`, so the UI keeps the cards it has.
+    /// Pod cards and auxiliary resources for one namespace. In auto-discover
+    /// mode a `403 Forbidden` pod listing is remembered and omitted silently
+    /// (unless auxiliary resources were readable). A transient failure leaves
+    /// `pods` as `None`, so the UI keeps the cards it has.
     fn namespace_metrics(
         &mut self,
         listing: NamespaceListing,
         figures: &HostFigures,
         nodes: &[NodeMetrics],
-    ) -> NamespaceMetrics {
-        let NamespaceListing { name, pods, events } = listing;
+        auto_discover: bool,
+    ) -> Option<NamespaceMetrics> {
+        let NamespaceListing {
+            name,
+            pods,
+            events,
+            events_forbidden,
+            resources,
+            resources_refused,
+        } = listing;
+        {
+            let state = self.namespaces.entry(name.clone()).or_default();
+            state.resources_refused = resources_refused;
+            if events_forbidden {
+                state.refused.set(NamespaceRefusals::EVENTS);
+            }
+        }
         let pods = match pods {
-            Ok((samples, specs)) => {
+            PodListing::Listed {
+                samples,
+                specs,
+                metrics_forbidden,
+            } => {
+                if metrics_forbidden {
+                    self.namespaces
+                        .entry(name.clone())
+                        .or_default()
+                        .refused
+                        .set(NamespaceRefusals::POD_METRICS);
+                }
                 let figures = figures.namespaces.get(&name);
                 Some(self.pod_cards(&name, &samples, &specs, figures, &events, nodes))
             }
-            Err(e) => {
+            PodListing::Forbidden => {
+                let state = self.namespaces.entry(name.clone()).or_default();
+                let already_logged = state.refused.has(NamespaceRefusals::PODS);
+                state.refused.set(NamespaceRefusals::PODS);
+                if auto_discover && resources.is_none() {
+                    state.refused.set(NamespaceRefusals::NAMESPACE);
+                    return None;
+                }
+                if !auto_discover && !already_logged {
+                    tracing::warn!("no permission to list pods in {}/{name}", self.target.name);
+                }
+                None
+            }
+            PodListing::Failed(e) => {
                 tracing::warn!(
                     "failed to collect pod metrics for {}/{name}: {}",
                     self.target.name,
@@ -468,19 +804,26 @@ impl K8sBackend {
                 None
             }
         };
-        NamespaceMetrics { name, pods }
+        Some(NamespaceMetrics {
+            name,
+            pods,
+            resources,
+        })
     }
 
     /// Re-list the Jobs of each namespace where a Job with pods is not in
-    /// the last list (a new cron job run), all namespaces at once. Elsewhere
-    /// the last list still answers.
+    /// the last list (a new cron job run), bounded by
+    /// [`MAX_CONCURRENT_NAMESPACES`]. Elsewhere the last list still answers.
     async fn resolve_jobs(&mut self, client: &Client, listings: &[NamespaceListing]) {
         let stale = self.stale_jobs(listings);
+        let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACES));
         let lists = stale.iter().map(|(namespace, wanted)| {
             let client = client.clone();
             let namespace = namespace.clone();
             let wanted = wanted.clone();
+            let limit = Arc::clone(&limit);
             async move {
+                let _permit = limit.acquire_owned().await.ok();
                 let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
                 list_job_owners(&client, &namespace, &wanted).await
             }
@@ -501,7 +844,7 @@ impl K8sBackend {
                          hidden cron jobs are matched by run name only",
                         self.target.name
                     );
-                    state.jobs_forbidden = true;
+                    state.refused.set(NamespaceRefusals::JOBS);
                 }
                 JobList::Failed => {}
             }
@@ -515,10 +858,12 @@ impl K8sBackend {
         listings
             .iter()
             .filter_map(|listing| {
-                let (_, specs) = listing.pods.as_ref().ok()?;
+                let PodListing::Listed { specs, .. } = &listing.pods else {
+                    return None;
+                };
                 let wanted = jobs_of(specs);
                 let state = self.namespaces.get(&listing.name);
-                let forbidden = state.is_some_and(|s| s.jobs_forbidden);
+                let forbidden = state.is_some_and(|s| s.refused.has(NamespaceRefusals::JOBS));
                 let known = wanted
                     .iter()
                     .all(|job| state.is_some_and(|s| s.job_owners.contains_key(*job)));
@@ -651,37 +996,93 @@ pub(crate) async fn list_namespaces(
     Ok(names)
 }
 
-/// Pod lists and events of every namespace in `names`, concurrently, one
-/// listing per name in the order given. A task that panics counts as a
-/// failed pod listing, so the UI and the notifier treat it like one.
-/// Events are decoration: a failed event list is logged and leaves the
-/// namespace without them.
-async fn fetch_namespaces(client: &Client, names: &[String]) -> Vec<NamespaceListing> {
-    let fetches = names.iter().map(|name| {
+/// Pod lists, events, and optional auxiliary resources of every namespace in
+/// `names`, concurrently (bounded by [`MAX_CONCURRENT_NAMESPACES`]), one
+/// listing per name in the order given. A task that panics counts as a failed
+/// pod listing, so the UI and the notifier treat it like one. Events are
+/// decoration: a failed or forbidden event list leaves the namespace without
+/// them.
+async fn fetch_namespaces(
+    client: &Client,
+    names: &[String],
+    opts: &[NamespaceFetchOpts],
+) -> Vec<NamespaceListing> {
+    let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACES));
+    let fetches = names.iter().zip(opts).map(|(name, &opt)| {
         let client = client.clone();
         let name = name.clone();
+        let limit = Arc::clone(&limit);
         async move {
-            let (pods, events) = tokio::join!(
-                fetch_pod_lists(&client, &name),
-                fetch_pod_events(&client, &name),
-            );
-            let events = events.unwrap_or_else(|e| {
-                tracing::warn!(
-                    "failed to fetch pod events in {name}: {}",
-                    crate::error::error_chain(&e)
-                );
-                HashMap::new()
-            });
-            NamespaceListing { name, pods, events }
+            let _permit = limit.acquire_owned().await.ok();
+            let pods_fut = async {
+                if opt.refused.has(NamespaceRefusals::PODS) {
+                    PodListing::Forbidden
+                } else {
+                    fetch_pod_lists(
+                        &client,
+                        &name,
+                        opt.refused.has(NamespaceRefusals::POD_METRICS),
+                    )
+                    .await
+                }
+            };
+            let events_fut = async {
+                if opt.refused.has(NamespaceRefusals::PODS)
+                    || opt.refused.has(NamespaceRefusals::EVENTS)
+                {
+                    return Ok(HashMap::new());
+                }
+                fetch_pod_events(&client, &name).await
+            };
+            let resources_fut = async {
+                if opt.collect_resources {
+                    resources::fetch_namespace_resources(&client, &name, opt.resources_refused)
+                        .await
+                } else {
+                    (None, opt.resources_refused)
+                }
+            };
+            let (pods, events, (resources, resources_refused)) =
+                tokio::join!(pods_fut, events_fut, resources_fut);
+            let (events, events_forbidden) = match events {
+                Ok(map) => (map, false),
+                Err(K8sError::ListEvents { ref source, .. })
+                    if matches!(&**source, kube::Error::Api(status) if status.is_forbidden()) =>
+                {
+                    (HashMap::new(), true)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to fetch pod events in {name}: {}",
+                        crate::error::error_chain(&e)
+                    );
+                    (HashMap::new(), false)
+                }
+            };
+            NamespaceListing {
+                name,
+                pods,
+                events,
+                events_forbidden,
+                resources,
+                resources_refused,
+            }
         }
     });
     join_ordered(fetches, |index, source| NamespaceListing {
         name: names[index].clone(),
-        pods: Err(K8sError::NamespaceTask {
+        pods: PodListing::Failed(K8sError::NamespaceTask {
             namespace: names[index].clone(),
             source,
         }),
         events: HashMap::new(),
+        events_forbidden: false,
+        resources: None,
+        resources_refused: opts
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+            .resources_refused,
     })
     .await
 }
@@ -720,47 +1121,98 @@ where
     outputs.into_iter().flatten().collect()
 }
 
-async fn fetch_pod_lists(
-    client: &Client,
-    namespace: &str,
-) -> Result<(Vec<PodMetricsSample>, Vec<Pod>), K8sError> {
-    let metrics_api: Api<PodMetricsSample> = Api::namespaced(client.clone(), namespace);
+async fn fetch_pod_lists(client: &Client, namespace: &str, skip_pod_metrics: bool) -> PodListing {
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let params = ListParams::default();
-    let (samples, specs) = tokio::join!(metrics_api.list(&params), pods_api.list(&params));
+    let params = ListParams::default().match_any();
+    let metrics_fut = async {
+        if skip_pod_metrics {
+            return Ok(None);
+        }
+        let metrics_api: Api<PodMetricsSample> = Api::namespaced(client.clone(), namespace);
+        metrics_api.list(&params).await.map(Some)
+    };
+    let Ok((samples, specs)) = tokio::time::timeout(PODS_BUDGET, async {
+        tokio::join!(metrics_fut, pods_api.list(&params))
+    })
+    .await
+    else {
+        return PodListing::Failed(K8sError::ListPodsTimeout {
+            namespace: namespace.to_string(),
+        });
+    };
 
-    let samples = samples.map_err(|source| K8sError::ListPodMetrics {
-        namespace: namespace.to_string(),
-        source: Box::new(source),
-    })?;
-    let specs = specs.map_err(|source| K8sError::ListPods {
-        namespace: namespace.to_string(),
-        source: Box::new(source),
-    })?;
-    Ok((samples.items, specs.items))
+    let specs = match specs {
+        Ok(list) => list.items,
+        Err(kube::Error::Api(status)) if status.is_forbidden() => return PodListing::Forbidden,
+        Err(source) => {
+            return PodListing::Failed(K8sError::ListPods {
+                namespace: namespace.to_string(),
+                source: Box::new(source),
+            });
+        }
+    };
+
+    let (samples, metrics_forbidden) = match samples {
+        Ok(Some(list)) => (list.items, false),
+        Ok(None) => (Vec::new(), false),
+        Err(kube::Error::Api(status)) if status.is_forbidden() || status.is_not_found() => {
+            (Vec::new(), true)
+        }
+        Err(source) => {
+            return PodListing::Failed(K8sError::ListPodMetrics {
+                namespace: namespace.to_string(),
+                source: Box::new(source),
+            });
+        }
+    };
+
+    PodListing::Listed {
+        samples,
+        specs,
+        metrics_forbidden,
+    }
+}
+
+/// Outcome of reading `metrics.k8s.io/nodes`.
+enum NodeMetricsList {
+    Listed(HashMap<String, CpuMem>),
+    /// Credentials cannot read node metrics (`403`) or `metrics-server` is not
+    /// installed (`404`); nodes still render without CPU/memory samples.
+    Forbidden,
+    Failed(K8sError),
 }
 
 /// CPU and memory each node is using now, from the Metrics API, keyed by
 /// node name.
-async fn fetch_node_usage(client: &Client) -> Result<HashMap<String, CpuMem>, K8sError> {
+async fn fetch_node_usage(client: &Client, skip: bool) -> NodeMetricsList {
+    if skip {
+        return NodeMetricsList::Listed(HashMap::new());
+    }
     let metrics_api: Api<NodeMetricsSample> = Api::all(client.clone());
-    let node_metrics = metrics_api
-        .list(&ListParams::default())
-        .await
-        .map_err(|source| K8sError::ListNodeMetrics(Box::new(source)))?;
+    let node_metrics = match metrics_api.list(&ListParams::default()).await {
+        Ok(list) => list,
+        Err(kube::Error::Api(status)) if status.is_forbidden() || status.is_not_found() => {
+            return NodeMetricsList::Forbidden;
+        }
+        Err(source) => return NodeMetricsList::Failed(K8sError::ListNodeMetrics(Box::new(source))),
+    };
 
     let mut usage = HashMap::with_capacity(node_metrics.items.len());
     for sample in &node_metrics {
         let Some(name) = sample.metadata.name.clone() else {
             continue;
         };
-        let used = CpuMem {
-            cpu: parse_cpu_quantity(&sample.usage.cpu)?,
-            mem: parse_memory_quantity(&sample.usage.memory)?,
+        let cpu = match parse_cpu_quantity(&sample.usage.cpu) {
+            Ok(v) => v,
+            Err(e) => return NodeMetricsList::Failed(e.into()),
         };
-        usage.insert(name, used);
+        let mem = match parse_memory_quantity(&sample.usage.memory) {
+            Ok(v) => v,
+            Err(e) => return NodeMetricsList::Failed(e.into()),
+        };
+        usage.insert(name, CpuMem { cpu, mem });
     }
-    Ok(usage)
+    NodeMetricsList::Listed(usage)
 }
 
 #[cfg(test)]
@@ -958,6 +1410,9 @@ current-context: "local"
                 )],
             ),
         ];
+        if request.contains("query=vector%281%29") {
+            return vector(&[("", "1")]);
+        }
         answers
             .iter()
             .find(|(metric, _)| request.contains(metric))
@@ -1353,27 +1808,40 @@ current-context: "local"
         let mut backend = backend();
         for name in ["default", "unwatched"] {
             let state = backend.namespaces.entry(name.to_string()).or_default();
-            state.jobs_forbidden = true;
+            state.refused.set(NamespaceRefusals::JOBS);
         }
         let listing = NamespaceListing {
             name: "default".to_string(),
-            pods: Ok((Vec::new(), Vec::new())),
+            pods: PodListing::Listed {
+                samples: Vec::new(),
+                specs: Vec::new(),
+                metrics_forbidden: false,
+            },
             events: HashMap::new(),
+            events_forbidden: false,
+            resources: None,
+            resources_refused: resources::ResourceRefusals::default(),
         };
 
         let reports = backend
-            .namespace_reports(&client, vec![listing], &HostFigures::default(), &[])
+            .namespace_reports(&client, vec![listing], &HostFigures::default(), &[], false)
             .await;
 
         assert_eq!(reports.len(), 1);
         let kept: Vec<&String> = backend.namespaces.keys().collect();
         assert_eq!(kept, ["default"]);
-        assert!(backend.namespaces["default"].jobs_forbidden, "state kept");
+        assert!(
+            backend.namespaces["default"]
+                .refused
+                .has(NamespaceRefusals::JOBS),
+            "state kept"
+        );
     }
 
     fn backend() -> K8sBackend {
         K8sBackend::new(K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: "prod".into(),
             kubeconfig: None,
             context: "ctx".to_string(),
@@ -1400,16 +1868,19 @@ current-context: "local"
                 memory_percent: 75.0,
             })
         );
-        assert!(!backend.refused.requests);
+        assert!(!backend.refused.has(Refusals::REQUESTS));
 
         assert_eq!(backend.requested(RequestList::Failed, &allocatable), None);
-        assert!(!backend.refused.requests, "a failure is retried");
+        assert!(
+            !backend.refused.has(Refusals::REQUESTS),
+            "a failure is retried"
+        );
 
         assert_eq!(
             backend.requested(RequestList::Forbidden, &allocatable),
             None
         );
-        assert!(backend.refused.requests, "a refusal is not");
+        assert!(backend.refused.has(Refusals::REQUESTS), "a refusal is not");
     }
 
     /// A listing of `namespace` whose pods are each run by one Job.
@@ -1435,8 +1906,15 @@ current-context: "local"
             .collect();
         NamespaceListing {
             name: namespace.to_string(),
-            pods: Ok((Vec::new(), specs)),
+            pods: PodListing::Listed {
+                samples: Vec::new(),
+                specs,
+                metrics_forbidden: false,
+            },
             events: HashMap::new(),
+            events_forbidden: false,
+            resources: None,
+            resources_refused: resources::ResourceRefusals::default(),
         }
     }
 
@@ -1451,9 +1929,10 @@ current-context: "local"
             .namespaces
             .entry("refused".to_string())
             .or_default()
-            .jobs_forbidden = true;
+            .refused
+            .set(NamespaceRefusals::JOBS);
         let mut failed = listing("failed", &["x-1"]);
-        failed.pods = Err(K8sError::ListNodes(Box::new(
+        failed.pods = PodListing::Failed(K8sError::ListNodes(Box::new(
             kube::Error::LinesCodecMaxLineLengthExceeded,
         )));
 
@@ -1468,6 +1947,288 @@ current-context: "local"
         assert_eq!(
             stale,
             [("new".to_string(), HashSet::from(["sweep-7".to_string()]))]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_discover_watches_allowed_namespaces_skips_forbidden_and_collects_resources() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, seen) = serve(|request| {
+            if request.contains(" /api/v1/nodes") {
+                failure("403 Forbidden")
+            } else if request.contains(" /api/v1/namespaces?")
+                || request.contains(" /api/v1/namespaces ")
+            {
+                list(
+                    r#"{"metadata":{"name":"allowed"}},{"metadata":{"name":"secret"}},{"metadata":{"name":"empty"}}"#,
+                )
+            } else if request.contains("/apis/metrics.k8s.io/")
+                || request.contains("/namespaces/secret/")
+            {
+                failure("403 Forbidden")
+            } else if request.contains("/api/v1/namespaces/allowed/pods") {
+                list(WEB_POD)
+            } else if request.contains("/apis/apps/v1/namespaces/allowed/deployments") {
+                list(
+                    r#"{"metadata":{"name":"web"},"spec":{"replicas":2},"status":{"readyReplicas":2}}"#,
+                )
+            } else if request.contains("/api/v1/namespaces/allowed/services") {
+                list(
+                    r#"{"metadata":{"name":"web-svc"},"spec":{"type":"ClusterIP","ports":[{"port":80,"protocol":"TCP"}]}}"#,
+                )
+            } else if request.contains("/api/v1/namespaces/allowed/persistentvolumeclaims") {
+                list(
+                    r#"{"metadata":{"name":"data"},"status":{"phase":"Bound","capacity":{"storage":"10Gi"}}}"#,
+                )
+            } else if request.contains("/api/v1/namespaces/allowed/configmaps") {
+                list(r#"{"metadata":{"name":"cfg-1"}},{"metadata":{"name":"cfg-2"}}"#)
+            } else {
+                list("")
+            }
+        });
+
+        let mut backend = K8sBackend::new(K8sTarget {
+            prometheus: None,
+            auto_discover: Some(true),
+            name: "bao".into(),
+            kubeconfig: Some(token_kubeconfig(&dir, &url)),
+            context: "ctx".to_string(),
+            namespaces: Vec::new(),
+        });
+
+        let metrics = backend.collect().await.expect("auto-discover poll");
+        assert!(metrics.auto_discover);
+        let ns_names: Vec<&str> = metrics.namespaces.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(ns_names, ["allowed", "empty"]);
+
+        let allowed = &metrics.namespaces[0];
+        assert_eq!(allowed.pods.as_deref().map(<[_]>::len), Some(1));
+        let res = allowed.resources.as_ref().expect("resources collected");
+        assert_eq!(res.workloads.len(), 1);
+        assert_eq!(res.workloads[0].name, "web");
+        assert_eq!(res.services.len(), 1);
+        assert_eq!(res.pvcs.len(), 1);
+        assert_eq!(res.configmaps, Some(2));
+
+        // Second poll must not re-query the forbidden `secret` namespace.
+        let before_secret = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.contains("/namespaces/secret/"))
+            .count();
+        backend.collect().await.expect("second poll");
+        let after_secret = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.contains("/namespaces/secret/"))
+            .count();
+        assert_eq!(before_secret, after_secret, "forbidden namespace skipped");
+    }
+
+    #[tokio::test]
+    async fn auto_discover_probes_prometheus_when_kubelet_stats_are_forbidden() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, seen) = serve(|request| {
+            if request.contains("/stats/summary") {
+                failure("403 Forbidden")
+            } else if request.contains("/proxy/api/v1/query") {
+                prometheus_route(request)
+            } else if request.contains(" /api/v1/nodes") {
+                list(NODE_LIST)
+            } else if request.contains(" /api/v1/namespaces?")
+                || request.contains(" /api/v1/namespaces ")
+            {
+                list(r#"{"metadata":{"name":"default"}},{"metadata":{"name":"monitoring"}}"#)
+            } else if request.contains(" /api/v1/services") {
+                list(
+                    r#"{"metadata":{"name":"prometheus-server","namespace":"monitoring","labels":{"app.kubernetes.io/name":"prometheus"}},"spec":{"ports":[{"name":"http","port":80,"protocol":"TCP"}]}}"#,
+                )
+            } else if request.contains("/namespaces/default/pods") {
+                list(WEB_POD)
+            } else {
+                list("")
+            }
+        });
+
+        let mut backend = K8sBackend::new(K8sTarget {
+            prometheus: None,
+            auto_discover: Some(true),
+            name: "bao".into(),
+            kubeconfig: Some(token_kubeconfig(&dir, &url)),
+            context: "ctx".to_string(),
+            namespaces: Vec::new(),
+        });
+
+        let metrics = backend
+            .collect()
+            .await
+            .expect("collects via discovered prom");
+        let capacity = metrics.capacity.expect("capacity present");
+        assert_eq!(capacity.disk.capacity_bytes, 100);
+        assert_eq!(capacity.net.map(|n| n.tx_bytes_per_sec), Some(2000));
+
+        // Second poll reuses the cached discovered service without re-listing services.
+        let svc_lists_before = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.contains(" /api/v1/services"))
+            .count();
+        backend.collect().await.expect("second poll");
+        let svc_lists_after = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.contains(" /api/v1/services"))
+            .count();
+        assert_eq!(svc_lists_before, svc_lists_after);
+    }
+
+    #[tokio::test]
+    async fn prometheus_probe_requires_vector_success_response() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = prometheus_service();
+
+        let (ok_url, _) = serve(|request| {
+            assert!(
+                request.contains("query=vector%281%29"),
+                "probe must query vector(1): {request}"
+            );
+            vector(&[("", "1")])
+        });
+        let ok_client = connect(Some(token_kubeconfig(&dir, &ok_url)), "ctx")
+            .await
+            .expect("client");
+        assert!(prometheus::probe(&ok_client, &service).await);
+
+        for bad_body in [
+            r#"{"status":"success","data":{"resultType":"scalar","result":[1,"1"]}}"#,
+            r#"{"status":"error","data":{}}"#,
+            r#"{"data":{}}"#,
+        ] {
+            let body = bad_body.to_string();
+            let (bad_url, _) = serve(move |_| ("200 OK".to_string(), body.clone()));
+            let bad_client = connect(Some(token_kubeconfig(&dir, &bad_url)), "ctx")
+                .await
+                .expect("client");
+            assert!(
+                !prometheus::probe(&bad_client, &service).await,
+                "must reject {bad_body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pods_forbidden_with_readable_resources_survives_across_polls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, seen) = serve(|request| {
+            if request.contains(" /api/v1/nodes") {
+                failure("403 Forbidden")
+            } else if request.contains(" /api/v1/namespaces?")
+                || request.contains(" /api/v1/namespaces ")
+            {
+                list(r#"{"metadata":{"name":"ops"}}"#)
+            } else if request.contains("/api/v1/namespaces/ops/pods")
+                || request.contains("/apis/metrics.k8s.io/")
+            {
+                failure("403 Forbidden")
+            } else if request.contains("/apis/apps/v1/namespaces/ops/deployments") {
+                list(
+                    r#"{"metadata":{"name":"api"},"spec":{"replicas":2},"status":{"readyReplicas":2}}"#,
+                )
+            } else {
+                list("")
+            }
+        });
+
+        let mut backend = K8sBackend::new(K8sTarget {
+            prometheus: None,
+            auto_discover: Some(true),
+            name: "bao".into(),
+            kubeconfig: Some(token_kubeconfig(&dir, &url)),
+            context: "ctx".to_string(),
+            namespaces: Vec::new(),
+        });
+
+        let first = backend.collect().await.expect("poll 1");
+        assert_eq!(first.namespaces.len(), 1);
+        assert!(first.namespaces[0].pods.is_none());
+        assert_eq!(
+            first.namespaces[0]
+                .resources
+                .as_ref()
+                .expect("resources")
+                .workloads
+                .len(),
+            1
+        );
+
+        let pod_calls_before = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.contains("/api/v1/namespaces/ops/pods"))
+            .count();
+
+        let second = backend.collect().await.expect("poll 2");
+        assert_eq!(
+            second.namespaces.len(),
+            1,
+            "namespace with readable resources must survive poll 2"
+        );
+        let pod_calls_after = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.contains("/api/v1/namespaces/ops/pods"))
+            .count();
+        assert_eq!(
+            pod_calls_before, pod_calls_after,
+            "forbidden pods are not re-queried on poll 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_metrics_forbidden_keeps_cluster_online() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, _) = serve(|request| {
+            if request.contains("/apis/metrics.k8s.io/") {
+                failure("403 Forbidden")
+            } else if request.contains(" /api/v1/nodes") {
+                list(NODE_LIST)
+            } else if request.contains("/stats/summary") {
+                failure("403 Forbidden")
+            } else if request.contains("/api/v1/namespaces/default/pods") {
+                list(WEB_POD)
+            } else {
+                list("")
+            }
+        });
+
+        let mut backend = K8sBackend::new(K8sTarget {
+            prometheus: None,
+            auto_discover: Some(false),
+            name: "prod".into(),
+            kubeconfig: Some(token_kubeconfig(&dir, &url)),
+            context: "ctx".to_string(),
+            namespaces: vec![WatchedNamespace {
+                name: "default".to_string(),
+                hidden: std::collections::BTreeSet::new(),
+            }],
+        });
+
+        let metrics = backend
+            .collect()
+            .await
+            .expect("cluster stays online without metrics-server");
+        let capacity = metrics.capacity.expect("nodes still listed");
+        assert_eq!(capacity.nodes.len(), 1);
+        assert!(capacity.nodes[0].usage.is_none());
+        assert_eq!(
+            metrics.namespaces[0].pods.as_deref().map(<[_]>::len),
+            Some(1)
         );
     }
 }

@@ -4,9 +4,13 @@ import { beforeEach, test } from "node:test";
 import {
   attention,
   clusterLevel,
+  hasResources,
   ingestMetrics,
+  isAutoDiscover,
   metricsOf,
+  namespaceLevel,
   recentlyRestarted,
+  resourceCount,
   setConfig,
   state,
   workloads,
@@ -207,4 +211,100 @@ test("a namespace that never listed is not called stale", () => {
   ingestMetrics({ servers: [cluster({ namespaces: [{ name: "s3", pods: [pod("gw-1")] }] })] });
   ingestMetrics({ servers: [cluster({ namespaces: [{ name: "s3", pods: null }] })] });
   assert.equal(metricsOf("prod").namespaces[0].stale, true);
+});
+
+test("auto-discover keeps all discovered namespaces while still filtering hidden workloads", () => {
+  const report = cluster({
+    namespaces: [
+      {
+        name: "default",
+        pods: [pod("api-1"), pod("secret-1")],
+        resources: {
+          workloads: [
+            { kind: "Deployment", name: "api", ready: 1, desired: 1 },
+            { kind: "Deployment", name: "secret", ready: 0, desired: 2 },
+          ],
+          services: [{ name: "api", kind: "ClusterIP", ports: ["80/TCP"] }],
+          pvcs: [],
+          configmaps: 3,
+        },
+      },
+      { name: "team-a", pods: [pod("worker-1")] },
+    ],
+  });
+  report.metrics.auto_discover = true;
+  ingestMetrics({ servers: [report] });
+
+  assert.equal(isAutoDiscover("prod"), true);
+  const shown = metricsOf("prod").namespaces;
+  assert.deepEqual(shown.map((n) => n.name), ["default", "team-a"]);
+  assert.deepEqual(shown[0].pods.map((p) => p.name), ["api-1"]);
+  assert.deepEqual(shown[0].resources.workloads.map((w) => w.name), ["api"]);
+  assert.equal(hasResources(shown[0]), true);
+  assert.equal(resourceCount(shown[0]), 5);
+  assert.equal(hasResources(shown[1]), false);
+  assert.equal(clusterLevel("prod"), "ok", "hidden degraded workload does not raise cluster health");
+});
+
+test("degraded workloads and pending or lost PVCs raise namespace health and attention", () => {
+  const report = cluster({
+    namespaces: [
+      {
+        name: "default",
+        pods: [pod("api-1")],
+        resources: {
+          workloads: [
+            { kind: "Deployment", name: "api", ready: 1, desired: 3 },
+            { kind: "CronJob", name: "nightly", ready: 0, desired: 0, suspended: false },
+          ],
+          services: [],
+          pvcs: [
+            { name: "data-0", phase: "Lost", capacity: "20Gi" },
+            { name: "cache-0", phase: "Pending", capacity: "5Gi" },
+          ],
+        },
+      },
+    ],
+  });
+  report.metrics.auto_discover = true;
+  ingestMetrics({ servers: [report] });
+
+  const [ns] = metricsOf("prod").namespaces;
+  assert.equal(namespaceLevel("prod", ns), "crit");
+  const items = attention();
+  assert.deepEqual(items.map((i) => i.level), ["crit", "warn", "warn"]);
+  assert.deepEqual(items.map((i) => i.title), [
+    "PVC data-0 is lost",
+    "PVC cache-0 is pending",
+    "api: 1/3 ready",
+  ]);
+  assert.deepEqual(items[0].go, { page: "namespace", cluster: "prod", namespace: "default", tab: "resources" });
+});
+
+test("zero configmaps do not show an empty resources tab, and explicit auto_discover: false opts out", () => {
+  assert.equal(hasResources({ name: "empty", pods: [], resources: { workloads: [], services: [], pvcs: [], configmaps: 0 } }), false);
+
+  setConfig({
+    servers: [
+      {
+        type: "k8s",
+        name: "prod",
+        context: "prod",
+        kubeconfig: null,
+        auto_discover: false,
+        namespaces: [{ name: "default" }],
+      },
+    ],
+    grafana: null,
+  });
+  const report = cluster({
+    namespaces: [
+      { name: "default", pods: [pod("api-1")] },
+      { name: "extra", pods: [pod("x-1")] },
+    ],
+  });
+  report.metrics.auto_discover = true;
+  ingestMetrics({ servers: [report] });
+  assert.equal(isAutoDiscover("prod"), false);
+  assert.deepEqual(metricsOf("prod").namespaces.map((n) => n.name), ["default"]);
 });

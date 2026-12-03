@@ -29,13 +29,47 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
     kind: "k8s",
     available: [],
     selected: new Set(),
+    execContexts: new Set(),
+    autoDiscoverTouched: false,
+    nameTouched: false,
     seq: 0,
   };
 
   const kubeconfig = $("f-kubeconfig");
   const context = $("f-context");
   const filter = $("f-ns-filter");
+  const autoDiscover = $("f-auto-discover");
   const error = $("f-error");
+
+  function isExecContext() {
+    return form.execContexts.has(context.value.trim());
+  }
+
+  function syncAutoDiscover({ fromContextChange = false } = {}) {
+    if (fixed || !autoDiscover) {
+      return;
+    }
+    const ctx = context.value.trim();
+    const exec = isExecContext();
+    if (fromContextChange && !form.autoDiscoverTouched) {
+      autoDiscover.checked = exec;
+    }
+    if (fromContextChange && !form.nameTouched && !existing()) {
+      $("f-name").value = exec && ctx && !ctx.includes("/") ? ctx : "";
+    }
+    const enabled = autoDiscover.checked;
+    $("f-ns-field").hidden = enabled;
+    const hint = $("f-auto-hint");
+    if (hint) {
+      hint.hidden = !enabled;
+      hint.textContent = enabled
+        ? (exec
+          ? "Exec auth detected — all accessible namespaces, Prometheus, and allowed resources will be monitored automatically."
+          : "All accessible namespaces, Prometheus, and allowed resources will be monitored automatically.")
+        : "";
+    }
+    onResize();
+  }
 
   function showError(message) {
     error.textContent = message;
@@ -68,7 +102,9 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
       : `<span class="hint">${form.available.length > 0 ? "No match. Press Enter to add it." : "Type a namespace and press Enter."}</span>`;
     const hint = $("f-target");
     if (hint && !fixed) {
-      hint.textContent = known ? `Adds to ${known.name}` : "";
+      hint.textContent = known
+        ? (known.auto_discover ? `Already auto-discovering ${known.name}` : `Adds to ${known.name}`)
+        : "";
       $("f-name-row").hidden = Boolean(known);
     }
     $("f-ns-count").textContent = form.selected.size > 0 ? `${form.selected.size} selected` : "";
@@ -121,12 +157,23 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
       return;
     }
     showError("");
+    form.execContexts = new Set(summary.exec_contexts ?? []);
+    form.available = [];
+    form.selected.clear();
+    $("f-ns-state").textContent = "";
     $("f-contexts").innerHTML = summary.contexts
       .map((name) => `<option value="${escapeHtml(name)}"></option>`)
       .join("");
     // Replace a context this kubeconfig does not define; keep one it does.
-    if (summary.current_context && !summary.contexts.includes(context.value.trim())) {
-      context.value = summary.current_context;
+    if (!summary.contexts.includes(context.value.trim())) {
+      context.value = summary.current_context || summary.contexts[0] || "";
+    }
+    syncAutoDiscover({ fromContextChange: true });
+    // Skip probing the API while auto-discover is active so exec-auth plugins
+    // (such as OpenBao / kubectl-bao) never pop open a browser mid-form.
+    if (autoDiscover?.checked) {
+      renderChips();
+      return;
     }
     await loadNamespaces();
   }
@@ -167,15 +214,16 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
   function addTyped() {
     const name = filter.value.trim();
     if (!name) {
-      return;
+      return true;
     }
     if (name.includes("/")) {
       showError("A namespace name cannot contain '/'.");
-      return;
+      return false;
     }
     form.selected.add(name);
     filter.value = "";
     renderChips();
+    return true;
   }
 
   formEl.addEventListener("click", async (e) => {
@@ -210,7 +258,28 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
     const path = kubeconfig.value.trim() || null;
     loadContexts(path, { quiet: !path });
   });
-  context?.addEventListener("change", loadNamespaces);
+  context?.addEventListener("change", () => {
+    form.seq += 1;
+    form.available = [];
+    form.selected.clear();
+    $("f-ns-state").textContent = "";
+    syncAutoDiscover({ fromContextChange: true });
+    if (autoDiscover?.checked) {
+      renderChips();
+    } else {
+      loadNamespaces();
+    }
+  });
+  autoDiscover?.addEventListener("change", () => {
+    form.autoDiscoverTouched = true;
+    syncAutoDiscover();
+    if (!autoDiscover.checked && form.available.length === 0) {
+      loadNamespaces();
+    }
+  });
+  $("f-name")?.addEventListener("input", () => {
+    form.nameTouched = Boolean($("f-name").value.trim());
+  });
   filter.addEventListener("input", renderChips);
   filter.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
@@ -221,8 +290,8 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
 
   formEl.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (filter.value.trim()) {
-      addTyped();
+    if (form.kind === "k8s" && !autoDiscover?.checked && filter.value.trim() && !addTyped()) {
+      return;
     }
     const built = form.kind === "k8s" ? buildCluster() : buildHost();
     if (built.error) {
@@ -254,18 +323,21 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
     if (!ctx) {
       return { error: "Pick a context." };
     }
-    if (form.selected.size === 0) {
+    const auto = !fixed && Boolean(autoDiscover?.checked);
+    if (!auto && form.selected.size === 0) {
       return { error: "Pick at least one namespace to watch." };
     }
-    return {
-      server: {
-        type: "k8s",
-        name,
-        kubeconfig: kubeconfig.value.trim() || null,
-        context: ctx,
-        namespaces: [...form.selected].map((ns) => ({ name: ns })),
-      },
+    const server = {
+      type: "k8s",
+      name,
+      kubeconfig: kubeconfig.value.trim() || null,
+      context: ctx,
+      namespaces: auto ? [] : [...form.selected].map((ns) => ({ name: ns })),
     };
+    if (!fixed) {
+      server.auto_discover = auto;
+    }
+    return { server };
   }
 
   function buildHost() {
@@ -323,11 +395,17 @@ function addHtml(fixed) {
        <div class="field"><label for="f-context">Context</label>
          <input id="f-context" type="text" list="f-contexts" placeholder="prod-ctx" spellcheck="false"><datalist id="f-contexts"></datalist></div>
        <p class="hint target" id="f-target"></p>`;
+  const autoToggle = fixed
+    ? ""
+    : `<div class="srow"><label for="f-auto-discover">Auto-discover allowed namespaces</label>
+         <label class="toggle"><input type="checkbox" id="f-auto-discover"><span></span></label></div>
+       <p class="hint target" id="f-auto-hint" hidden></p>`;
   return `<form class="form" novalidate autocomplete="off">
     ${kindSwitch}
     <div id="f-k8s" class="card fields">
       ${connection}
-      <div class="field"><label for="f-ns-filter">Namespaces <span class="hint" id="f-ns-count"></span></label>
+      ${autoToggle}
+      <div class="field" id="f-ns-field"><label for="f-ns-filter">Namespaces <span class="hint" id="f-ns-count"></span></label>
         <input id="f-ns-filter" type="text" placeholder="Filter, or type one and press Enter" spellcheck="false">
         <div class="ns-chips" id="f-ns-chips"></div>
         <span class="hint" id="f-ns-state"></span></div>

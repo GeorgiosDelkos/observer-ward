@@ -155,10 +155,12 @@ pub(super) async fn host_figures(
 }
 
 /// An instant query's result: one value per series. Prometheus reports a
-/// failed query with an error status, which kube turns into an error before
-/// this is parsed.
+/// failed query with `"status": "error"` (usually HTTP 4xx, which kube turns
+/// into an error before this is parsed, though we still verify `"success"`).
 #[derive(Debug, Deserialize)]
 struct QueryResponse {
+    #[serde(default)]
+    status: String,
     data: QueryData,
 }
 
@@ -204,6 +206,15 @@ async fn query_if(
     if !wanted {
         return Ok(Vec::new());
     }
+    let response = query_raw(client, service, promql).await?;
+    Ok(response.data.result)
+}
+
+async fn query_raw(
+    client: &Client,
+    service: &PrometheusService,
+    promql: &str,
+) -> Result<QueryResponse, K8sError> {
     let encoded: String = url::form_urlencoded::byte_serialize(promql.as_bytes()).collect();
     let path = format!(
         "/api/v1/namespaces/{}/services/{}:{}/proxy/api/v1/query?query={encoded}",
@@ -212,15 +223,24 @@ async fn query_if(
     let request = http::Request::get(&path)
         .body(Vec::new())
         .map_err(|source| K8sError::BuildPrometheusRequest { source })?;
-    let response: QueryResponse =
-        client
-            .request(request)
-            .await
-            .map_err(|source| K8sError::QueryPrometheus {
-                service: service.to_string(),
-                source: Box::new(source),
-            })?;
-    Ok(response.data.result)
+    client
+        .request(request)
+        .await
+        .map_err(|source| K8sError::QueryPrometheus {
+            service: service.to_string(),
+            source: Box::new(source),
+        })
+}
+
+/// Lightweight check that `service` answers Prometheus instant queries through
+/// the Kubernetes API service proxy. Uses `vector(1)` so Prometheus returns a
+/// 1-element instant vector rather than a scalar, and verifies `"status":
+/// "success"` plus a non-empty vector so arbitrary JSON endpoints do not pass.
+pub(super) async fn probe(client: &Client, service: &PrometheusService) -> bool {
+    matches!(
+        query_raw(client, service, "vector(1)").await,
+        Ok(response) if response.status == "success" && !response.data.result.is_empty()
+    )
 }
 
 /// `a|b` alternation of `namespaces` for a regex label matcher inside a raw

@@ -280,3 +280,31 @@ test("degraded workloads and pending or lost PVCs raise namespace health and att
   ]);
   assert.deepEqual(items[0].go, { page: "namespace", cluster: "prod", namespace: "default", tab: "resources" });
 });
+
+test("zero configmaps do not show an empty resources tab, and explicit auto_discover: false opts out", () => {
+  assert.equal(hasResources({ name: "empty", pods: [], resources: { workloads: [], services: [], pvcs: [], configmaps: 0 } }), false);
+
+  setConfig({
+    servers: [
+      {
+        type: "k8s",
+        name: "prod",
+        context: "prod",
+        kubeconfig: null,
+        auto_discover: false,
+        namespaces: [{ name: "default" }],
+      },
+    ],
+    grafana: null,
+  });
+  const report = cluster({
+    namespaces: [
+      { name: "default", pods: [pod("api-1")] },
+      { name: "extra", pods: [pod("x-1")] },
+    ],
+  });
+  report.metrics.auto_discover = true;
+  ingestMetrics({ servers: [report] });
+  assert.equal(isAutoDiscover("prod"), false);
+  assert.deepEqual(metricsOf("prod").namespaces.map((n) => n.name), ["default"]);
+});

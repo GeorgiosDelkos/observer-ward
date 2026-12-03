@@ -89,7 +89,11 @@ export function hiddenOf(cluster, namespace) {
 
 /** Whether cluster `name` dynamically discovers all accessible namespaces. */
 export function isAutoDiscover(name) {
-  return Boolean(serverConfig(name)?.auto_discover || metricsOf(name)?.auto_discover);
+  const server = serverConfig(name);
+  if (server?.auto_discover === false) {
+    return false;
+  }
+  return Boolean(server?.auto_discover || metricsOf(name)?.auto_discover);
 }
 
 /** Whether a namespace report carries auxiliary Kubernetes resources. */
@@ -101,7 +105,7 @@ export function hasResources(ns) {
   return (r.workloads?.length ?? 0) > 0
     || (r.services?.length ?? 0) > 0
     || (r.pvcs?.length ?? 0) > 0
-    || r.configmaps != null;
+    || (r.configmaps ?? 0) > 0;
 }
 
 /** Total count of discovered auxiliary resources in a namespace. */
@@ -199,7 +203,8 @@ function filtered(report, server) {
   if (report.status !== "online" || server.type !== "k8s") {
     return report;
   }
-  const autoDiscover = Boolean(report.metrics.auto_discover || server.auto_discover);
+  const autoDiscover = server.auto_discover !== false
+    && Boolean(report.metrics.auto_discover || server.auto_discover);
   const applyHidden = (ns, hidden) => {
     const pods = Array.isArray(ns.pods)
       ? (hidden?.length

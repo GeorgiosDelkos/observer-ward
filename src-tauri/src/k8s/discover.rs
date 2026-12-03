@@ -93,25 +93,57 @@ pub(super) fn merge_namespace_names(
 }
 
 /// Discover a reachable in-cluster Prometheus service through the Kubernetes
-/// API service proxy. Returns `None` if no Prometheus service is visible or
-/// `services/proxy` is not permitted on any candidate.
+/// API service proxy. Probes the top candidates concurrently so discovery
+/// finishes within one [`PROM_PROBE_TIMEOUT`] window and returns the
+/// highest-ranked service that answers.
 pub(super) async fn discover_prometheus(
     client: &Client,
     namespaces: &[String],
 ) -> Option<PrometheusService> {
     let services = list_candidate_services(client, namespaces).await;
-    let candidates = rank_prometheus_candidates(&services);
-    for candidate in candidates.into_iter().take(MAX_PROM_PROBES) {
-        let ok = tokio::time::timeout(PROM_PROBE_TIMEOUT, prometheus::probe(client, &candidate))
-            .await
-            .unwrap_or(false);
-        if ok {
-            tracing::info!("auto-discovered Prometheus service {candidate}");
-            return Some(candidate);
+    let candidates: Vec<PrometheusService> = rank_prometheus_candidates(&services)
+        .into_iter()
+        .take(MAX_PROM_PROBES)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut tasks = JoinSet::new();
+    for (rank, candidate) in candidates.into_iter().enumerate() {
+        let client = client.clone();
+        tasks.spawn(async move {
+            let ok =
+                tokio::time::timeout(PROM_PROBE_TIMEOUT, prometheus::probe(&client, &candidate))
+                    .await
+                    .unwrap_or(false);
+            ok.then_some((rank, candidate))
+        });
+    }
+
+    let mut best: Option<(usize, PrometheusService)> = None;
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(Some((rank, candidate))) = joined
+            && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
+        {
+            best = Some((rank, candidate));
         }
+    }
+    if let Some((_, service)) = best {
+        tracing::info!("auto-discovered Prometheus service {service}");
+        return Some(service);
     }
     None
 }
+
+/// Conventional monitoring namespaces tried as a fallback when both
+/// cluster-wide `list services` and `list namespaces` are forbidden.
+const FALLBACK_MONITORING_NAMESPACES: [&str; 4] = [
+    "monitoring",
+    "prometheus",
+    "observability",
+    "kube-prometheus-stack",
+];
 
 async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<Service> {
     let all: Api<Service> = Api::all(client.clone());
@@ -120,10 +152,14 @@ async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<
         return list.items;
     }
 
-    // Fall back to searching accessible namespaces, prioritizing monitoring-like
-    // ones first so a cluster with many namespaces still finds Prometheus fast.
-    let mut ordered: Vec<&String> = namespaces.iter().collect();
-    ordered.sort_by_key(|ns| (!is_monitoring_namespace(ns), ns.as_str()));
+    // Fall back to searching accessible namespaces plus conventional
+    // monitoring namespaces, prioritizing monitoring-like ones first.
+    let mut unique: BTreeSet<&str> = namespaces.iter().map(String::as_str).collect();
+    for fallback in FALLBACK_MONITORING_NAMESPACES {
+        unique.insert(fallback);
+    }
+    let mut ordered: Vec<&str> = unique.into_iter().collect();
+    ordered.sort_by_key(|ns| (!is_monitoring_namespace(ns), *ns));
 
     let mut tasks = JoinSet::new();
     for ns in ordered.into_iter().take(MAX_SERVICE_NAMESPACES) {
@@ -227,7 +263,14 @@ pub(super) fn rank_prometheus_candidates(services: &[Service]) -> Vec<Prometheus
             if !labeled && !named {
                 return None;
             }
-            let ports = svc.spec.as_ref()?.ports.as_deref()?;
+            let spec = svc.spec.as_ref()?;
+            // Kubernetes `services/proxy` cannot proxy headless or ExternalName services.
+            if spec.cluster_ip.as_deref() == Some("None")
+                || spec.type_.as_deref() == Some("ExternalName")
+            {
+                return None;
+            }
+            let ports = spec.ports.as_deref()?;
             let port = pick_prometheus_port(ports)?;
             let parsed: PrometheusService = format!("{namespace}/{name}:{port}").parse().ok()?;
             let in_mon_ns = is_monitoring_namespace(namespace);
@@ -334,6 +377,31 @@ mod tests {
                 &[("app.kubernetes.io/name", "prometheus")],
                 &[(Some("reloader-web"), 8080), (Some("http-web"), 9090)],
             ),
+            // Headless and ExternalName services cannot be proxied and must be skipped.
+            Service {
+                spec: Some(ServiceSpec {
+                    cluster_ip: Some("None".to_string()),
+                    ports: Some(vec![ServicePort {
+                        name: Some("web".to_string()),
+                        port: 9090,
+                        ..ServicePort::default()
+                    }]),
+                    ..ServiceSpec::default()
+                }),
+                ..service("monitoring", "prometheus-headless", &[], &[])
+            },
+            Service {
+                spec: Some(ServiceSpec {
+                    type_: Some("ExternalName".to_string()),
+                    ports: Some(vec![ServicePort {
+                        name: Some("web".to_string()),
+                        port: 9090,
+                        ..ServicePort::default()
+                    }]),
+                    ..ServiceSpec::default()
+                }),
+                ..service("monitoring", "prometheus-ext", &[], &[])
+            },
         ];
 
         let ranked: Vec<String> = rank_prometheus_candidates(&services)

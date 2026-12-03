@@ -712,9 +712,9 @@ button.a-row:hover {
 .ns-grid { grid-template-columns: 8px minmax(0, 1fr) 40px 52px 52px 16px; }
 .node-grid { grid-template-columns: 8px minmax(0, 1fr) 40px 40px 40px 32px; }
 .pod-grid { grid-template-columns: 8px minmax(0, 1fr) 32px 48px 52px; }
-.res-wl-grid { grid-template-columns: 8px 36px minmax(0, 1fr) auto; }
-.res-svc-grid { grid-template-columns: minmax(0, 1fr) auto auto; }
-.res-pvc-grid { grid-template-columns: 8px minmax(0, 1fr) auto auto; }
+.res-wl-grid { grid-template-columns: 8px 36px minmax(0, 1fr) 64px; }
+.res-svc-grid { grid-template-columns: minmax(0, 1fr) 84px 76px; }
+.res-pvc-grid { grid-template-columns: 8px minmax(0, 1fr) 52px 56px; }
 
 .row {
   width: 100%;
@@ -756,6 +756,9 @@ button.a-row:hover {
 .row .r {
   text-align: right;
   color: var(--text-2);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .row .r.warn {

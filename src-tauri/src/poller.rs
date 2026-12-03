@@ -905,7 +905,7 @@ mod tests {
     fn k8s_server(name: &str, hidden: impl IntoIterator<Item = WorkloadRef>) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
-            auto_discover: false,
+            auto_discover: None,
             name: name.into(),
             kubeconfig: None,
             context: "ctx".to_string(),

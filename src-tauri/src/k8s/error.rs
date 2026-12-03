@@ -88,6 +88,8 @@ pub(crate) enum K8sError {
         #[source]
         source: Box<kube::Error>,
     },
+    #[error("timed out listing pods in namespace {namespace}")]
+    ListPodsTimeout { namespace: String },
     #[error("failed to build stats request for node {node}")]
     BuildStatsRequest {
         node: String,

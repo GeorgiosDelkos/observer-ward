@@ -165,7 +165,7 @@ pub(super) async fn fetch_namespace_resources(
         ResourceOutcome::Skipped => {}
     }
     match configmaps {
-        ResourceOutcome::Ok(count) => out.configmaps = Some(count),
+        ResourceOutcome::Ok(count) => out.configmaps = (count > 0).then_some(count),
         ResourceOutcome::Forbidden => refused.configmaps = true,
         ResourceOutcome::Skipped => {}
     }

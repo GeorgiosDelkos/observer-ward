@@ -177,6 +177,11 @@ pub(crate) struct ClusterMetrics {
     /// credentials can read (e.g. `OpenBao` / exec-auth clusters).
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) auto_discover: bool,
+    /// True when auto-discovery is active but cluster-wide `list namespaces`
+    /// returned `403 Forbidden`, so the UI can let the user add namespaces
+    /// manually instead of trapping them at an empty list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) namespace_list_forbidden: bool,
 }
 
 /// What a cluster's nodes report: totals and each node.
@@ -206,21 +211,34 @@ impl ClusterMetrics {
     }
 
     /// Drop every namespace `target` no longer watches (when not in
-    /// auto-discover mode), and the pods of every workload it hides in the
-    /// rest. A namespace unwatched while a poll was running must not notify or
-    /// reach the tray.
+    /// auto-discover mode), and the pods and resource summaries of every
+    /// workload it hides in the rest. A namespace unwatched while a poll was
+    /// running must not notify or reach the tray.
     pub(crate) fn hide(&mut self, target: &K8sTarget) {
-        if !self.auto_discover && !target.auto_discover {
+        let keep_discovered = target.auto_discover != Some(false)
+            && (self.auto_discover || target.auto_discover == Some(true));
+        if !keep_discovered {
             self.namespaces
                 .retain(|ns| target.namespace(&ns.name).is_some());
         }
         for namespace in &mut self.namespaces {
-            let (Some(watched), Some(pods)) =
-                (target.namespace(&namespace.name), &mut namespace.pods)
-            else {
+            let Some(watched) = target.namespace(&namespace.name) else {
                 continue;
             };
-            pods.retain(|pod| !watched.hidden.contains(&pod.workload));
+            if let Some(pods) = &mut namespace.pods {
+                pods.retain(|pod| !watched.hidden.contains(&pod.workload));
+            }
+            if let Some(resources) = &mut namespace.resources {
+                resources.workloads.retain(|w| {
+                    !watched
+                        .hidden
+                        .iter()
+                        .any(|h| h.kind == w.kind.as_str() && h.name == w.name)
+                });
+                if resources.is_empty() {
+                    namespace.resources = None;
+                }
+            }
         }
     }
 }
@@ -329,7 +347,7 @@ impl NamespaceResources {
         self.workloads.is_empty()
             && self.services.is_empty()
             && self.pvcs.is_empty()
-            && self.configmaps.is_none()
+            && self.configmaps.is_none_or(|n| n == 0)
     }
 }
 
@@ -339,6 +357,18 @@ pub(crate) enum WorkloadKind {
     StatefulSet,
     DaemonSet,
     CronJob,
+}
+
+impl WorkloadKind {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deployment => "Deployment",
+            Self::StatefulSet => "StatefulSet",
+            Self::DaemonSet => "DaemonSet",
+            Self::CronJob => "CronJob",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -615,6 +645,28 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
                         worst = max_usage_level(worst, usage.usage);
                     }
                 }
+                for namespace in &metrics.namespaces {
+                    let Some(res) = &namespace.resources else {
+                        continue;
+                    };
+                    for workload in &res.workloads {
+                        if workload.kind != WorkloadKind::CronJob
+                            && !workload.suspended
+                            && workload.desired > 0
+                            && workload.ready < workload.desired
+                        {
+                            worst = worst.max(MetricLevel::Warn);
+                        }
+                    }
+                    for pvc in &res.pvcs {
+                        let pvc_lvl = match pvc.phase {
+                            PvcPhase::Lost => MetricLevel::Crit,
+                            PvcPhase::Pending => MetricLevel::Warn,
+                            PvcPhase::Bound | PvcPhase::Unknown => MetricLevel::Ok,
+                        };
+                        worst = worst.max(pvc_lvl);
+                    }
+                }
             }
             ServerReport::Ssh {
                 health: Health::Offline { .. },
@@ -866,6 +918,7 @@ pub(crate) mod tests {
                         resources: None,
                     }],
                     auto_discover: false,
+                    namespace_list_forbidden: false,
                 },
             },
         }
@@ -906,7 +959,7 @@ pub(crate) mod tests {
             .clone();
         let target = K8sTarget {
             prometheus: None,
-            auto_discover: false,
+            auto_discover: None,
             name: "prod".into(),
             kubeconfig: None,
             context: "ctx".to_string(),

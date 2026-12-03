@@ -230,13 +230,34 @@ pub(crate) async fn show_workload(
 ) -> CommandResult<AppConfig> {
     let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
     let next = store
-        .update(|config| {
-            hidden_mut(config, server, &namespace, allow_dynamic)?.remove(&workload);
-            Ok::<_, CommandError>(())
-        })
+        .update(|config| unhide_workload(config, server, &namespace, &workload, allow_dynamic))
         .await?;
     wake.0.notify_one();
     Ok(next)
+}
+
+/// Remove `workload` from `namespace`'s hidden set. In `auto_discover` mode,
+/// avoids inserting an empty `WatchedNamespace` and prunes the entry once its
+/// hidden set becomes empty so `config.json` does not retain stale namespaces.
+fn unhide_workload(
+    config: &mut AppConfig,
+    server: String,
+    namespace: &str,
+    workload: &WorkloadRef,
+    allow_dynamic: bool,
+) -> CommandResult<()> {
+    let target = k8s_target_mut(config, &server)?;
+    if let Some(pos) = target.namespaces.iter().position(|ns| ns.name == namespace) {
+        target.namespaces[pos].hidden.remove(workload);
+        if target.auto_discover == Some(true) && target.namespaces[pos].hidden.is_empty() {
+            target.namespaces.remove(pos);
+        }
+        return Ok(());
+    }
+    if target.auto_discover == Some(true) || allow_dynamic {
+        return Ok(());
+    }
+    Err(unknown_namespace(server, namespace))
 }
 
 /// Read cluster `server`'s disk, network and PVC figures from the
@@ -302,7 +323,7 @@ fn hidden_mut<'a>(
     if let Some(pos) = target.namespaces.iter().position(|ns| ns.name == namespace) {
         return Ok(&mut target.namespaces[pos].hidden);
     }
-    if (target.auto_discover || allow_dynamic)
+    if (target.auto_discover == Some(true) || allow_dynamic)
         && !namespace.trim().is_empty()
         && !namespace.contains('/')
     {
@@ -469,7 +490,7 @@ pub(crate) async fn open_pod_logs(
         None => return Err(CommandError::UnknownServer(server)),
     };
     if target.namespace(&namespace).is_none()
-        && !target.auto_discover
+        && target.auto_discover != Some(true)
         && !discovered_namespace(&latest, &server, &namespace)
     {
         return Err(unknown_namespace(server, &namespace));
@@ -653,8 +674,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        CommandError, hidden_mut, is_http_url, open_url, prometheus_field, unwatch,
-        validate_new_server,
+        CommandError, hidden_mut, is_http_url, open_url, prometheus_field, unhide_workload,
+        unwatch, validate_new_server,
     };
     use crate::config::{
         AppConfig, K8sTarget, ServerConfig, SshTarget, WatchedNamespace, WorkloadRef,
@@ -673,7 +694,7 @@ mod tests {
     fn cluster(name: &str, context: &str, namespaces: &[&str]) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
-            auto_discover: false,
+            auto_discover: None,
             name: name.into(),
             kubeconfig: None,
             context: context.to_string(),
@@ -742,6 +763,39 @@ mod tests {
             hidden_mut(&mut config, "nope".to_string(), "s3", false),
             Err(CommandError::UnknownServer(_))
         ));
+    }
+
+    #[test]
+    fn unhide_workload_prunes_empty_namespace_in_auto_discover_mode() {
+        let mut config = AppConfig {
+            servers: vec![ServerConfig::K8s(K8sTarget {
+                prometheus: None,
+                auto_discover: Some(true),
+                name: "bao".into(),
+                kubeconfig: None,
+                context: "bao".to_string(),
+                namespaces: Vec::new(),
+            })],
+            ..AppConfig::default()
+        };
+        let api = WorkloadRef {
+            kind: "Deployment".to_string(),
+            name: "api".to_string(),
+        };
+
+        // Showing a workload that was never hidden does not create an empty entry.
+        unhide_workload(&mut config, "bao".to_string(), "team-a", &api, true)
+            .expect("no-op unhide");
+        assert_eq!(watched(&config, "bao"), Vec::<String>::new());
+
+        hidden_mut(&mut config, "bao".to_string(), "team-a", true)
+            .expect("hide")
+            .insert(api.clone());
+        assert_eq!(watched(&config, "bao"), ["team-a"]);
+
+        unhide_workload(&mut config, "bao".to_string(), "team-a", &api, true)
+            .expect("unhide prunes empty entry");
+        assert_eq!(watched(&config, "bao"), Vec::<String>::new());
     }
 
     #[test]

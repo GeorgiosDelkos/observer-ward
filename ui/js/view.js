@@ -262,9 +262,12 @@ function clusterCard(server) {
     ? `<div class="gauges">${clusterRings(metrics)}</div>
     ${nodeStrip(name, metrics.nodes)}`
     : "";
+  const emptyNsText = metrics.namespace_list_forbidden
+    ? "Cannot list namespaces (403); add namespaces manually."
+    : "No accessible namespaces found.";
   const nsBlock = metrics.namespaces.length > 0
     ? `<div class="list">${nsColumns("Pods")}${metrics.namespaces.map((ns) => nsRow(name, ns, false)).join("")}</div>`
-    : '<p class="wait">No accessible namespaces found.</p>';
+    : `<p class="wait">${emptyNsText}</p>`;
   return `<div class="card">${head}
     ${nodeBlock}
     ${nsBlock}
@@ -342,7 +345,7 @@ function nsRow(cluster, ns, readyColumn) {
   const tag = restarting > 0 ? `<span class="tag warn" title="${restarting} restarted in the last hour">↻ ${restarting}</span>` : "";
   const first = readyColumn ? `${t.running}/${t.count}` : String(t.count);
   return `<button class="row ns-grid" data-action="namespace" data-cluster="${escapeHtml(cluster)}" data-namespace="${escapeHtml(ns.name)}">
-    ${dot(ns.pods ? namespaceLevel(cluster, ns) : "idle")}
+    ${dot(ns.pods || hasResources(ns) ? namespaceLevel(cluster, ns) : "idle")}
     <span class="name">${escapeHtml(ns.name)}${tag}</span>
     <span class="r num">${ns.pods ? first : "–"}</span><span class="r num">${cores(t.mc)}</span><span class="r num">${bytesShort(t.mem)}</span>${ICONS.chev}</button>`;
 }
@@ -480,12 +483,18 @@ function nodeDetail(cluster, node) {
 }
 
 function namespaceList(cluster, namespaces) {
+  const metrics = metricsOf(cluster);
+  const listForbidden = Boolean(metrics?.namespace_list_forbidden);
+  const emptyText = listForbidden
+    ? "Cannot list namespaces (403); add namespaces manually."
+    : "No accessible namespaces found.";
   const card = namespaces.length > 0
     ? `<div class="card"><div class="list lead">${nsColumns("Ready")}${namespaces.map((ns) => nsRow(cluster, ns, true)).join("")}</div></div>`
-    : '<div class="card"><p class="wait">No accessible namespaces found.</p></div>';
-  const footer = isAutoDiscover(cluster)
-    ? '<p class="hint auto-note">Auto-discovering all allowed namespaces</p>'
-    : `<button class="ghost" data-action="watch" data-cluster="${escapeHtml(cluster)}">+ Watch another namespace</button>`;
+    : `<div class="card"><p class="wait">${emptyText}</p></div>`;
+  const showManualAdd = !isAutoDiscover(cluster) || listForbidden || namespaces.length === 0;
+  const footer = showManualAdd
+    ? `<button class="ghost" data-action="watch" data-cluster="${escapeHtml(cluster)}">+ Watch another namespace</button>`
+    : '<p class="hint auto-note">Auto-discovering all allowed namespaces</p>';
   return `${card}${footer}`;
 }
 
@@ -520,24 +529,29 @@ export function namespacePage(nav) {
   </div>`;
   const stale = ns.stale ? '<p class="note">Pods could not be listed this poll; showing the last list.</p>' : "";
   const withRes = hasResources(ns);
-  const resourcesTab = withRes && nav.tab === "resources";
+  const defaultToRes = ns.pods === null && withRes && nav.tab !== "pods";
+  const resourcesTab = withRes && (nav.tab === "resources" || defaultToRes);
+  const podsCount = ns.pods === null ? "–" : String(t.count);
   const seg = withRes
     ? `<div class="seg" role="group" aria-label="Namespace view">
-        <button data-action="tab" data-tab="pods" aria-pressed="${!resourcesTab}">Pods <span class="n">${t.count}</span></button>
+        <button data-action="tab" data-tab="pods" aria-pressed="${!resourcesTab}">Pods <span class="n">${podsCount}</span></button>
         <button data-action="tab" data-tab="resources" aria-pressed="${resourcesTab}">Resources <span class="n">${resourceCount(ns)}</span></button>
       </div>`
     : "";
-  if (resourcesTab) {
-    return `${summary}${seg}${resourcesView(ns.resources)}`;
-  }
-  const groups = workloads(ns.pods);
-  const body = groups.length > 0
-    ? groups.map((group) => workloadCard(nav, group)).join("")
-    : '<div class="card"><p class="wait">No pods to show in this namespace.</p></div>';
   const hidden = hiddenOf(nav.cluster, nav.namespace).length;
   const hiddenButton = hidden > 0
     ? `<button class="ghost" data-action="hidden" data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}">${hidden} hidden ${hidden === 1 ? "workload" : "workloads"}</button>`
     : "";
+  if (resourcesTab) {
+    return `${summary}${seg}${resourcesView(ns.resources)}${hiddenButton}`;
+  }
+  const groups = workloads(ns.pods);
+  const emptyPods = ns.pods === null
+    ? "Pods could not be listed in this namespace."
+    : "No pods to show in this namespace.";
+  const body = groups.length > 0
+    ? groups.map((group) => workloadCard(nav, group)).join("")
+    : `<div class="card"><p class="wait">${emptyPods}</p></div>`;
   return `${summary}${seg}${stale}${body}${hiddenButton}`;
 }
 

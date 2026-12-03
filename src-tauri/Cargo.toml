@@ -50,9 +50,12 @@ russh = { version = "0.65.2", default-features = false, features = ["aws-lc-rs",
 # time (`k8s::tests::client_builds_with_one_crypto_provider` does).
 # default-features = false drops `ring`, so aws-lc-rs is the only provider
 # built.
+# `gzip` negotiates `Accept-Encoding: gzip` with kube-apiserver, metrics-server,
+# kubelet and Prometheus, cutting Kubernetes JSON list traffic by ~85-90%.
 kube = { version = "5.1", default-features = false, features = [
     "client",
     "config",
+    "gzip",
     "rustls-tls",
     "aws-lc-rs",
 ] }

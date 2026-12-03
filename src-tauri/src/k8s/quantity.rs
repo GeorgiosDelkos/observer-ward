@@ -93,7 +93,11 @@ fn parse_quantity(q: &Quantity) -> Result<f64, QuantityParseError> {
         return Err(QuantityParseError::Negative { value: q.0.clone() });
     }
 
-    Ok(scale.apply(number))
+    let value = scale.apply(number);
+    if !value.is_finite() {
+        return Err(QuantityParseError::Overflow { value: q.0.clone() });
+    }
+    Ok(value)
 }
 
 /// Parse a CPU quantity to fractional cores (`250m` -> 0.25).
@@ -217,6 +221,13 @@ mod tests {
         );
 
         let err = parse_memory_quantity(&q("16Ei")).unwrap_err();
+        assert!(
+            matches!(err, QuantityParseError::Overflow { .. }),
+            "{err:?}"
+        );
+
+        let huge_cpu = format!("1{}", "0".repeat(400));
+        let err = parse_cpu_quantity(&q(&huge_cpu)).unwrap_err();
         assert!(
             matches!(err, QuantityParseError::Overflow { .. }),
             "{err:?}"

@@ -25,6 +25,11 @@ use crate::tray::{TrayIconKind, TrayState};
 /// Upper bound on one server's collection, connect included.
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Grace window before flushing partial server updates when one slow or
+/// unreachable server is holding up a poll cycle. Normal polls finish well
+/// within this window and emit a single `metrics-update`.
+const PARTIAL_PUBLISH_DELAY: Duration = Duration::from_secs(2);
+
 /// Consecutive failures after which a server is skipped for a while.
 const BACKOFF_THRESHOLD: u32 = 3;
 const BACKOFF_DURATION: Duration = Duration::from_mins(2);
@@ -124,15 +129,15 @@ impl RetryNow {
 
 /// A server's live connection, holding the config it was built from.
 enum Backend {
-    Ssh(SshBackend),
-    K8s(K8sBackend),
+    Ssh(Box<SshBackend>),
+    K8s(Box<K8sBackend>),
 }
 
 impl Backend {
     fn new(server: &ServerConfig) -> Self {
         match server {
-            ServerConfig::Ssh(target) => Backend::Ssh(SshBackend::new(target.clone())),
-            ServerConfig::K8s(target) => Backend::K8s(K8sBackend::new(target.clone())),
+            ServerConfig::Ssh(target) => Backend::Ssh(Box::new(SshBackend::new(target.clone()))),
+            ServerConfig::K8s(target) => Backend::K8s(Box::new(K8sBackend::new(target.clone()))),
         }
     }
 
@@ -247,16 +252,24 @@ impl ServerPool {
             .retain(|name, _| active.contains(name.as_str()));
     }
 
-    /// Poll all servers concurrently. Servers in backoff are reported
-    /// offline with their last error, without being contacted.
-    async fn poll(&mut self, servers: &[ServerConfig]) -> Vec<ServerReport> {
-        let mut reports = Vec::with_capacity(servers.len());
+    /// Spawn collection tasks for all non-backoff servers. Returns the cached
+    /// offline reports of servers held in backoff, the running task set, and
+    /// the task-ID-to-server lookup table.
+    fn spawn_poll<'a>(
+        &mut self,
+        servers: &'a [ServerConfig],
+    ) -> (
+        Vec<ServerReport>,
+        JoinSet<TaskOutput>,
+        HashMap<Id, &'a ServerConfig>,
+    ) {
+        let mut backoff_reports = Vec::new();
         let mut tasks: JoinSet<TaskOutput> = JoinSet::new();
         let mut task_servers: HashMap<Id, &ServerConfig> = HashMap::with_capacity(servers.len());
 
         for server in servers {
             if let Some(last_report) = self.backoff_report(server) {
-                reports.push(last_report);
+                backoff_reports.push(last_report);
                 continue;
             }
             let backend = self.take_backend(server);
@@ -264,39 +277,39 @@ impl ServerPool {
             task_servers.insert(id, server);
         }
 
-        while let Some(joined) = tasks.join_next_with_id().await {
-            let (id, outcome) = match joined {
-                Ok((id, output)) => (id, Ok(output)),
-                Err(e) => (e.id(), Err(e)),
-            };
-            let Some(&server) = task_servers.get(&id) else {
-                tracing::error!("poll task {id} finished but was never spawned");
-                continue;
-            };
-            let report = match outcome {
-                Ok((backend, report)) => {
-                    if let Some(backend) = backend {
-                        self.backends.insert(server.name().clone(), backend);
-                    }
-                    report
-                }
-                Err(e) => {
-                    tracing::error!("poll task for {} failed: {e}", server.name());
-                    offline_report(server, format!("metrics collection failed: {e}"))
-                }
-            };
-            self.record(server, &report);
-            reports.push(report);
-        }
-
-        order_by_config(&mut reports, servers);
-        reports
+        (backoff_reports, tasks, task_servers)
     }
 
-    /// Contact every server `retry` names on this poll, past any backoff.
+    /// Record the outcome of one completed collection task and keep its
+    /// reusable backend, if returned.
+    fn finish_task(
+        &mut self,
+        server: &ServerConfig,
+        outcome: Result<TaskOutput, tokio::task::JoinError>,
+    ) -> ServerReport {
+        let report = match outcome {
+            Ok((backend, report)) => {
+                if let Some(backend) = backend {
+                    self.backends.insert(server.name().clone(), backend);
+                }
+                report
+            }
+            Err(e) => {
+                tracing::error!("poll task for {} failed: {e}", server.name());
+                offline_report(server, format!("metrics collection failed: {e}"))
+            }
+        };
+        self.record(server, &report);
+        report
+    }
+
+    /// Contact every server `retry` names on this poll, past any backoff,
+    /// rebuilding its cached backend so freshly renewed credentials (e.g. from
+    /// `k8s_login`) take effect immediately and re-probe RBAC.
     fn retry_now(&mut self, retry: &RetryNow) {
         for name in retry.take() {
             self.failures.remove(&name);
+            self.backends.remove(&name);
         }
     }
 
@@ -371,7 +384,20 @@ fn order_by_config(reports: &mut [ServerReport], servers: &[ServerConfig]) {
 async fn collect_task(server: ServerConfig, mut backend: Backend) -> TaskOutput {
     let name = server.name().clone();
     let Ok(report) = tokio::time::timeout(COLLECT_TIMEOUT, backend.collect(name)).await else {
-        return (None, timeout_report(&server, &backend));
+        let report = timeout_report(&server, &backend);
+        // Unlike SSH (whose channel state is unknown after cancellation),
+        // `kube::Client` handles cancelled HTTP futures cleanly; keeping the
+        // backend preserves learned RBAC refusals across an isolated timeout,
+        // while `record_timeout` clears network baselines and triggers a client
+        // rebuild on exec-plugin clusters or repeated timeouts.
+        let kept = match backend {
+            Backend::K8s(mut k8s) => {
+                k8s.record_timeout();
+                Some(Backend::K8s(k8s))
+            }
+            Backend::Ssh(_) => None,
+        };
+        return (kept, report);
     };
     (Some(backend), report)
 }
@@ -547,15 +573,26 @@ pub(crate) struct PollerHandles {
 }
 
 pub(crate) struct Poller {
-    app: AppHandle,
-    config: Arc<ConfigStore>,
     is_visible: Arc<AtomicBool>,
     wake: Arc<Notify>,
     retry: Arc<RetryNow>,
     servers: ServerPool,
     alerts: AlertSource,
+    publisher: Publisher,
+}
+
+/// Owns the publication, notification, and tray state separately from
+/// `ServerPool` and `AlertSource` so `Poller::cycle` can poll both
+/// concurrently while publishing partial server or alert updates immediately.
+struct Publisher {
+    app: AppHandle,
+    config: Arc<ConfigStore>,
+    /// Most recent report per configured server, used to publish partial
+    /// snapshots when one slow server is still timing out.
+    last_reports: HashMap<ServerName, ServerReport>,
     notifier: Notifier,
     last_good_alerts: Option<Arc<AlertsUpdate>>,
+    last_alert_level: MetricLevel,
     prev_tray: Option<TrayIconKind>,
     latest_metrics: Arc<Mutex<Option<Arc<MetricsUpdate>>>>,
     latest_alerts: Arc<Mutex<Option<Arc<AlertsUpdate>>>>,
@@ -564,18 +601,22 @@ pub(crate) struct Poller {
 impl Poller {
     pub(crate) fn new(handles: PollerHandles) -> Self {
         Self {
-            app: handles.app_handle,
-            config: handles.config,
             is_visible: handles.is_visible,
             wake: handles.wake,
             retry: handles.retry,
             servers: ServerPool::default(),
             alerts: AlertSource::new(handles.token_epoch),
-            notifier: Notifier::default(),
-            last_good_alerts: None,
-            prev_tray: None,
-            latest_metrics: handles.latest_metrics,
-            latest_alerts: handles.latest_alerts,
+            publisher: Publisher {
+                app: handles.app_handle,
+                config: handles.config,
+                last_reports: HashMap::new(),
+                notifier: Notifier::default(),
+                last_good_alerts: None,
+                last_alert_level: MetricLevel::Ok,
+                prev_tray: None,
+                latest_metrics: handles.latest_metrics,
+                latest_alerts: handles.latest_alerts,
+            },
         }
     }
 
@@ -590,16 +631,127 @@ impl Poller {
     }
 
     /// One poll cycle. Returns how long to wait before the next.
+    ///
+    /// Server tasks and Grafana run concurrently. Grafana publishes as soon as
+    /// it finishes, and if one server stalls past [`PARTIAL_PUBLISH_DELAY`],
+    /// already-completed servers are flushed immediately rather than waiting
+    /// up to [`COLLECT_TIMEOUT`] for the slowest server.
     async fn cycle(&mut self) -> Duration {
-        let config = self.config.snapshot().await;
+        let config = self.publisher.config.snapshot().await;
         self.servers.retain(&config.servers);
+        let removed_any = self.publisher.retain_reports(&config.servers);
         self.servers.retry_now(&self.retry);
-        self.emit("poll-start", ());
+        self.publisher.emit("poll-start", ());
 
-        let (mut reports, alerts) = tokio::join!(
-            self.servers.poll(&config.servers),
-            self.alerts.poll(config.grafana.as_ref()),
-        );
+        let (backoff_reports, mut tasks, task_servers) = self.servers.spawn_poll(&config.servers);
+        let mut dirty = removed_any || !backoff_reports.is_empty();
+        for report in backoff_reports {
+            self.publisher.record_report(report);
+        }
+
+        let mut alerts_fut = std::pin::pin!(self.alerts.poll(config.grafana.as_ref()));
+        let mut alerts_done = false;
+
+        // If no server tasks were spawned (all servers held in backoff, or
+        // none configured), publish server state immediately rather than
+        // waiting on a potentially slow Grafana fetch.
+        if tasks.is_empty() && (dirty || config.servers.is_empty()) {
+            self.publisher
+                .publish_reports(&config.servers, config.notifications_enabled)
+                .await;
+            dirty = false;
+        }
+
+        let flush = tokio::time::sleep(PARTIAL_PUBLISH_DELAY);
+        tokio::pin!(flush);
+        let mut flush_armed = !tasks.is_empty();
+
+        while !tasks.is_empty() || !alerts_done {
+            tokio::select! {
+                Some(joined) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    let (id, outcome) = match joined {
+                        Ok((id, output)) => (id, Ok(output)),
+                        Err(e) => (e.id(), Err(e)),
+                    };
+                    let Some(&server) = task_servers.get(&id) else {
+                        tracing::error!("poll task {id} finished but was never spawned");
+                        continue;
+                    };
+                    let report = self.servers.finish_task(server, outcome);
+                    self.publisher.record_report(report);
+                    dirty = true;
+                    if tasks.is_empty() {
+                        // All servers finished: publish immediately so a slow
+                        // or hanging Grafana fetch cannot delay server updates.
+                        self.publisher
+                            .publish_reports(&config.servers, config.notifications_enabled)
+                            .await;
+                        dirty = false;
+                        flush_armed = false;
+                    } else if !flush_armed {
+                        flush
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + PARTIAL_PUBLISH_DELAY);
+                        flush_armed = true;
+                    }
+                }
+                alerts = &mut alerts_fut, if !alerts_done => {
+                    alerts_done = true;
+                    self.publisher
+                        .publish_alerts(alerts, &config.servers, config.notifications_enabled)
+                        .await;
+                }
+                () = &mut flush, if flush_armed && !tasks.is_empty() => {
+                    if dirty {
+                        self.publisher
+                            .publish_reports(&config.servers, config.notifications_enabled)
+                            .await;
+                        dirty = false;
+                        flush
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + PARTIAL_PUBLISH_DELAY);
+                    } else {
+                        flush_armed = false;
+                    }
+                }
+            }
+        }
+
+        if dirty || config.servers.is_empty() {
+            self.publisher
+                .publish_reports(&config.servers, config.notifications_enabled)
+                .await;
+        }
+
+        if self.is_visible.load(Ordering::Acquire) {
+            config.foreground_interval()
+        } else {
+            config.background_interval()
+        }
+    }
+}
+
+impl Publisher {
+    fn retain_reports(&mut self, servers: &[ServerConfig]) -> bool {
+        let before = self.last_reports.len();
+        let active: HashSet<&str> = servers.iter().map(|s| s.name().as_str()).collect();
+        self.last_reports
+            .retain(|name, _| active.contains(name.as_str()));
+        self.last_reports.len() != before
+    }
+
+    fn record_report(&mut self, report: ServerReport) {
+        self.last_reports.insert(report.name().clone(), report);
+    }
+
+    fn ordered_reports(&self, servers: &[ServerConfig]) -> Vec<ServerReport> {
+        let mut reports: Vec<ServerReport> = self.last_reports.values().cloned().collect();
+        order_by_config(&mut reports, servers);
+        reports
+    }
+
+    async fn publish_reports(&mut self, servers: &[ServerConfig], notifications_enabled: bool) {
+        let mut reports = self.ordered_reports(servers);
         // Against the config as it is now, not as the poll started: a
         // workload hidden mid-poll must not notify or reach the tray. This
         // only removes pods; one shown mid-poll returns with the next poll,
@@ -609,28 +761,36 @@ impl Poller {
         let metric_notices = self.notifier.metric_notices(&reports);
         let update = Arc::new(MetricsUpdate { servers: reports });
         self.publish(&self.latest_metrics, "metrics-update", &update);
-
-        let alerts = alerts.map(Arc::new);
-        let alert_notices = self.handle_alerts(alerts.as_ref());
-        if config.notifications_enabled {
-            for notice in metric_notices.iter().chain(&alert_notices) {
+        if notifications_enabled {
+            for notice in &metric_notices {
                 self.notify(notice);
             }
         }
+        self.update_tray(&update.servers, self.last_alert_level);
+    }
 
+    async fn publish_alerts(
+        &mut self,
+        alerts: Option<AlertsUpdate>,
+        servers: &[ServerConfig],
+        notifications_enabled: bool,
+    ) {
+        let alerts = alerts.map(Arc::new);
+        let alert_notices = self.handle_alerts(alerts.as_ref());
+        if notifications_enabled {
+            for notice in &alert_notices {
+                self.notify(notice);
+            }
+        }
         let last_good = self
             .last_good_alerts
             .as_deref()
             .map_or(&[][..], |good| good.alerts.as_slice());
         let tray_alerts = tray_alerts_after_grafana(alerts.as_deref(), last_good);
-        let alert_level = worst_alert_level(tray_alerts);
-        self.update_tray(&update.servers, alert_level);
-
-        if self.is_visible.load(Ordering::Acquire) {
-            config.foreground_interval()
-        } else {
-            config.background_interval()
-        }
+        self.last_alert_level = worst_alert_level(tray_alerts);
+        let mut snapshot = self.ordered_reports(servers);
+        hide_workloads(&mut snapshot, &self.config.snapshot().await);
+        self.update_tray(&snapshot, self.last_alert_level);
     }
 
     /// Publish the Grafana result and return the notices it raises. A
@@ -846,9 +1006,14 @@ mod tests {
             "only the named server"
         );
 
+        pool.backends.insert("prod".into(), Backend::new(&server));
         retry.request("prod".into());
         pool.retry_now(&retry);
         assert!(pool.backoff_report(&server).is_none());
+        assert!(
+            !pool.backends.contains_key("prod"),
+            "explicit retry drops cached backend so fresh credentials take effect"
+        );
 
         // Without a login, the hold ends by itself.
         pool.record(&server, &expired);
@@ -905,6 +1070,7 @@ mod tests {
     fn k8s_server(name: &str, hidden: impl IntoIterator<Item = WorkloadRef>) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: name.into(),
             kubeconfig: None,
             context: "ctx".to_string(),
@@ -1061,6 +1227,7 @@ mod tests {
             metrics_mut(&mut report).namespaces.push(NamespaceMetrics {
                 name: "s3".to_string(),
                 pods: s3,
+                resources: None,
             });
             [report]
         };

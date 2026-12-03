@@ -84,20 +84,29 @@ impl AppConfig {
         }
         if let ServerConfig::K8s(target) = &server
             && let Some(existing) = self.cluster_mut(target)
-            && target
+        {
+            let changes_auto =
+                target.auto_discover.is_some() && target.auto_discover != existing.auto_discover;
+            let all_watched = target
                 .namespaces
                 .iter()
-                .all(|ns| existing.namespace(&ns.name).is_some())
-        {
-            return Err(ConfigError::AlreadyWatched {
-                cluster: existing.name.clone(),
-                namespaces: target
-                    .namespaces
-                    .iter()
-                    .map(|ns| ns.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            });
+                .all(|ns| existing.namespace(&ns.name).is_some());
+            if !changes_auto && all_watched {
+                let namespaces = if target.namespaces.is_empty() {
+                    "all allowed namespaces".to_string()
+                } else {
+                    target
+                        .namespaces
+                        .iter()
+                        .map(|ns| ns.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(ConfigError::AlreadyWatched {
+                    cluster: existing.name.clone(),
+                    namespaces,
+                });
+            }
         }
         self.insert(server);
         Ok(())
@@ -124,6 +133,9 @@ impl AppConfig {
         };
         match self.cluster_mut(&target) {
             Some(existing) => {
+                if target.auto_discover.is_some() {
+                    existing.auto_discover = target.auto_discover;
+                }
                 for namespace in target.namespaces {
                     existing.watch(namespace);
                 }
@@ -189,11 +201,14 @@ impl AppConfig {
 /// name in `previous` (or there is none). Hiding a workload keeps the list.
 fn namespaces_changed(target: &K8sTarget, previous: &AppConfig) -> bool {
     match previous.server(target.name.as_str()) {
-        Some(ServerConfig::K8s(before)) => !before
-            .namespaces
-            .iter()
-            .map(|ns| &ns.name)
-            .eq(target.namespaces.iter().map(|ns| &ns.name)),
+        Some(ServerConfig::K8s(before)) => {
+            before.auto_discover != target.auto_discover
+                || !before
+                    .namespaces
+                    .iter()
+                    .map(|ns| &ns.name)
+                    .eq(target.namespaces.iter().map(|ns| &ns.name))
+        }
         Some(ServerConfig::Ssh(_)) | None => true,
     }
 }
@@ -318,13 +333,24 @@ pub(crate) struct K8sTarget {
     /// `None` uses `$KUBECONFIG` / `~/.kube/config`. May start with `~/`.
     pub(crate) kubeconfig: Option<PathBuf>,
     pub(crate) context: String,
-    /// In display order. A write keeps at least one, with unique names.
+    /// In display order. A write keeps at least one (with unique names) unless
+    /// `auto_discover` is explicitly enabled (`Some(true)`), in which case
+    /// namespaces are discovered on every poll and this list only holds
+    /// hidden-workload rules (and optional fallback namespaces if listing
+    /// namespaces is forbidden).
     pub(crate) namespaces: Vec<WatchedNamespace>,
     /// Where node disk, network and PVC figures come from when set, in
     /// place of kubelet stats (which need `nodes/proxy`). Omitted from the
     /// file when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prometheus: Option<PrometheusService>,
+    /// Automatically discover and monitor every accessible namespace and its
+    /// allowed resources on each poll. `None` follows the cluster's auth
+    /// method (`true` for exec-auth / `OpenBao` clusters, `false` otherwise);
+    /// `Some(false)` explicitly opts out even for exec-auth clusters. Omitted
+    /// from the file when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_discover: Option<bool>,
 }
 
 /// A Prometheus server inside the cluster, queried through the Kubernetes
@@ -402,6 +428,7 @@ impl K8sTarget {
             namespaces: _,
             // Read per poll from the target, over the same connection.
             prometheus: _,
+            auto_discover: _,
         } = self;
         *name == other.name && self.same_cluster(other)
     }
@@ -439,7 +466,7 @@ impl K8sTarget {
     /// [`ConfigError::Invalid`] without a namespace, or with one that is
     /// blank, contains `/`, or is listed twice.
     pub(crate) fn validate_namespaces(&self) -> Result<(), ConfigError> {
-        if self.namespaces.is_empty() {
+        if self.auto_discover != Some(true) && self.namespaces.is_empty() {
             return Err(invalid(format!(
                 "cluster '{}' must watch at least one namespace",
                 self.name
@@ -494,6 +521,8 @@ struct K8sTargetFile {
     /// rather than failing the file.
     #[serde(default)]
     prometheus: Option<String>,
+    #[serde(default)]
+    auto_discover: Option<bool>,
 }
 
 impl From<K8sTargetFile> for K8sTarget {
@@ -513,6 +542,7 @@ impl From<K8sTargetFile> for K8sTarget {
             context: file.context,
             namespaces: Vec::new(),
             prometheus,
+            auto_discover: file.auto_discover,
         };
         let legacy = file.namespace.map(|name| WatchedNamespace {
             name,
@@ -864,6 +894,7 @@ mod tests {
     fn k8s(name: &str) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: name.into(),
             kubeconfig: None,
             context: "ctx".to_string(),
@@ -1526,5 +1557,58 @@ mod tests {
         assert_eq!(config.servers, []);
         let backup = fs::read_to_string(path.with_extension("json.invalid")).expect("backup");
         assert_eq!(backup, "{ not valid json }");
+    }
+
+    #[test]
+    fn auto_discover_allows_empty_namespaces_and_round_trips() {
+        let mut config = AppConfig::default();
+        let mut server = k8s("bao");
+        target(&mut server).namespaces.clear();
+        target(&mut server).auto_discover = Some(true);
+
+        let json = serde_json::to_value(&server).expect("serialize");
+        assert_eq!(json["auto_discover"], true);
+        assert!(
+            serde_json::to_value(k8s("default-mode"))
+                .expect("serialize")
+                .get("auto_discover")
+                .is_none(),
+            "unset auto_discover should be omitted from JSON"
+        );
+        let mut opt_out = k8s("manual");
+        target(&mut opt_out).auto_discover = Some(false);
+        assert_eq!(
+            serde_json::to_value(&opt_out).expect("serialize")["auto_discover"],
+            false
+        );
+        let back: ServerConfig = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back, server);
+
+        let before = config.clone();
+        config
+            .add_server(server)
+            .expect("add auto-discover cluster");
+        config
+            .validate_change_from(&before)
+            .expect("valid without manual namespaces");
+
+        // Adding the same cluster again with auto_discover upgrades the flag.
+        let mut manual = k8s("existing");
+        target(&mut manual).context = "ctx-2".to_string();
+        config.add_server(manual.clone()).expect("add manual");
+        target(&mut manual).namespaces.clear();
+        target(&mut manual).auto_discover = Some(true);
+        config
+            .add_server(manual)
+            .expect("upgrade existing cluster to auto_discover");
+        let existing = config
+            .servers
+            .iter()
+            .find_map(|s| match s {
+                ServerConfig::K8s(t) if t.name.as_str() == "existing" => Some(t),
+                ServerConfig::K8s(_) | ServerConfig::Ssh(_) => None,
+            })
+            .expect("existing cluster");
+        assert_eq!(existing.auto_discover, Some(true));
     }
 }

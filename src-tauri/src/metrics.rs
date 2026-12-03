@@ -152,6 +152,14 @@ pub(crate) struct HostMetrics {
     pub(crate) net: Option<NetRate>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One cluster: its nodes and their totals, and the pods of each watched
 /// namespace.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -162,8 +170,18 @@ pub(crate) struct ClusterMetrics {
     /// `namespaces`, or neither.
     #[serde(flatten)]
     pub(crate) capacity: Option<ClusterCapacity>,
-    /// In the order the cluster's config lists them.
+    /// In the order the cluster's config lists them (or sorted when
+    /// auto-discovered).
     pub(crate) namespaces: Vec<NamespaceMetrics>,
+    /// True when namespaces are discovered dynamically from what the cluster's
+    /// credentials can read (e.g. `OpenBao` / exec-auth clusters).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) auto_discover: bool,
+    /// True when auto-discovery is active but cluster-wide `list namespaces`
+    /// returned `403 Forbidden`, so the UI can let the user add namespaces
+    /// manually instead of trapping them at an empty list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) namespace_list_forbidden: bool,
 }
 
 /// What a cluster's nodes report: totals and each node.
@@ -192,19 +210,35 @@ impl ClusterMetrics {
         })
     }
 
-    /// Drop every namespace `target` no longer watches, and the pods of
-    /// every workload it hides in the rest. A namespace unwatched while a
-    /// poll was running must not notify or reach the tray.
+    /// Drop every namespace `target` no longer watches (when not in
+    /// auto-discover mode), and the pods and resource summaries of every
+    /// workload it hides in the rest. A namespace unwatched while a poll was
+    /// running must not notify or reach the tray.
     pub(crate) fn hide(&mut self, target: &K8sTarget) {
-        self.namespaces
-            .retain(|ns| target.namespace(&ns.name).is_some());
+        let keep_discovered = target.auto_discover != Some(false)
+            && (self.auto_discover || target.auto_discover == Some(true));
+        if !keep_discovered {
+            self.namespaces
+                .retain(|ns| target.namespace(&ns.name).is_some());
+        }
         for namespace in &mut self.namespaces {
-            let (Some(watched), Some(pods)) =
-                (target.namespace(&namespace.name), &mut namespace.pods)
-            else {
+            let Some(watched) = target.namespace(&namespace.name) else {
                 continue;
             };
-            pods.retain(|pod| !watched.hidden.contains(&pod.workload));
+            if let Some(pods) = &mut namespace.pods {
+                pods.retain(|pod| !watched.hidden.contains(&pod.workload));
+            }
+            if let Some(resources) = &mut namespace.resources {
+                resources.workloads.retain(|w| {
+                    !watched
+                        .hidden
+                        .iter()
+                        .any(|h| h.kind == w.kind.as_str() && h.name == w.name)
+                });
+                if resources.is_empty() {
+                    namespace.resources = None;
+                }
+            }
         }
     }
 }
@@ -288,6 +322,93 @@ pub(crate) struct NamespaceMetrics {
     /// `None` when listing them failed: the UI must then keep the previous
     /// cards, not treat the namespace as empty.
     pub(crate) pods: Option<Vec<PodMetrics>>,
+    /// Additional allowed Kubernetes resources in this namespace (workloads,
+    /// services, PVCs, `ConfigMap` count). Omitted when none were readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resources: Option<NamespaceResources>,
+}
+
+/// Non-pod Kubernetes resources the credentials can read in a namespace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct NamespaceResources {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) workloads: Vec<WorkloadSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) services: Vec<ServiceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pvcs: Vec<PvcSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) configmaps: Option<u32>,
+}
+
+impl NamespaceResources {
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.workloads.is_empty()
+            && self.services.is_empty()
+            && self.pvcs.is_empty()
+            && self.configmaps.is_none_or(|n| n == 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) enum WorkloadKind {
+    Deployment,
+    StatefulSet,
+    DaemonSet,
+    CronJob,
+}
+
+impl WorkloadKind {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deployment => "Deployment",
+            Self::StatefulSet => "StatefulSet",
+            Self::DaemonSet => "DaemonSet",
+            Self::CronJob => "CronJob",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct WorkloadSummary {
+    pub(crate) kind: WorkloadKind,
+    pub(crate) name: String,
+    /// Ready replicas (or active runs for a `CronJob`).
+    pub(crate) ready: u32,
+    /// Desired replicas (`0` for a `CronJob`).
+    pub(crate) desired: u32,
+    /// True for a suspended `CronJob`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) suspended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ServiceSummary {
+    pub(crate) name: String,
+    /// Kubernetes Service type (`ClusterIP`, `NodePort`, `LoadBalancer`, `ExternalName`).
+    pub(crate) kind: String,
+    /// Compact port specs such as `80/TCP`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum PvcPhase {
+    Bound,
+    Pending,
+    Lost,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PvcSummary {
+    pub(crate) name: String,
+    pub(crate) phase: PvcPhase,
+    /// Reported capacity or requested storage (e.g. `10Gi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capacity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -522,6 +643,28 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
                 for (_, pod) in metrics.pods() {
                     if let Some(usage) = pod.usage {
                         worst = max_usage_level(worst, usage.usage);
+                    }
+                }
+                for namespace in &metrics.namespaces {
+                    let Some(res) = &namespace.resources else {
+                        continue;
+                    };
+                    for workload in &res.workloads {
+                        if workload.kind != WorkloadKind::CronJob
+                            && !workload.suspended
+                            && workload.desired > 0
+                            && workload.ready < workload.desired
+                        {
+                            worst = worst.max(MetricLevel::Warn);
+                        }
+                    }
+                    for pvc in &res.pvcs {
+                        let pvc_lvl = match pvc.phase {
+                            PvcPhase::Lost => MetricLevel::Crit,
+                            PvcPhase::Pending => MetricLevel::Warn,
+                            PvcPhase::Bound | PvcPhase::Unknown => MetricLevel::Ok,
+                        };
+                        worst = worst.max(pvc_lvl);
                     }
                 }
             }
@@ -772,7 +915,10 @@ pub(crate) mod tests {
                     namespaces: vec![NamespaceMetrics {
                         name: "default".to_string(),
                         pods,
+                        resources: None,
                     }],
+                    auto_discover: false,
+                    namespace_list_forbidden: false,
                 },
             },
         }
@@ -806,12 +952,14 @@ pub(crate) mod tests {
         metrics.namespaces.push(NamespaceMetrics {
             name: "s3".to_string(),
             pods: Some(vec![pod("api-1", 0, None)]),
+            resources: None,
         });
         let api = metrics.namespaces[0].pods.as_ref().expect("pods")[0]
             .workload
             .clone();
         let target = K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: "prod".into(),
             kubeconfig: None,
             context: "ctx".to_string(),

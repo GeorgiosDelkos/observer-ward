@@ -48,6 +48,14 @@ pub(crate) enum K8sError {
         #[source]
         source: Box<kube::Error>,
     },
+    #[error("timed out querying Prometheus {service}")]
+    PrometheusTimeout { service: String },
+    #[error("Prometheus {service} returned {status}: {detail}")]
+    PrometheusStatus {
+        service: String,
+        status: String,
+        detail: String,
+    },
     /// The kubeconfig's exec credential plugin ran and failed, with what it printed to
     /// stderr. Stands in for kube's error, whose message dumps the command's environment.
     #[error("credential plugin failed: {detail}")]
@@ -68,6 +76,8 @@ pub(crate) enum K8sError {
     ListNamespaces(#[source] Box<kube::Error>),
     #[error("failed to list nodes")]
     ListNodes(#[source] Box<kube::Error>),
+    #[error("timed out listing nodes")]
+    ListNodesTimeout,
     #[error("failed to list events in namespace {namespace}")]
     ListEvents {
         namespace: String,
@@ -76,18 +86,14 @@ pub(crate) enum K8sError {
     },
     #[error("failed to list node metrics (is metrics-server installed?)")]
     ListNodeMetrics(#[source] Box<kube::Error>),
-    #[error("failed to list pod metrics in namespace {namespace}")]
-    ListPodMetrics {
-        namespace: String,
-        #[source]
-        source: Box<kube::Error>,
-    },
     #[error("failed to list pods in namespace {namespace}")]
     ListPods {
         namespace: String,
         #[source]
         source: Box<kube::Error>,
     },
+    #[error("timed out listing pods in namespace {namespace}")]
+    ListPodsTimeout { namespace: String },
     #[error("failed to build stats request for node {node}")]
     BuildStatsRequest {
         node: String,

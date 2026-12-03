@@ -70,10 +70,27 @@ async fn read_login_path() -> Option<String> {
 
 /// Run `shell` as an interactive login shell and read its PATH. Interactive as well as
 /// login, because zsh users commonly set PATH in `~/.zshrc`, which only interactive
-/// shells read. Assumes a POSIX-like shell (zsh, bash): fish joins `"$PATH"` with spaces.
+/// shells read. Handles `fish` (whose `$PATH` is a list joined by spaces) and falls
+/// back to `/bin/zsh` for shells with incompatible quoting syntax such as `nu`/`tcsh`.
 async fn read_shell_path(shell: &Path) -> Option<String> {
-    let script = format!("printf '%s%s%s' '{PATH_MARKER}' \"$PATH\" '{PATH_MARKER}'");
-    let mut command = Command::new(shell);
+    let shell_name = shell.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let (program, script) = if shell_name == "fish" {
+        (
+            shell,
+            format!("printf '%s%s%s' '{PATH_MARKER}' (string join : -- $PATH) '{PATH_MARKER}'"),
+        )
+    } else if matches!(shell_name, "nu" | "csh" | "tcsh") {
+        (
+            Path::new("/bin/zsh"),
+            format!("printf '%s%s%s' '{PATH_MARKER}' \"$PATH\" '{PATH_MARKER}'"),
+        )
+    } else {
+        (
+            shell,
+            format!("printf '%s%s%s' '{PATH_MARKER}' \"$PATH\" '{PATH_MARKER}'"),
+        )
+    };
+    let mut command = Command::new(program);
     command
         .args(["-l", "-i", "-c", &script])
         .stdin(Stdio::null())
@@ -83,19 +100,29 @@ async fn read_shell_path(shell: &Path) -> Option<String> {
     let output = match tokio::time::timeout(LOGIN_SHELL_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => {
-            tracing::warn!("cannot run login shell {}: {e}", shell.display());
+            tracing::warn!("cannot run login shell {}: {e}", program.display());
             return None;
         }
         Err(_) => {
             tracing::warn!(
                 "login shell {} did not print PATH within {LOGIN_SHELL_TIMEOUT:?}",
-                shell.display()
+                program.display()
             );
             return None;
         }
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let path = stdout.split(PATH_MARKER).nth(1)?;
+    extract_marked_path(&stdout)
+}
+
+/// Extract the PATH printed between two [`PATH_MARKER`] delimiters. Requires
+/// both delimiters so truncated shell output is never adopted as PATH.
+fn extract_marked_path(stdout: &str) -> Option<String> {
+    let mut parts = stdout.split(PATH_MARKER);
+    let _before = parts.next()?;
+    let path = parts.next()?;
+    // Require the closing marker so partial/truncated output is rejected.
+    let _after = parts.next()?;
     (!path.is_empty()).then(|| path.to_string())
 }
 
@@ -140,10 +167,18 @@ fn set_path(exec: &mut ExecConfig, path: &str) {
 pub(super) fn plugin_failure(error: K8sError) -> K8sError {
     let mut cause: Option<&(dyn Error + 'static)> = Some(&error);
     while let Some(current) = cause {
-        if let Some(AuthError::AuthExecRun { out, .. }) = current.downcast_ref::<AuthError>() {
-            return K8sError::CredentialPlugin {
-                detail: stderr_summary(&out.stderr),
-            };
+        match current.downcast_ref::<AuthError>() {
+            Some(AuthError::AuthExecRun { out, .. }) => {
+                return K8sError::CredentialPlugin {
+                    detail: stderr_summary(&out.stderr),
+                };
+            }
+            Some(AuthError::AuthExecParse(_)) => {
+                return K8sError::CredentialPlugin {
+                    detail: "its output is not an ExecCredential".to_string(),
+                };
+            }
+            _ => {}
         }
         cause = current.source();
     }
@@ -460,6 +495,10 @@ contexts:
         .expect_err("not an ExecCredential");
 
         let rendered = error_chain(&err);
+        assert!(
+            err.needs_login(),
+            "malformed plugin output should offer login"
+        );
         assert!(!rendered.contains("hunter2"), "{rendered}");
         assert!(
             rendered.ends_with("credential plugin failed: its output is not an ExecCredential"),
@@ -572,6 +611,11 @@ contexts:
         assert_eq!(empty, None, "an empty PATH is no PATH");
         let missing = dir.path().join("no-such-shell");
         assert_eq!(super::read_shell_path(&missing).await, None);
+        assert_eq!(
+            super::extract_marked_path(&format!("{}unterminated", super::PATH_MARKER)),
+            None,
+            "truncated output without closing marker is rejected"
+        );
     }
 
     #[test]

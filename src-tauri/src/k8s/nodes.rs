@@ -4,14 +4,90 @@
 //! reports, so a node's allocatable is parsed once, with one rule for a
 //! malformed value.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
-use k8s_openapi::api::core::v1::{Node, NodeCondition};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use kube::Resource;
+use kube::api::ObjectMeta;
+use kube::core::ClusterResourceScope;
+use serde::{Deserialize, Serialize};
 
 use crate::metrics::{Capacity, NodeMetrics, NodeProblem, ResourceUsage, Resources, Usage};
 
 use super::CpuMem;
 use super::quantity::{parse_cpu_quantity, parse_memory_quantity};
+
+/// Lean deserialization view of `core/v1 Node`: skips `status.images` (often
+/// 50-100 KB per node), `status.addresses`, `status.volumes*`, and `spec.taints`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NodeItem {
+    #[serde(default)]
+    pub(super) metadata: ObjectMeta,
+    #[serde(default)]
+    pub(super) spec: Option<NodeSpecItem>,
+    #[serde(default)]
+    pub(super) status: Option<NodeStatusItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NodeSpecItem {
+    #[serde(default)]
+    pub(super) unschedulable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NodeStatusItem {
+    #[serde(default)]
+    pub(super) allocatable: Option<BTreeMap<String, Quantity>>,
+    #[serde(default)]
+    pub(super) conditions: Option<Vec<NodeConditionItem>>,
+    #[serde(default)]
+    pub(super) node_info: Option<NodeSystemInfoItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NodeConditionItem {
+    #[serde(default, rename = "type")]
+    pub(super) type_: String,
+    #[serde(default)]
+    pub(super) status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NodeSystemInfoItem {
+    #[serde(default)]
+    pub(super) kubelet_version: String,
+}
+
+impl Resource for NodeItem {
+    type DynamicType = ();
+    type Scope = ClusterResourceScope;
+
+    fn kind(_dt: &()) -> Cow<'_, str> {
+        "Node".into()
+    }
+    fn group(_dt: &()) -> Cow<'_, str> {
+        "".into()
+    }
+    fn version(_dt: &()) -> Cow<'_, str> {
+        "v1".into()
+    }
+    fn plural(_dt: &()) -> Cow<'_, str> {
+        "nodes".into()
+    }
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+    fn meta_mut(&mut self) -> &mut ObjectMeta {
+        &mut self.metadata
+    }
+}
 
 /// Prefix of the labels that give a node its roles; the role is the rest.
 const ROLE_LABEL: &str = "node-role.kubernetes.io/";
@@ -54,7 +130,7 @@ pub(super) fn node_totals(nodes: &[NodeMetrics]) -> NodeTotals {
 /// node's metrics-server sample, and `disks` its root filesystem. A node
 /// without allocatable gets no usage: there is nothing to measure it by.
 pub(super) fn node_metrics(
-    nodes: &[Node],
+    nodes: &[NodeItem],
     usage: &HashMap<String, CpuMem>,
     disks: &HashMap<String, Capacity>,
 ) -> Vec<NodeMetrics> {
@@ -95,7 +171,7 @@ pub(super) fn node_metrics(
 /// The node's allocatable CPU and memory, `None` unless it reports both.
 /// A malformed quantity is logged and treated as missing: one odd node
 /// must not hide the others.
-fn allocatable(node: &Node) -> Option<Resources> {
+fn allocatable(node: &NodeItem) -> Option<Resources> {
     let allocatable = node.status.as_ref()?.allocatable.as_ref()?;
     let cpu = parse_cpu_quantity(allocatable.get("cpu")?);
     let mem = parse_memory_quantity(allocatable.get("memory")?);
@@ -123,7 +199,7 @@ fn node_usage(used: Resources, allocatable: &Resources, disk: Option<Capacity>) 
 }
 
 /// Roles from `node-role.kubernetes.io/<role>` labels, sorted.
-fn roles(node: &Node) -> Vec<String> {
+fn roles(node: &NodeItem) -> Vec<String> {
     let mut roles: Vec<String> = node
         .metadata
         .labels
@@ -137,7 +213,7 @@ fn roles(node: &Node) -> Vec<String> {
     roles
 }
 
-fn conditions(node: &Node) -> impl Iterator<Item = &NodeCondition> {
+fn conditions(node: &NodeItem) -> impl Iterator<Item = &NodeConditionItem> {
     node.status
         .as_ref()
         .and_then(|s| s.conditions.as_deref())
@@ -145,12 +221,12 @@ fn conditions(node: &Node) -> impl Iterator<Item = &NodeCondition> {
         .iter()
 }
 
-fn condition_true(node: &Node, kind: &str) -> bool {
+fn condition_true(node: &NodeItem, kind: &str) -> bool {
     conditions(node).any(|c| c.type_ == kind && c.status == "True")
 }
 
 /// The trouble conditions that are `True`, in a fixed order.
-fn problems(node: &Node) -> Vec<NodeProblem> {
+fn problems(node: &NodeItem) -> Vec<NodeProblem> {
     [
         ("MemoryPressure", NodeProblem::MemoryPressure),
         ("DiskPressure", NodeProblem::DiskPressure),
@@ -171,21 +247,19 @@ fn problems(node: &Node) -> Vec<NodeProblem> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use k8s_openapi::api::core::v1::{NodeSpec, NodeStatus, NodeSystemInfo};
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use kube::api::ObjectMeta;
 
     use super::*;
 
-    fn condition(kind: &str, status: &str) -> NodeCondition {
-        NodeCondition {
+    fn condition(kind: &str, status: &str) -> NodeConditionItem {
+        NodeConditionItem {
             type_: kind.to_string(),
             status: status.to_string(),
-            ..NodeCondition::default()
         }
     }
 
-    fn node(name: &str, conditions: Vec<NodeCondition>) -> Node {
+    fn node(name: &str, conditions: Vec<NodeConditionItem>) -> NodeItem {
         let allocatable = BTreeMap::from([
             ("cpu".to_string(), Quantity("4".to_string())),
             ("memory".to_string(), Quantity("8Gi".to_string())),
@@ -195,24 +269,21 @@ mod tests {
             (format!("{ROLE_LABEL}control-plane"), String::new()),
             ("kubernetes.io/os".to_string(), "linux".to_string()),
         ]);
-        Node {
+        NodeItem {
             metadata: ObjectMeta {
                 name: Some(name.to_string()),
                 labels: Some(labels),
                 ..ObjectMeta::default()
             },
-            spec: Some(NodeSpec {
+            spec: Some(NodeSpecItem {
                 unschedulable: Some(true),
-                ..NodeSpec::default()
             }),
-            status: Some(NodeStatus {
+            status: Some(NodeStatusItem {
                 allocatable: Some(allocatable),
                 conditions: Some(conditions),
-                node_info: Some(NodeSystemInfo {
+                node_info: Some(NodeSystemInfoItem {
                     kubelet_version: "v1.31.4".to_string(),
-                    ..NodeSystemInfo::default()
                 }),
-                ..NodeStatus::default()
             }),
         }
     }
@@ -327,5 +398,45 @@ mod tests {
             "1 of 4 cores"
         );
         assert!((totals.usage.memory_percent - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deserializes_real_k8s_node_json_skipping_images_and_extra_fields() {
+        let json = r#"{
+            "metadata": {
+                "name": "worker-1",
+                "labels": {
+                    "node-role.kubernetes.io/worker": "",
+                    "kubernetes.io/hostname": "worker-1"
+                },
+                "annotations": {"big": "ignored"}
+            },
+            "spec": {
+                "unschedulable": true,
+                "taints": [{"key": "dedicated", "effect": "NoSchedule"}]
+            },
+            "status": {
+                "allocatable": {"cpu": "8", "memory": "32Gi", "pods": "110"},
+                "conditions": [
+                    {"type": "Ready", "status": "True", "lastHeartbeatTime": "2026-01-01T00:00:00Z"},
+                    {"type": "PIDPressure", "status": "True"}
+                ],
+                "nodeInfo": {
+                    "kubeletVersion": "v1.34.1",
+                    "containerRuntimeVersion": "containerd://2.0.0"
+                },
+                "images": [{"names": ["registry.k8s.io/pause:3.10"], "sizeBytes": 742611}]
+            }
+        }"#;
+        let item: NodeItem = serde_json::from_str(json).expect("deserialize node");
+        let reports = node_metrics(&[item], &HashMap::new(), &HashMap::new());
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].name, "worker-1");
+        assert!(reports[0].ready);
+        assert!(reports[0].unschedulable);
+        assert_eq!(reports[0].roles, ["worker"]);
+        assert_eq!(reports[0].problems, [NodeProblem::PidPressure]);
+        assert_eq!(reports[0].kubelet_version.as_deref(), Some("v1.34.1"));
+        assert!(reports[0].allocatable.is_some());
     }
 }

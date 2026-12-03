@@ -12,7 +12,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{
     App, AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow,
 };
-use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, Shortcut};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt as _, Shortcut};
 use tokio::sync::Notify;
 
 /// Skip hide-on-blur for this long after a tray click shows the window.
@@ -536,43 +536,118 @@ pub(crate) fn toggle_popover(app: &AppHandle) {
         .last_icon
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let anchor = last_icon.or_else(|| fallback_top_right_anchor(&window));
-    show_tray_window(&state, &window, &state.is_visible, &state.wake, anchor);
+    let (anchor, remember) = match last_icon {
+        Some(icon) => (Some(icon), true),
+        None => (fallback_top_right_anchor(&window), false),
+    };
+    show_tray_window(
+        &state,
+        &window,
+        &state.is_visible,
+        &state.wake,
+        anchor,
+        remember,
+    );
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "small logical pixel offsets scaled by display DPI fit easily in i32"
+)]
 fn fallback_top_right_anchor(window: &WebviewWindow) -> Option<TrayIconRect> {
     let monitor = window.primary_monitor().ok().flatten()?;
-    let width = i32::try_from(monitor.size().width).ok()?;
-    let right = monitor.position().x.saturating_add(width);
+    let work = monitor.work_area();
+    let scale = monitor.scale_factor().max(1.0);
+    let width = i32::try_from(work.size.width).ok()?;
+    let right = work.position.x.saturating_add(width);
+    let inset_x = (48.0 * scale).round() as i32;
+    let icon_w = (32.0 * scale).round() as i32;
     Some(TrayIconRect {
-        x: right.saturating_sub(48),
-        y: monitor.position().y.saturating_add(32),
-        width: 32,
+        x: right.saturating_sub(inset_x),
+        y: work.position.y,
+        width: icon_w,
     })
 }
 
+fn is_function_key(code: Code) -> bool {
+    matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+            | Code::F13
+            | Code::F14
+            | Code::F15
+            | Code::F16
+            | Code::F17
+            | Code::F18
+            | Code::F19
+            | Code::F20
+            | Code::F21
+            | Code::F22
+            | Code::F23
+            | Code::F24
+    )
+}
+
+/// Parse `raw` as a global shortcut, rejecting bare non-function keys (such as
+/// `"O"` or `"Space"`) that would hijack typing system-wide.
+pub(crate) fn parse_safe_global_shortcut(
+    raw: &str,
+) -> Result<Shortcut, tauri_plugin_global_shortcut::Error> {
+    let parsed = raw
+        .parse::<Shortcut>()
+        .map_err(|e| tauri_plugin_global_shortcut::Error::GlobalHotkey(e.to_string()))?;
+    if parsed.mods.is_empty() && !is_function_key(parsed.key) {
+        return Err(tauri_plugin_global_shortcut::Error::GlobalHotkey(
+            "shortcut must include a modifier key (e.g. CmdOrCtrl+Shift+O) or use a function key"
+                .to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Replace any active global shortcut with `shortcut` (or unregister all when
-/// `None`). Parses the shortcut first so a syntax error leaves any existing
-/// shortcut untouched.
+/// `None`). Parses and validates `shortcut` first; if registering the new
+/// shortcut fails (e.g. already taken by another app), restores `previous` so
+/// an existing working hotkey is never left dead.
 ///
 /// # Errors
 ///
 /// Returns a [`tauri_plugin_global_shortcut::Error`] if `shortcut` cannot be
-/// parsed or the OS refuses registration (e.g. already taken by another app).
+/// parsed, lacks a modifier key, or the OS refuses registration.
 pub(crate) fn apply_global_shortcut(
     app: &AppHandle,
     shortcut: Option<&str>,
+    previous: Option<&str>,
 ) -> Result<(), tauri_plugin_global_shortcut::Error> {
     let parsed = shortcut
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::parse::<Shortcut>)
-        .transpose()
-        .map_err(|e| tauri_plugin_global_shortcut::Error::GlobalHotkey(e.to_string()))?;
+        .map(parse_safe_global_shortcut)
+        .transpose()?;
     let manager = app.global_shortcut();
     manager.unregister_all()?;
-    if let Some(hotkey) = parsed {
-        manager.register(hotkey)?;
+    if let Some(hotkey) = parsed
+        && let Err(err) = manager.register(hotkey)
+    {
+        if let Some(prev) = previous
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| parse_safe_global_shortcut(s).ok())
+        {
+            let _ = manager.register(prev);
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -595,7 +670,7 @@ fn handle_tray_left_click(
     match tray_left_click_action(window_visible, state.now_ms(), last_blur) {
         TrayLeftClickAction::Hide => hide_tray_window(&window, visible, wake),
         TrayLeftClickAction::AlreadyClosed => {}
-        TrayLeftClickAction::Show => show_tray_window(&state, &window, visible, wake, icon),
+        TrayLeftClickAction::Show => show_tray_window(&state, &window, visible, wake, icon, true),
     }
 }
 
@@ -618,6 +693,7 @@ fn show_tray_window(
     visible: &AtomicBool,
     wake: &Notify,
     icon: Option<TrayIconRect>,
+    remember_anchor: bool,
 ) {
     state.show_kind(TrayIconKind::Default);
     state.icon_reset.store(true, Ordering::Release);
@@ -627,10 +703,12 @@ fn show_tray_window(
 
     match icon {
         Some(icon) => {
-            *state
-                .last_icon
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(icon);
+            if remember_anchor {
+                *state
+                    .last_icon
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(icon);
+            }
             place_popover(window, icon);
         }
         None => {
@@ -1025,6 +1103,14 @@ mod tests {
             size: Size::Physical(PhysicalSize::new(u32::MAX, 1)),
         };
         assert_eq!(tray_icon_rect(&rect), None);
+    }
+
+    #[test]
+    fn global_shortcut_requires_modifier_or_function_key() {
+        assert!(super::parse_safe_global_shortcut("CmdOrCtrl+Shift+O").is_ok());
+        assert!(super::parse_safe_global_shortcut("F12").is_ok());
+        assert!(super::parse_safe_global_shortcut("O").is_err());
+        assert!(super::parse_safe_global_shortcut("Space").is_err());
     }
 
     #[test]

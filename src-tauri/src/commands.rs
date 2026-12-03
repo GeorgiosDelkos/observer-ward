@@ -110,10 +110,17 @@ pub(crate) async fn save_settings(
     if let Some(grafana) = settings.grafana.as_ref().filter(|g| g.enabled) {
         grafana::validate_url(&grafana.url)?;
     }
-    let previous = store.snapshot().await.global_shortcut;
+    // Validate config invariants (intervals, thresholds) before touching OS
+    // global shortcuts so an invalid form never churns the active hotkey.
+    let current = store.snapshot().await;
+    let mut candidate = current.clone();
+    settings.clone().apply_to(&mut candidate);
+    candidate.validate_change_from(&current)?;
+
+    let previous = current.global_shortcut;
     let next_shortcut = settings.global_shortcut.clone();
     if next_shortcut != previous {
-        crate::tray::apply_global_shortcut(&app, next_shortcut.as_deref())?;
+        crate::tray::apply_global_shortcut(&app, next_shortcut.as_deref(), previous.as_deref())?;
     }
     let next = match store
         .update(|config| {
@@ -125,7 +132,7 @@ pub(crate) async fn save_settings(
         Ok(next) => next,
         Err(err) => {
             if next_shortcut != previous {
-                let _ = crate::tray::apply_global_shortcut(&app, previous.as_deref());
+                let _ = crate::tray::apply_global_shortcut(&app, previous.as_deref(), None);
             }
             return Err(err);
         }
@@ -164,6 +171,31 @@ fn apply_server_edit(
     original_name: &str,
     mut updated: ServerConfig,
 ) -> CommandResult<()> {
+    if updated.name().as_str() != original_name {
+        return Err(ConfigError::Invalid {
+            reason: "server name cannot be changed during edit; use rename instead".to_string(),
+        }
+        .into());
+    }
+    if let ServerConfig::K8s(next) = &updated {
+        let duplicate_cluster = config.servers.iter().find_map(|s| match s {
+            ServerConfig::K8s(other)
+                if other.name.as_str() != original_name && other.same_cluster(next) =>
+            {
+                Some(other.name.as_str())
+            }
+            ServerConfig::K8s(_) | ServerConfig::Ssh(_) => None,
+        });
+        if let Some(existing_name) = duplicate_cluster {
+            return Err(ConfigError::Invalid {
+                reason: format!(
+                    "context '{}' is already configured under cluster '{existing_name}'",
+                    next.context
+                ),
+            }
+            .into());
+        }
+    }
     let Some(slot) = config
         .servers
         .iter_mut()
@@ -821,7 +853,7 @@ mod tests {
         unhide_workload, unwatch, validate_new_server,
     };
     use crate::config::{
-        AppConfig, K8sTarget, ServerConfig, SshTarget, WatchedNamespace, WorkloadRef,
+        AppConfig, ConfigError, K8sTarget, ServerConfig, SshTarget, WatchedNamespace, WorkloadRef,
     };
 
     #[test]
@@ -1039,7 +1071,25 @@ mod tests {
         // Switching kind is refused.
         assert!(matches!(
             apply_server_edit(&mut config, "prod", bastion()),
+            Err(CommandError::Config(ConfigError::Invalid { .. }))
+        ));
+        let mut wrong_kind_same_name = bastion();
+        if let ServerConfig::Ssh(ref mut s) = wrong_kind_same_name {
+            s.name = "prod".into();
+        }
+        assert!(matches!(
+            apply_server_edit(&mut config, "prod", wrong_kind_same_name),
             Err(CommandError::WrongServerKind { .. })
+        ));
+
+        // Editing a cluster to duplicate another cluster's (kubeconfig, context) is refused.
+        config
+            .servers
+            .push(cluster("staging", "staging-ctx", &["default"]));
+        let dup_ctx = cluster("staging", "prod-v2", &["default"]);
+        assert!(matches!(
+            apply_server_edit(&mut config, "staging", dup_ctx),
+            Err(CommandError::Config(ConfigError::Invalid { .. }))
         ));
     }
 

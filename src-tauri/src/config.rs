@@ -563,7 +563,7 @@ impl K8sTarget {
     /// either entry is named. Paths are compared with `~` expanded; a
     /// missing kubeconfig only matches another missing one, since what it
     /// falls back to depends on `$KUBECONFIG`.
-    fn same_cluster(&self, other: &K8sTarget) -> bool {
+    pub(crate) fn same_cluster(&self, other: &K8sTarget) -> bool {
         let path = |t: &K8sTarget| t.kubeconfig.as_deref().map(expand_tilde);
         self.context == other.context && path(self) == path(other)
     }

@@ -8,6 +8,7 @@ import {
   displayName,
   errorOf,
   hasCapacity,
+  hasResources,
   hiddenOf,
   ingestAlerts,
   ingestMetrics,
@@ -196,8 +197,12 @@ function pageHtml(issues) {
 
 /** A page whose cluster or namespace went away falls back a level. */
 function validateNav() {
+  if (nav.page === "edit" && !serverConfig(nav.edit)) {
+    Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
+    return;
+  }
   if (nav.cluster && !serverConfig(nav.cluster) && nav.page !== "settings") {
-    Object.assign(nav, { page: "home", cluster: null, namespace: null, open: null });
+    Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
   }
   if (nav.page === "namespace") {
     const configured = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
@@ -228,9 +233,18 @@ function syncFilterBar() {
   if (els.filterInput.value !== nav.filter) {
     els.filterInput.value = nav.filter;
   }
-  const placeholder = nav.page === "cluster"
-    ? (nav.tab === "namespaces" ? "Filter namespaces…" : "Filter nodes…")
-    : (nav.tab === "resources" ? "Filter resources…" : "Filter pods…");
+  let placeholder = "Filter…";
+  if (nav.page === "cluster") {
+    const metrics = metricsOf(nav.cluster);
+    const showingNs = !metrics || !hasCapacity(metrics) || nav.tab === "namespaces";
+    placeholder = showingNs ? "Filter namespaces…" : "Filter nodes…";
+  } else if (nav.page === "namespace") {
+    const ns = metricsOf(nav.cluster)?.namespaces?.find((n) => n.name === nav.namespace);
+    const withRes = hasResources(ns);
+    const defaultToRes = ns?.pods === null && withRes && nav.tab !== "pods";
+    const showingRes = withRes && (nav.tab === "resources" || defaultToRes);
+    placeholder = showingRes ? "Filter resources…" : "Filter pods…";
+  }
   els.filterInput.placeholder = placeholder;
 }
 

@@ -382,8 +382,8 @@ export function clusterPage(nav) {
     ? metrics.namespaces.filter((ns) => ns.name.toLowerCase().includes(term))
     : metrics.namespaces;
   const seg = `<div class="seg" role="group" aria-label="Cluster view">
-    <button data-action="tab" data-tab="nodes" aria-pressed="${nodesTab}">Nodes <span class="n">${filteredNodes.length}</span></button>
-    <button data-action="tab" data-tab="namespaces" aria-pressed="${!nodesTab}">Namespaces <span class="n">${filteredNs.length}</span></button>
+    <button data-action="tab" data-tab="nodes" aria-pressed="${nodesTab}">Nodes <span class="n">${nodesTab ? filteredNodes.length : metrics.nodes.length}</span></button>
+    <button data-action="tab" data-tab="namespaces" aria-pressed="${!nodesTab}">Namespaces <span class="n">${nodesTab ? metrics.namespaces.length : filteredNs.length}</span></button>
   </div>`;
   const body = nodesTab ? nodeList(name, filteredNodes, nav.open, term) : namespaceList(name, filteredNs, term);
   return `<div class="card"><div class="tele">${telemetry(name, metrics)}</div></div>${seg}${body}`;
@@ -483,7 +483,8 @@ function namespaceList(cluster, namespaces, term = "") {
   const card = namespaces.length > 0
     ? `<div class="card"><div class="list lead">${nsColumns("Ready")}${namespaces.map((ns) => nsRow(cluster, ns, true)).join("")}</div></div>`
     : `<div class="card"><p class="wait">${emptyText}</p></div>`;
-  const showManualAdd = !isAutoDiscover(cluster) || listForbidden || namespaces.length === 0;
+  const unfilteredCount = metrics?.namespaces?.length ?? 0;
+  const showManualAdd = !isAutoDiscover(cluster) || listForbidden || unfilteredCount === 0;
   const footer = showManualAdd
     ? `<button class="ghost" data-action="watch" data-cluster="${escapeHtml(cluster)}">+ Watch another namespace</button>`
     : '<p class="hint auto-note">Auto-discovering all allowed namespaces</p>';

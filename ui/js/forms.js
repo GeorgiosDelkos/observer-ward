@@ -2,7 +2,7 @@
 // while open: a metrics update must not re-render a half-filled form.
 
 import { escapeHtml } from "./format.js";
-import { clusters, serverConfig } from "./model.js";
+import { clusters, isAutoDiscover, serverConfig } from "./model.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -439,7 +439,8 @@ export function mountEdit(root, { name, onSaved, onResize }) {
     return;
   }
   const isK8s = existing.type === "k8s";
-  root.innerHTML = editHtml(existing);
+  const initialAuto = isK8s && isAutoDiscover(existing.name);
+  root.innerHTML = editHtml(existing, initialAuto);
   const formEl = root.querySelector("form");
   const $ = (id) => formEl.querySelector(`#${id}`);
   const error = $("e-error");
@@ -479,14 +480,19 @@ export function mountEdit(root, { name, onSaved, onResize }) {
     const filter = $("e-ns-filter");
     const form = {
       available: [],
-      selected: new Set((existing.namespaces ?? []).map((ns) => ns.name)),
-      seq: 0,
+      // In auto-discover mode `existing.namespaces` holds hidden-workload slots,
+      // not manually watched namespaces, so don't pre-select them if toggling off.
+      selected: new Set(initialAuto ? [] : (existing.namespaces ?? []).map((ns) => ns.name)),
+      ctxSeq: 0,
+      nsSeq: 0,
     };
 
     function syncAuto() {
       const enabled = autoDiscover.checked;
       $("e-ns-field").hidden = enabled;
-      onResize();
+      if (formEl.isConnected) {
+        onResize();
+      }
     }
 
     function renderChips() {
@@ -503,14 +509,18 @@ export function mountEdit(root, { name, onSaved, onResize }) {
         ? chips.join("")
         : '<span class="hint">Type a namespace and press Enter.</span>';
       $("e-ns-count").textContent = form.selected.size > 0 ? `${form.selected.size} selected` : "";
-      onResize();
+      if (formEl.isConnected) {
+        onResize();
+      }
     }
 
     async function loadNamespaces() {
-      form.seq += 1;
-      const seq = form.seq;
+      form.nsSeq += 1;
+      const seq = form.nsSeq;
       const ctx = context.value.trim();
+      form.available = [];
       if (!ctx || autoDiscover.checked) {
+        $("e-ns-state").textContent = "";
         renderChips();
         return;
       }
@@ -520,13 +530,13 @@ export function mountEdit(root, { name, onSaved, onResize }) {
           kubeconfig: kubeconfig.value.trim() || null,
           context: ctx,
         });
-        if (seq !== form.seq) {
+        if (seq !== form.nsSeq) {
           return;
         }
         form.available = names;
         $("e-ns-state").textContent = "";
       } catch {
-        if (seq !== form.seq) {
+        if (seq !== form.nsSeq) {
           return;
         }
         $("e-ns-state").textContent = "Could not list namespaces; type them instead.";
@@ -535,18 +545,18 @@ export function mountEdit(root, { name, onSaved, onResize }) {
     }
 
     async function loadContexts(path) {
-      form.seq += 1;
-      const seq = form.seq;
+      form.ctxSeq += 1;
+      const seq = form.ctxSeq;
       try {
         const summary = await invoke("inspect_kubeconfig", { path });
-        if (seq !== form.seq) {
+        if (seq !== form.ctxSeq) {
           return;
         }
         $("e-contexts").innerHTML = summary.contexts
           .map((c) => `<option value="${escapeHtml(c)}"></option>`)
           .join("");
       } catch (err) {
-        if (seq === form.seq && path) {
+        if (seq === form.ctxSeq && path) {
           showError(String(err));
         }
       }
@@ -699,9 +709,9 @@ export function mountEdit(root, { name, onSaved, onResize }) {
   }
 }
 
-function editHtml(server) {
+function editHtml(server, initialAuto = false) {
   if (server.type === "k8s") {
-    const checked = server.auto_discover === true ? " checked" : "";
+    const checked = initialAuto ? " checked" : "";
     return `<form class="form" novalidate autocomplete="off">
       <div class="card fields">
         <div class="field"><label for="e-kubeconfig">Kubeconfig</label>

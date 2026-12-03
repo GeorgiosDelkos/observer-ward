@@ -114,7 +114,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .setup(move |app| {
             setup_tray_and_window(app, &is_window_visible, &poll_wake)?;
             if let Some(hotkey) = initial_shortcut.as_deref()
-                && let Err(e) = tray::apply_global_shortcut(app.handle(), Some(hotkey))
+                && let Err(e) = tray::apply_global_shortcut(app.handle(), Some(hotkey), None)
             {
                 tracing::warn!("could not register global shortcut '{hotkey}': {e}");
             }

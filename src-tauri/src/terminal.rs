@@ -136,9 +136,9 @@ pub(crate) fn run_in_terminal(app: TerminalApp, cmd: &str) -> Result<(), Termina
     match app {
         TerminalApp::Terminal => run_in_terminal_app(cmd),
         TerminalApp::ITerm2 => run_in_iterm2(cmd),
-        TerminalApp::Warp => run_script_in_app("Warp", &[], cmd),
-        TerminalApp::Ghostty => run_script_in_app("Ghostty", &["--args", "-e"], cmd),
-        TerminalApp::WezTerm => run_script_in_app("WezTerm", &["--args", "start", "--"], cmd),
+        TerminalApp::Warp => run_script_in_app("Warp", false, &[], cmd),
+        TerminalApp::Ghostty => run_script_in_app("Ghostty", true, &["--args", "-e"], cmd),
+        TerminalApp::WezTerm => run_in_wezterm(cmd),
     }
 }
 
@@ -147,11 +147,12 @@ pub(crate) fn run_in_terminal(app: TerminalApp, cmd: &str) -> Result<(), Termina
 /// failing when two terminal launches land in the same millisecond.
 static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn run_script_in_app(
-    app_name: &'static str,
-    extra_args: &[&str],
-    cmd: &str,
-) -> Result<(), TerminalError> {
+/// Create a mode-0700 executable temp script that runs `cmd` in a login shell
+/// (so Homebrew `kubectl` is on `PATH` even when launched from Finder/launchd)
+/// and drops into an interactive login shell afterwards so non-streaming
+/// commands like `kubectl logs --previous` stay readable instead of slamming
+/// the terminal window shut.
+fn write_temp_script(cmd: &str) -> Result<std::path::PathBuf, TerminalError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -176,24 +177,17 @@ fn run_script_in_app(
             action: "create temp script",
             source,
         })?;
-    file.write_all(format!("#!/bin/bash\n{cmd}\n").as_bytes())
+    let script = format!("#!/bin/zsh -l\n{cmd}\nexec \"${{SHELL:-/bin/zsh}}\" -l\n");
+    file.write_all(script.as_bytes())
         .map_err(|source| TerminalError::Io {
             action: "write temp script",
             source,
         })?;
     drop(file);
+    Ok(tmp)
+}
 
-    let mut open = std::process::Command::new("open");
-    open.args(["-a", app_name]);
-    if !extra_args.is_empty() {
-        open.args(extra_args);
-    }
-    open.arg(&tmp);
-    open.spawn().map_err(|source| TerminalError::Io {
-        action: "open terminal app",
-        source,
-    })?;
-
+fn schedule_script_cleanup(tmp: std::path::PathBuf) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(TEMP_SCRIPT_TTL).await;
         if let Err(e) = tokio::task::spawn_blocking(move || {
@@ -206,15 +200,68 @@ fn run_script_in_app(
             tracing::debug!("temp script cleanup task failed: {e}");
         }
     });
+}
+
+fn run_script_in_app(
+    app_name: &'static str,
+    new_instance: bool,
+    extra_args: &[&str],
+    cmd: &str,
+) -> Result<(), TerminalError> {
+    let tmp = write_temp_script(cmd)?;
+    let mut open = std::process::Command::new("open");
+    if new_instance {
+        // macOS `open` drops `--args` when activating an already-running app
+        // unless `-n` is passed.
+        open.arg("-n");
+    }
+    open.args(["-a", app_name]);
+    if !extra_args.is_empty() {
+        open.args(extra_args);
+    }
+    open.arg(&tmp);
+    open.spawn().map_err(|source| TerminalError::Io {
+        action: "open terminal app",
+        source,
+    })?;
+    schedule_script_cleanup(tmp);
     Ok(())
 }
 
+fn run_in_wezterm(cmd: &str) -> Result<(), TerminalError> {
+    let cli = Path::new("/Applications/WezTerm.app/Contents/MacOS/wezterm");
+    if cli.exists() {
+        let tmp = write_temp_script(cmd)?;
+        std::process::Command::new(cli)
+            .args(["start", "--"])
+            .arg(&tmp)
+            .spawn()
+            .map_err(|source| TerminalError::Io {
+                action: "open WezTerm",
+                source,
+            })?;
+        schedule_script_cleanup(tmp);
+        return Ok(());
+    }
+    run_script_in_app("WezTerm", true, &["--args", "start", "--"], cmd)
+}
+
+fn escape_applescript(cmd: &str) -> Result<String, TerminalError> {
+    if cmd.contains(['\r', '\n']) {
+        return Err(TerminalError::UnsafeCharacters { field: "command" });
+    }
+    Ok(cmd.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 fn run_in_iterm2(cmd: &str) -> Result<(), TerminalError> {
-    let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_applescript(cmd)?;
+    // Use `write text` in a new default-profile session so the user's login
+    // shell PATH is loaded and output stays visible after `--previous` logs.
     let script = format!(
         "tell application \"iTerm\"\n\
          activate\n\
-         create window with default profile command \"{escaped}\"\n\
+         set newWin to (create window with default profile)\n\
+         tell current session of newWin to write text \"{escaped}\"\n\
          end tell"
     );
     std::process::Command::new("osascript")
@@ -229,7 +276,7 @@ fn run_in_iterm2(cmd: &str) -> Result<(), TerminalError> {
 }
 
 fn run_in_terminal_app(cmd: &str) -> Result<(), TerminalError> {
-    let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_applescript(cmd)?;
     let script = format!(
         "tell application \"Terminal\"\n\
          activate\n\

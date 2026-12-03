@@ -885,19 +885,25 @@ fn node_issue(node: &crate::metrics::NodeMetrics) -> Option<String> {
 
 /// Replace the leading server name in a notification label (`server`,
 /// `server node <n>`, or `server/ns/pod`) with its configured `display_name`.
+/// Uses longest-prefix matching against `display_names` so legacy cluster names
+/// containing `/` or `" node "` still resolve unambiguously.
 fn format_display_label(label: &str, display_names: &HashMap<&str, &str>) -> String {
     if let Some(&display) = display_names.get(label) {
         return display.to_string();
     }
-    if let Some((server, rest)) = label.split_once('/')
-        && let Some(&display) = display_names.get(server)
-    {
-        return format!("{display}/{rest}");
+    let mut best: Option<(usize, &str, &str)> = None;
+    for (&server, &display) in display_names {
+        let matched = label
+            .strip_prefix(server)
+            .filter(|rest| rest.starts_with('/') || rest.starts_with(" node "));
+        if let Some(rest) = matched
+            && best.is_none_or(|(len, _, _)| server.len() > len)
+        {
+            best = Some((server.len(), display, rest));
+        }
     }
-    if let Some((server, rest)) = label.split_once(" node ")
-        && let Some(&display) = display_names.get(server)
-    {
-        return format!("{display} node {rest}");
+    if let Some((_, display, rest)) = best {
+        return format!("{display}{rest}");
     }
     label.to_string()
 }
@@ -993,6 +999,9 @@ impl Poller {
         let config = self.publisher.config.snapshot().await;
         self.servers.retain(&config.servers);
         let removed_any = self.publisher.retain_reports(&config.servers);
+        // Re-evaluate the tray immediately against cached reports so threshold
+        // edits in Settings update the menu-bar icon before network polls finish.
+        self.publisher.refresh_tray_for_config(&config);
         self.servers.retry_now(&self.retry);
         self.publisher.emit("poll-start", ());
 
@@ -1178,6 +1187,12 @@ impl Publisher {
                 self.notifier.alert_notices(&update.alerts)
             }
         }
+    }
+
+    fn refresh_tray_for_config(&mut self, config: &AppConfig) {
+        let mut snapshot = self.ordered_reports(&config.servers);
+        hide_workloads(&mut snapshot, config);
+        self.update_tray(&snapshot, self.last_alert_level, config.thresholds());
     }
 
     fn update_tray(
@@ -1627,6 +1642,24 @@ mod tests {
         }];
         let _ = notifier.health_notices(&k8s_down, &[], &names);
         assert_eq!(notifier.health_notices(&bad, &[], &names), []);
+    }
+
+    #[test]
+    fn format_display_label_handles_legacy_slashes_and_spaces() {
+        let names = HashMap::from([
+            ("eu", "Short"),
+            ("eu/prod", "EU Prod"),
+            ("my node 1", "Primary"),
+        ]);
+        assert_eq!(
+            format_display_label("eu/prod/default/api-1", &names),
+            "EU Prod/default/api-1"
+        );
+        assert_eq!(
+            format_display_label("my node 1 node worker-0", &names),
+            "Primary node worker-0"
+        );
+        assert_eq!(format_display_label("eu/prod", &names), "EU Prod");
     }
 
     #[test]

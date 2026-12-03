@@ -10,7 +10,7 @@ let critThreshold = 85;
 /** Update usage thresholds from config (validated and clamped defensively). */
 export function setThresholds(warn, crit) {
   const c = Number.isFinite(crit) ? Math.min(99, Math.max(2, Math.round(crit))) : 85;
-  const w = Number.isFinite(warn) ? Math.min(c - 1, Math.max(1, Math.round(warn))) : 60;
+  const w = Math.min(c - 1, Number.isFinite(warn) ? Math.max(1, Math.round(warn)) : 60);
   warnThreshold = w;
   critThreshold = c;
 }

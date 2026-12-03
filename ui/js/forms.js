@@ -438,18 +438,29 @@ export function mountSettings(root, { onSaved, onResize }) {
   const error = $("s-error");
   const grafanaStatus = $("s-grafana-status");
   let tokenStored = false;
+  let clearPending = false;
 
   function setStatus(text, isError = false) {
     grafanaStatus.textContent = text;
     grafanaStatus.className = isError ? "form-error inline" : "hint inline";
     grafanaStatus.hidden = !text;
-    onResize();
+    if (formEl.isConnected) {
+      onResize();
+    }
   }
 
   function syncTokenControls() {
-    $("s-token").placeholder = tokenStored ? "Stored · leave blank to keep" : "Service account token";
-    $("s-clear-token").hidden = !tokenStored;
-    onResize();
+    const activeToken = tokenStored && !clearPending;
+    $("s-token").placeholder = activeToken ? "Stored · leave blank to keep" : "Service account token";
+    $("s-clear-token").hidden = !activeToken;
+    if (formEl.isConnected) {
+      onResize();
+    }
+  }
+
+  function parseWholeNumber(id) {
+    const raw = $(id).value.trim();
+    return /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
   }
 
   formEl.addEventListener("click", async (e) => {
@@ -458,6 +469,11 @@ export function mountSettings(root, { onSaved, onResize }) {
       const url = $("s-url").value.trim();
       if (!url) {
         setStatus("Enter a Grafana URL first.", true);
+        return;
+      }
+      const typedToken = $("s-token").value.trim();
+      if (clearPending && !typedToken) {
+        setStatus("Token is marked for removal; enter a new token to test.", true);
         return;
       }
       testBtn.disabled = true;
@@ -470,7 +486,7 @@ export function mountSettings(root, { onSaved, onResize }) {
             verify_tls: $("s-tls").checked,
             enabled: true,
           },
-          token: $("s-token").value.trim() || null,
+          token: typedToken || null,
         });
         setStatus(`Connected · ${count} active ${count === 1 ? "alert" : "alerts"}`);
       } catch (err) {
@@ -483,18 +499,11 @@ export function mountSettings(root, { onSaved, onResize }) {
 
     const clearBtn = e.target.closest("#s-clear-token");
     if (clearBtn) {
-      clearBtn.disabled = true;
-      try {
-        await invoke("delete_grafana_token", { name: GRAFANA_CONN_NAME });
-        tokenStored = false;
-        $("s-token").value = "";
-        syncTokenControls();
-        setStatus("Stored token removed.");
-      } catch (err) {
-        setStatus(String(err), true);
-      } finally {
-        clearBtn.disabled = false;
-      }
+      // Defer Keychain deletion until Save so cancelling out of Settings never
+      // breaks live Grafana alert polling.
+      clearPending = true;
+      syncTokenControls();
+      setStatus("Stored token will be removed when you Save.");
     }
   });
 
@@ -502,15 +511,15 @@ export function mountSettings(root, { onSaved, onResize }) {
   formEl.addEventListener("submit", async (e) => {
     e.preventDefault();
     error.hidden = true;
-    const fg = Number.parseInt($("s-fg").value, 10);
-    const bg = Number.parseInt($("s-bg").value, 10);
-    const warn = Number.parseInt($("s-warn").value, 10);
-    const crit = Number.parseInt($("s-crit").value, 10);
+    const fg = parseWholeNumber("s-fg");
+    const bg = parseWholeNumber("s-bg");
+    const warn = parseWholeNumber("s-warn");
+    const crit = parseWholeNumber("s-crit");
     const fgOk = fg >= 5 && fg <= 120;
     const bgOk = bg >= 30 && bg <= 600;
     const warnOk = warn >= 1 && warn <= 98;
     const critOk = crit >= 2 && crit <= 99;
-    const orderOk = warn < crit;
+    const orderOk = !warnOk || !critOk || warn < crit;
     $("s-fg").classList.toggle("invalid", !fgOk);
     $("s-bg").classList.toggle("invalid", !bgOk);
     $("s-warn").classList.toggle("invalid", !warnOk || !orderOk);
@@ -545,20 +554,27 @@ export function mountSettings(root, { onSaved, onResize }) {
       const token = $("s-token").value.trim();
       if (url && token) {
         await invoke("set_grafana_token", { name: GRAFANA_CONN_NAME, token });
+        tokenStored = true;
+        clearPending = false;
       }
       const config = await invoke("save_settings", { settings });
-      if (!url && tokenStored) {
-        // Clearing Grafana removes any orphaned Keychain token too.
+      if (((!url && tokenStored) || (clearPending && !token)) && tokenStored) {
+        // Clearing Grafana or confirming Clear token removes the Keychain entry.
         await invoke("delete_grafana_token", { name: GRAFANA_CONN_NAME }).catch((err) => {
           console.warn("delete_grafana_token failed:", err);
         });
+        tokenStored = false;
+        clearPending = false;
       }
       await invoke($("s-login").checked ? "plugin:autostart|enable" : "plugin:autostart|disable");
       onSaved(config);
     } catch (err) {
       error.textContent = String(err);
       error.hidden = false;
-      onResize();
+      if (formEl.isConnected) {
+        syncTokenControls();
+        onResize();
+      }
     }
   });
 

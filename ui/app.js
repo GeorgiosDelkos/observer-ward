@@ -674,6 +674,7 @@ els.win.addEventListener("dblclick", (e) => {
   label.replaceChildren(input);
   input.focus();
   input.select();
+  const initialLabel = displayName(name);
   let done = false;
   const finish = async (save) => {
     if (done) {
@@ -681,9 +682,11 @@ els.win.addEventListener("dblclick", (e) => {
     }
     done = true;
     const nextLabel = input.value.trim();
-    // Gone first: render() leaves the page alone while a rename is open.
-    input.remove();
-    if (save) {
+    const shown = save ? (nextLabel || name) : initialLabel;
+    // Restore text immediately so the label never flashes blank while IPC runs
+    // or if the user double-clicks another server right away.
+    label.textContent = shown;
+    if (save && shown !== initialLabel) {
       try {
         const config = await invoke("rename_server", {
           name,

@@ -35,7 +35,7 @@ impl Default for Thresholds {
 }
 
 /// Terminal emulator used for `ssh` and `kubectl logs` commands.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TerminalApp {
     #[default]
@@ -44,6 +44,27 @@ pub(crate) enum TerminalApp {
     ITerm2,
     Ghostty,
     WezTerm,
+}
+
+impl<'de> Deserialize<'de> for TerminalApp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "terminal" | "terminal.app" => Ok(Self::Terminal),
+            "warp" => Ok(Self::Warp),
+            "iterm2" | "iterm" => Ok(Self::ITerm2),
+            "ghostty" => Ok(Self::Ghostty),
+            "wezterm" => Ok(Self::WezTerm),
+            other => {
+                tracing::warn!("unknown terminal '{other}' in config; falling back to Terminal");
+                Ok(Self::default())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -634,9 +655,11 @@ impl From<K8sTargetFile> for K8sTarget {
                 })
                 .ok()
         });
+        let display_name = clean_display_name(file.display_name)
+            .filter(|label| label.as_str() != file.name.as_str());
         let mut target = Self {
             name: file.name,
-            display_name: clean_display_name(file.display_name),
+            display_name,
             kubeconfig: file.kubeconfig,
             context: file.context,
             namespaces: Vec::new(),
@@ -667,16 +690,30 @@ pub(crate) struct WorkloadRef {
     pub(crate) name: String,
 }
 
+/// Maximum characters allowed for a user-facing `display_name`.
+pub(crate) const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+/// Trim whitespace, drop ASCII/Unicode control characters, and cap length.
+pub(crate) fn clean_display_name(raw: Option<String>) -> Option<String> {
+    raw.map(|s| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(MAX_DISPLAY_NAME_CHARS)
+            .collect::<String>()
+    })
+    .filter(|s| !s.is_empty())
+}
+
 /// An SSH host reached with key or `ssh-agent` authentication.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "SshTargetFile")]
 pub(crate) struct SshTarget {
     pub(crate) name: ServerName,
     /// Optional user-facing label shown in the UI and notifications.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_display_name"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) display_name: Option<String>,
     pub(crate) host: String,
     #[serde(default = "default_ssh_port")]
@@ -684,12 +721,36 @@ pub(crate) struct SshTarget {
     pub(crate) user: String,
     /// Private key file. May start with `~/`. When omitted or blank,
     /// authentication uses `ssh-agent` (`$SSH_AUTH_SOCK`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_path"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct SshTargetFile {
+    name: ServerName,
+    #[serde(default)]
+    display_name: Option<String>,
+    host: String,
+    #[serde(default = "default_ssh_port")]
+    port: u16,
+    user: String,
+    #[serde(default, deserialize_with = "deserialize_optional_path")]
+    key_path: Option<PathBuf>,
+}
+
+impl From<SshTargetFile> for SshTarget {
+    fn from(file: SshTargetFile) -> Self {
+        let display_name = clean_display_name(file.display_name)
+            .filter(|label| label.as_str() != file.name.as_str());
+        Self {
+            name: file.name,
+            display_name,
+            host: file.host,
+            port: file.port,
+            user: file.user,
+            key_path: file.key_path,
+        }
+    }
 }
 
 impl SshTarget {
@@ -711,19 +772,6 @@ impl SshTarget {
             && *user == other.user
             && *key_path == other.key_path
     }
-}
-
-pub(crate) fn clean_display_name(raw: Option<String>) -> Option<String> {
-    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn deserialize_display_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(clean_display_name(Option::<String>::deserialize(
-        deserializer,
-    )?))
 }
 
 fn deserialize_optional_path<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
@@ -1765,6 +1813,33 @@ mod tests {
         // Setting display_name equal to name clears it.
         server.set_display_name(Some("bastion".to_string()));
         assert_eq!(server.display_name(), "bastion");
+
+        // Control chars are stripped, length is capped, and deserialization normalizes == name.
+        server.set_display_name(Some(format!("Prod\n\r{}", "x".repeat(100))));
+        assert!(!server.display_name().contains('\n'));
+        assert_eq!(
+            server.display_name().chars().count(),
+            MAX_DISPLAY_NAME_CHARS
+        );
+
+        let same_name: ServerConfig = serde_json::from_str(
+            r#"{"type":"ssh","name":"box","display_name":"box","host":"h","user":"u"}"#,
+        )
+        .expect("deserialize");
+        assert!(
+            serde_json::to_value(&same_name)
+                .expect("json")
+                .get("display_name")
+                .is_none()
+        );
+
+        // Unknown terminal in a hand-edited config falls back to Terminal instead of failing load.
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"terminal":"iTerm2"}"#).expect("case-insensitive terminal");
+        assert_eq!(cfg.terminal, TerminalApp::ITerm2);
+        let fallback: AppConfig =
+            serde_json::from_str(r#"{"terminal":"Alacritty"}"#).expect("unknown falls back");
+        assert_eq!(fallback.terminal, TerminalApp::Terminal);
     }
 
     #[test]

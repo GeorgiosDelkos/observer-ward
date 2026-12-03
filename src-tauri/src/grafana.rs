@@ -61,6 +61,8 @@ pub(crate) enum GrafanaError {
     BodyTooLarge { limit: usize },
     #[error("failed to parse the Grafana alert response")]
     Parse(#[source] serde_json::Error),
+    #[error("enter a token to test a different Grafana host before saving")]
+    TokenRequiredForNewHost,
 }
 
 // -- Keychain --------------------------------------------------------------
@@ -374,33 +376,53 @@ pub(crate) fn validate_url(base: &str) -> Result<(), GrafanaError> {
 }
 
 /// Probe a Grafana connection from the settings form and return how many
-/// active alerts it currently reports. Uses `token_override` when non-empty,
-/// otherwise reads the stored Keychain token for `config.name`.
+/// active alerts it currently reports. Validates the URL before touching the
+/// Keychain, wraps the entire operation (including Keychain prompts) in
+/// [`POLL_TIMEOUT`], and refuses to send the stored Keychain token to an
+/// unsaved host whose origin differs from `saved_url`.
 ///
 /// # Errors
 ///
-/// [`GrafanaError`] if URL validation, Keychain lookup, HTTP fetch, or
-/// response parsing fails.
+/// [`GrafanaError`] if URL validation, origin check, Keychain lookup, HTTP
+/// fetch, or response parsing fails.
 pub(crate) async fn test_connection(
     config: &GrafanaConfig,
     token_override: Option<String>,
+    saved_url: Option<&str>,
 ) -> Result<usize, GrafanaError> {
-    let token = if let Some(t) = token_override.filter(|t| !t.trim().is_empty()) {
-        t
-    } else {
-        let name = config.name.clone();
-        tokio::task::spawn_blocking(move || read_token(&name))
-            .await
-            .map_err(GrafanaError::KeychainTask)??
-    };
-    let backend = GrafanaBackend::new(config, token)?;
-    let alerts = tokio::time::timeout(POLL_TIMEOUT, backend.fetch_alerts())
-        .await
-        .map_err(|_| GrafanaError::Timeout)??;
-    Ok(alerts
-        .iter()
-        .filter(|a| a.state == AlertState::Active)
-        .count())
+    // Validate the URL before reading the Keychain so bad URLs fail fast.
+    let target_url = alerts_url(&config.url)?;
+    let trimmed_override = token_override
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    if trimmed_override.is_none() {
+        let same_origin = saved_url
+            .and_then(|u| alerts_url(u).ok())
+            .is_some_and(|saved| saved.origin() == target_url.origin());
+        if !same_origin {
+            return Err(GrafanaError::TokenRequiredForNewHost);
+        }
+    }
+
+    tokio::time::timeout(POLL_TIMEOUT, async {
+        let token = if let Some(t) = trimmed_override {
+            t
+        } else {
+            let name = config.name.clone();
+            tokio::task::spawn_blocking(move || read_token(&name))
+                .await
+                .map_err(GrafanaError::KeychainTask)??
+        };
+        let backend = GrafanaBackend::new(config, token)?;
+        let alerts = backend.fetch_alerts().await?;
+        Ok(alerts
+            .iter()
+            .filter(|a| a.state == AlertState::Active)
+            .count())
+    })
+    .await
+    .map_err(|_| GrafanaError::Timeout)?
 }
 
 // -- Poll-loop source ------------------------------------------------------

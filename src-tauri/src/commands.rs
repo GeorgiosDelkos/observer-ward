@@ -142,10 +142,12 @@ pub(crate) async fn rename_server(
 /// number of currently active alerts.
 #[tauri::command]
 pub(crate) async fn test_grafana_connection(
+    store: State<'_, Arc<ConfigStore>>,
     grafana: GrafanaConfig,
     token: Option<String>,
 ) -> CommandResult<usize> {
-    Ok(grafana::test_connection(&grafana, token).await?)
+    let saved_url = store.snapshot().await.grafana.map(|g| g.url);
+    Ok(grafana::test_connection(&grafana, token, saved_url.as_deref()).await?)
 }
 
 /// Add a server; see [`AppConfig::add_server`] for a context that is

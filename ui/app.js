@@ -103,6 +103,7 @@ function setPopoverVisible(visible) {
  * page's first control.
  */
 function render({ direction = null } = {}) {
+  renderDirty = false;
   validateNav();
   const issues = attention();
   const focus = direction ? null : focusKey(document.activeElement);
@@ -710,6 +711,12 @@ els.overlay.addEventListener("keydown", (e) => {
 
 async function init() {
   els.win.classList.add("window-hidden");
+  // Register before any await so a tray click during startup is never missed.
+  window.addEventListener("focus", () => {
+    if (!popoverVisible) {
+      setPopoverVisible(true);
+    }
+  });
   try {
     setConfig(await invoke("get_config"));
   } catch (err) {
@@ -720,11 +727,9 @@ async function init() {
   await listen("popover-visibility", (event) => {
     setPopoverVisible(Boolean(event.payload));
   });
-  window.addEventListener("focus", () => {
-    if (!popoverVisible) {
-      setPopoverVisible(true);
-    }
-  });
+  if (document.hasFocus() && !popoverVisible) {
+    setPopoverVisible(true);
+  }
   await listen("poll-start", () => {
     state.syncing = true;
     if (popoverVisible) {

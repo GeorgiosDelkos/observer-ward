@@ -1134,4 +1134,48 @@ pub(crate) mod tests {
         assert_eq!(json["severity"], "critical");
         assert_eq!(json["state"], "active");
     }
+
+    #[test]
+    fn worst_level_matches_online_usage_across_all_shapes() {
+        let from_online_usage = |reports: &[ServerReport]| {
+            online_usage(reports)
+                .flat_map(|(_, u)| u.levels())
+                .max()
+                .unwrap_or(MetricLevel::Ok)
+        };
+
+        // Single-node cluster: lone node is excluded (total stands for it).
+        let mut single_node = cluster("one", usage(10.0, 10.0, 10.0), Some(vec![]));
+        nodes_mut(&mut single_node).push(node("n1", usage(95.0, 10.0, 10.0)));
+
+        // Multi-node cluster: individual hot node raises the level.
+        let mut multi_node = cluster("two", usage(10.0, 10.0, 10.0), Some(vec![]));
+        nodes_mut(&mut multi_node).extend([
+            node("n1", usage(10.0, 10.0, 10.0)),
+            node("n2", usage(70.0, 10.0, 10.0)),
+        ]);
+
+        // Namespace-scoped cluster (`capacity: None`) with a hot pod.
+        let mut ns_only = cluster(
+            "ns",
+            usage(0.0, 0.0, 0.0),
+            Some(vec![pod("hot", 0, Some(usage(88.0, 10.0, 0.0)))]),
+        );
+        metrics_mut(&mut ns_only).capacity = None;
+
+        // NaN usage must stay Ok on both paths.
+        let nan_host = host("nan", usage(f64::NAN, 10.0, 10.0));
+
+        let cases: [Vec<ServerReport>; 6] = [
+            vec![],
+            vec![offline("down")],
+            vec![single_node],
+            vec![multi_node],
+            vec![ns_only],
+            vec![nan_host, host("ok", usage(20.0, 30.0, 40.0))],
+        ];
+        for reports in cases {
+            assert_eq!(worst_level(&reports), from_online_usage(&reports));
+        }
+    }
 }

@@ -67,16 +67,17 @@ pub(crate) enum GrafanaError {
 
 #[cfg(target_os = "macos")]
 fn keychain_store() -> Result<&'static apple_native_keyring_store::keychain::Store, GrafanaError> {
-    use std::sync::LazyLock;
+    use std::sync::OnceLock;
 
     use apple_native_keyring_store::keychain::Store;
 
-    static STORE: LazyLock<Result<Arc<Store>, keyring_core::Error>> = LazyLock::new(Store::new);
+    static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 
-    match STORE.as_ref() {
-        Ok(store) => Ok(store.as_ref()),
-        Err(_) => Err(GrafanaError::Keychain(keyring_core::Error::NoDefaultStore)),
+    if let Some(store) = STORE.get() {
+        return Ok(store.as_ref());
     }
+    let store = Store::new().map_err(GrafanaError::Keychain)?;
+    Ok(STORE.get_or_init(|| store).as_ref())
 }
 
 #[cfg(target_os = "macos")]

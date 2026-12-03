@@ -137,9 +137,9 @@ fn names_host(pattern: &str, host: &str) -> bool {
     glob_match(pattern.as_bytes(), host.as_bytes())
 }
 
-/// Iterative wildcard matcher (`*` and `?`), linear-stack and O(n*m)
-/// worst-case so crafted `known_hosts` patterns cannot cause exponential
-/// backtracking.
+/// Iterative wildcard matcher (`*` and `?`), constant-stack (`O(1)`) and
+/// `O(n*m)` worst-case so crafted `known_hosts` patterns cannot cause
+/// exponential backtracking.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0, 0);
     let (mut star_p, mut star_t) = (None, 0);
@@ -495,12 +495,31 @@ mod tests {
 
     #[test]
     fn glob_patterns() {
+        assert!(glob_match(b"", b""));
+        assert!(!glob_match(b"", b"a"));
+        assert!(glob_match(b"*", b""));
+        assert!(glob_match(b"***", b""));
         assert!(glob_match(b"*.example.com", b"a.example.com"));
+        assert!(glob_match(b"box*", b"box"));
+        assert!(glob_match(b"box**", b"box-1"));
         assert!(glob_match(b"web-?", b"web-1"));
         assert!(!glob_match(b"web-?", b"web-12"));
+        assert!(glob_match(b"?*", b"a"));
+        assert!(!glob_match(b"?*", b""));
+        assert!(glob_match(b"*?", b"a"));
+        assert!(!glob_match(b"*?", b""));
+        assert!(glob_match(b"*a*b*c", b"xabxabc"));
+        assert!(glob_match(b"*a*b*c", b"xabxac"));
+        assert!(!glob_match(b"*a*b*c", b"xabxab"));
+        assert!(!glob_match(b"*a*b*c", b"xacxb"));
         assert!(glob_match(b"[box]:2222", b"[box]:2222"));
         assert!(!names_host("!box", "box"));
         assert_eq!(known_hosts_pattern("box", 2222), "[box]:2222");
+
+        // Pathological pattern that caused exponential backtracking when recursive.
+        let pattern = format!("{}b", "*a".repeat(24));
+        let text = "a".repeat(64);
+        assert!(!glob_match(pattern.as_bytes(), text.as_bytes()));
     }
 
     fn handler(path: PathBuf) -> SshHandler {

@@ -555,7 +555,7 @@ pub(crate) struct Poller {
     servers: ServerPool,
     alerts: AlertSource,
     notifier: Notifier,
-    last_good_alerts: Vec<Alert>,
+    last_good_alerts: Option<Arc<AlertsUpdate>>,
     prev_tray: Option<TrayIconKind>,
     latest_metrics: Arc<Mutex<Option<Arc<MetricsUpdate>>>>,
     latest_alerts: Arc<Mutex<Option<Arc<AlertsUpdate>>>>,
@@ -572,7 +572,7 @@ impl Poller {
             servers: ServerPool::default(),
             alerts: AlertSource::new(handles.token_epoch),
             notifier: Notifier::default(),
-            last_good_alerts: Vec::new(),
+            last_good_alerts: None,
             prev_tray: None,
             latest_metrics: handles.latest_metrics,
             latest_alerts: handles.latest_alerts,
@@ -618,7 +618,11 @@ impl Poller {
             }
         }
 
-        let tray_alerts = tray_alerts_after_grafana(alerts.as_deref(), &self.last_good_alerts);
+        let last_good = self
+            .last_good_alerts
+            .as_deref()
+            .map_or(&[][..], |good| good.alerts.as_slice());
+        let tray_alerts = tray_alerts_after_grafana(alerts.as_deref(), last_good);
         let alert_level = worst_alert_level(tray_alerts);
         self.update_tray(&update.servers, alert_level);
 
@@ -637,7 +641,7 @@ impl Poller {
             None => {
                 store(&self.latest_alerts, None);
                 self.notifier.forget_alerts();
-                self.last_good_alerts.clear();
+                self.last_good_alerts = None;
                 Vec::new()
             }
             Some(update) => {
@@ -645,7 +649,7 @@ impl Poller {
                 if update.source_error.is_some() {
                     return Vec::new();
                 }
-                self.last_good_alerts.clone_from(&update.alerts);
+                self.last_good_alerts = Some(Arc::clone(update));
                 self.notifier.alert_notices(&update.alerts)
             }
         }

@@ -40,11 +40,7 @@ use tray::setup_tray_and_window;
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_target(cfg!(debug_assertions))
-        .with_max_level(if cfg!(debug_assertions) {
-            tracing::Level::DEBUG
-        } else {
-            tracing::Level::INFO
-        })
+        .with_max_level(tracing::Level::INFO)
         .init();
 
     // Record the opt-out before AppKit enables automatic-termination

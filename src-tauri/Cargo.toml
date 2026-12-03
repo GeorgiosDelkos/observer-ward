@@ -32,7 +32,7 @@ tauri = { version = "2.12", default-features = false, features = [
     "macos-private-api",
 ] }
 tauri-plugin-autostart = "2.7"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 dirs = "7.0"
 # Only the features this crate uses directly: Notify (sync), JoinSet (rt),
@@ -115,6 +115,9 @@ proptest = "1"
 
 [profile.release]
 # Optimize aggressively for binary size and strip all debug/unwind metadata.
+# Note: `panic = "abort"` removes ~3 MiB of unwind tables; in release builds
+# any panic aborts immediately rather than unwinding into tokio's `JoinSet`
+# (production code denies `unwrap`, `expect`, and `panic` via clippy).
 opt-level = "z"
 lto = "fat"
 codegen-units = 1

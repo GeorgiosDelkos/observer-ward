@@ -392,7 +392,9 @@ pub(crate) fn resize_window(
         .map_err(|source| CommandError::Window {
             action: "resize window",
             source,
-        })
+        })?;
+    crate::tray::reanchor_popover(&window);
+    Ok(())
 }
 
 /// Open an interactive `ssh` session to the saved server `name`. Only the
@@ -472,10 +474,14 @@ pub(crate) fn copy_to_clipboard(text: String) -> CommandResult<()> {
 
 #[cfg(target_os = "macos")]
 fn write_clipboard_text(text: &str) -> CommandResult<()> {
-    use objc2_app_kit::NSPasteboard;
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    write_to_pasteboard(&pasteboard, text)
+}
+
+#[cfg(target_os = "macos")]
+fn write_to_pasteboard(pasteboard: &objc2_app_kit::NSPasteboard, text: &str) -> CommandResult<()> {
     use objc2_foundation::NSString;
 
-    let pasteboard = NSPasteboard::generalPasteboard();
     pasteboard.clearContents();
     // `NSPasteboardTypeString` has been `"public.utf8-plain-text"` since
     // macOS 10.6; building the NSString avoids an unsafe extern static read.
@@ -565,6 +571,16 @@ pub(crate) fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Whether `url` uses an `http://` or `https://` scheme (case-insensitive per
+/// RFC 3986), without allocating.
+fn is_http_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+}
+
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
@@ -574,14 +590,7 @@ pub(crate) fn open_url(url: String) -> CommandResult<()> {
     // http(s) only: refuse file://, custom schemes, or app launches. The
     // URL is passed to `open` as a single argv entry (no shell), so
     // query-string characters cannot be interpreted as shell syntax.
-    // Scheme is case-insensitive per RFC 3986.
-    let is_http = url
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        || url
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
-    if !is_http {
+    if !is_http_url(&url) {
         return Err(CommandError::UrlScheme);
     }
     std::process::Command::new("open")
@@ -602,7 +611,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        CommandError, hidden_mut, open_url, prometheus_field, unwatch, validate_new_server,
+        CommandError, hidden_mut, is_http_url, open_url, prometheus_field, unwatch,
+        validate_new_server,
     };
     use crate::config::{
         AppConfig, K8sTarget, ServerConfig, SshTarget, WatchedNamespace, WorkloadRef,
@@ -754,11 +764,41 @@ mod tests {
 
     #[test]
     fn open_url_refuses_non_http_schemes() {
-        for url in ["file:///etc/passwd", "javascript:alert(1)", "ssh://box", ""] {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ssh://box",
+            "http:",
+            "https:",
+            "aaaaaa€",
+            "",
+        ] {
+            assert!(!is_http_url(url), "{url:?}");
             assert!(matches!(
                 open_url(url.to_string()),
                 Err(CommandError::UrlScheme)
             ));
         }
+        for allowed in [
+            "https://grafana.internal/alerts",
+            "http://localhost:3000",
+            "HTTPS://GRAFANA.INTERNAL/ALERTS",
+            "HtTp://127.0.0.1:3000",
+        ] {
+            assert!(is_http_url(allowed), "{allowed:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_write_round_trips_utf8_text() {
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::NSString;
+
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        super::write_to_pasteboard(&pb, "kubectl logs -f 'api-1' — ✓").expect("write");
+        let data_type = NSString::from_str("public.utf8-plain-text");
+        let got = pb.stringForType(&data_type).expect("read back").to_string();
+        assert_eq!(got, "kubectl logs -f 'api-1' — ✓");
     }
 }

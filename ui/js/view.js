@@ -22,19 +22,24 @@ import {
   clusters,
   errorOf,
   hasCapacity,
+  hasResources,
   hiddenOf,
   hostLevel,
   hosts,
-  needsLogin,
   isAnomaly,
+  isAutoDiscover,
   metricsOf,
   namespaceLevel,
+  needsLogin,
   nodeLevel,
   podKey,
   podLevel,
+  pvcLevel,
   recentlyRestarted,
+  resourceCount,
   serverConfig,
   state,
+  workloadLevel,
   workloads,
 } from "./model.js";
 
@@ -257,9 +262,12 @@ function clusterCard(server) {
     ? `<div class="gauges">${clusterRings(metrics)}</div>
     ${nodeStrip(name, metrics.nodes)}`
     : "";
+  const nsBlock = metrics.namespaces.length > 0
+    ? `<div class="list">${nsColumns("Pods")}${metrics.namespaces.map((ns) => nsRow(name, ns, false)).join("")}</div>`
+    : '<p class="wait">No accessible namespaces found.</p>';
   return `<div class="card">${head}
     ${nodeBlock}
-    <div class="list">${nsColumns("Pods")}${metrics.namespaces.map((ns) => nsRow(name, ns, false)).join("")}</div>
+    ${nsBlock}
   </div>`;
 }
 
@@ -472,8 +480,13 @@ function nodeDetail(cluster, node) {
 }
 
 function namespaceList(cluster, namespaces) {
-  return `<div class="card"><div class="list lead">${nsColumns("Ready")}${namespaces.map((ns) => nsRow(cluster, ns, true)).join("")}</div></div>
-    <button class="ghost" data-action="watch" data-cluster="${escapeHtml(cluster)}">+ Watch another namespace</button>`;
+  const card = namespaces.length > 0
+    ? `<div class="card"><div class="list lead">${nsColumns("Ready")}${namespaces.map((ns) => nsRow(cluster, ns, true)).join("")}</div></div>`
+    : '<div class="card"><p class="wait">No accessible namespaces found.</p></div>';
+  const footer = isAutoDiscover(cluster)
+    ? '<p class="hint auto-note">Auto-discovering all allowed namespaces</p>'
+    : `<button class="ghost" data-action="watch" data-cluster="${escapeHtml(cluster)}">+ Watch another namespace</button>`;
+  return `${card}${footer}`;
 }
 
 // ── Namespace ───────────────────────────────────
@@ -506,6 +519,17 @@ export function namespacePage(nav) {
     <div><span class="label">Mem</span><b>${bytesShort(t.mem)}</b></div>
   </div>`;
   const stale = ns.stale ? '<p class="note">Pods could not be listed this poll; showing the last list.</p>' : "";
+  const withRes = hasResources(ns);
+  const resourcesTab = withRes && nav.tab === "resources";
+  const seg = withRes
+    ? `<div class="seg" role="group" aria-label="Namespace view">
+        <button data-action="tab" data-tab="pods" aria-pressed="${!resourcesTab}">Pods <span class="n">${t.count}</span></button>
+        <button data-action="tab" data-tab="resources" aria-pressed="${resourcesTab}">Resources <span class="n">${resourceCount(ns)}</span></button>
+      </div>`
+    : "";
+  if (resourcesTab) {
+    return `${summary}${seg}${resourcesView(ns.resources)}`;
+  }
   const groups = workloads(ns.pods);
   const body = groups.length > 0
     ? groups.map((group) => workloadCard(nav, group)).join("")
@@ -514,7 +538,57 @@ export function namespacePage(nav) {
   const hiddenButton = hidden > 0
     ? `<button class="ghost" data-action="hidden" data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}">${hidden} hidden ${hidden === 1 ? "workload" : "workloads"}</button>`
     : "";
-  return `${summary}${stale}${body}${hiddenButton}`;
+  return `${summary}${seg}${stale}${body}${hiddenButton}`;
+}
+
+function resourcesView(res) {
+  const parts = [];
+  if (res.workloads?.length > 0) {
+    const rows = res.workloads.map((w) => {
+      const lvl = workloadLevel(w);
+      const status = w.kind === "CronJob"
+        ? (w.suspended ? "suspended" : `${w.ready} active`)
+        : `${w.ready}/${w.desired}`;
+      const tone = lvl === "ok" ? "" : ` ${lvl}`;
+      return `<div class="row static res-wl-grid">${dot(lvl)}<span class="kind" title="${escapeHtml(w.kind)}">${escapeHtml(kindBadge(w.kind))}</span>
+        <span class="name m" title="${escapeHtml(w.name)}">${escapeHtml(w.name)}</span>
+        <span class="r num${tone}">${escapeHtml(status)}</span></div>`;
+    });
+    parts.push(
+      sectionLabel("Workloads", res.workloads.length),
+      `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
+    );
+  }
+  if (res.services?.length > 0) {
+    const rows = res.services.map((svc) => {
+      const ports = svc.ports?.length ? svc.ports.slice(0, 2).join(", ") : "–";
+      const allPorts = svc.ports?.join(", ") ?? "";
+      return `<div class="row static res-svc-grid"><span class="name m" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</span>
+        <span class="chip">${escapeHtml(svc.kind)}</span>
+        <span class="r num" title="${escapeHtml(allPorts)}">${escapeHtml(ports)}</span></div>`;
+    });
+    parts.push(
+      sectionLabel("Services", res.services.length),
+      `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
+    );
+  }
+  if (res.pvcs?.length > 0) {
+    const rows = res.pvcs.map((pvc) => {
+      const lvl = pvcLevel(pvc);
+      const tone = lvl === "ok" ? "" : ` ${lvl}`;
+      return `<div class="row static res-pvc-grid">${dot(lvl)}<span class="name m" title="${escapeHtml(pvc.name)}">${escapeHtml(pvc.name)}</span>
+        <span class="r num">${escapeHtml(pvc.capacity ?? "–")}</span>
+        <span class="r num${tone}">${escapeHtml(pvc.phase)}</span></div>`;
+    });
+    parts.push(
+      sectionLabel("Volumes", res.pvcs.length),
+      `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
+    );
+  }
+  if (res.configmaps != null) {
+    parts.push(`<div class="card"><div class="srow"><span class="label">ConfigMaps</span><span class="num">${res.configmaps}</span></div></div>`);
+  }
+  return parts.join("");
 }
 
 function workloadCard(nav, group) {

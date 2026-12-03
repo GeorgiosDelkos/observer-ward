@@ -124,15 +124,15 @@ impl RetryNow {
 
 /// A server's live connection, holding the config it was built from.
 enum Backend {
-    Ssh(SshBackend),
-    K8s(K8sBackend),
+    Ssh(Box<SshBackend>),
+    K8s(Box<K8sBackend>),
 }
 
 impl Backend {
     fn new(server: &ServerConfig) -> Self {
         match server {
-            ServerConfig::Ssh(target) => Backend::Ssh(SshBackend::new(target.clone())),
-            ServerConfig::K8s(target) => Backend::K8s(K8sBackend::new(target.clone())),
+            ServerConfig::Ssh(target) => Backend::Ssh(Box::new(SshBackend::new(target.clone()))),
+            ServerConfig::K8s(target) => Backend::K8s(Box::new(K8sBackend::new(target.clone()))),
         }
     }
 
@@ -905,6 +905,7 @@ mod tests {
     fn k8s_server(name: &str, hidden: impl IntoIterator<Item = WorkloadRef>) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
+            auto_discover: false,
             name: name.into(),
             kubeconfig: None,
             context: "ctx".to_string(),
@@ -1061,6 +1062,7 @@ mod tests {
             metrics_mut(&mut report).namespaces.push(NamespaceMetrics {
                 name: "s3".to_string(),
                 pods: s3,
+                resources: None,
             });
             [report]
         };

@@ -201,13 +201,15 @@ pub(crate) async fn remove_server(
 pub(crate) async fn hide_workload(
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
+    latest: State<'_, LatestMetrics>,
     server: String,
     namespace: String,
     workload: WorkloadRef,
 ) -> CommandResult<AppConfig> {
+    let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
     let next = store
         .update(|config| {
-            hidden_mut(config, server, &namespace)?.insert(workload);
+            hidden_mut(config, server, &namespace, allow_dynamic)?.insert(workload);
             Ok::<_, CommandError>(())
         })
         .await?;
@@ -221,13 +223,15 @@ pub(crate) async fn hide_workload(
 pub(crate) async fn show_workload(
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
+    latest: State<'_, LatestMetrics>,
     server: String,
     namespace: String,
     workload: WorkloadRef,
 ) -> CommandResult<AppConfig> {
+    let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
     let next = store
         .update(|config| {
-            hidden_mut(config, server, &namespace)?.remove(&workload);
+            hidden_mut(config, server, &namespace, allow_dynamic)?.remove(&workload);
             Ok::<_, CommandError>(())
         })
         .await?;
@@ -266,17 +270,51 @@ fn prometheus_field(
         .transpose()
 }
 
-/// The hidden workloads of `namespace` in cluster `server`.
+/// Whether `namespace` appeared in the latest auto-discovered poll for `server`.
+fn discovered_namespace(latest: &LatestMetrics, server: &str, namespace: &str) -> bool {
+    let guard = latest.0.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_deref().is_some_and(|update| {
+        update.servers.iter().any(|report| match report {
+            crate::metrics::ServerReport::K8s {
+                name,
+                health: crate::metrics::Health::Online { metrics },
+            } if name.as_str() == server && metrics.auto_discover => {
+                metrics.namespaces.iter().any(|ns| ns.name == namespace)
+            }
+            crate::metrics::ServerReport::K8s { .. } | crate::metrics::ServerReport::Ssh { .. } => {
+                false
+            }
+        })
+    })
+}
+
+/// The hidden workloads of `namespace` in cluster `server`. For auto-discover
+/// clusters (or namespaces discovered dynamically on an exec-auth cluster),
+/// creates the `WatchedNamespace` entry on demand so hiding works on any
+/// discovered namespace.
 fn hidden_mut<'a>(
     config: &'a mut AppConfig,
     server: String,
     namespace: &str,
+    allow_dynamic: bool,
 ) -> CommandResult<&'a mut BTreeSet<WorkloadRef>> {
     let target = k8s_target_mut(config, &server)?;
-    match target.namespaces.iter_mut().find(|ns| ns.name == namespace) {
-        Some(watched) => Ok(&mut watched.hidden),
-        None => Err(unknown_namespace(server, namespace)),
+    if let Some(pos) = target.namespaces.iter().position(|ns| ns.name == namespace) {
+        return Ok(&mut target.namespaces[pos].hidden);
     }
+    if (target.auto_discover || allow_dynamic)
+        && !namespace.trim().is_empty()
+        && !namespace.contains('/')
+    {
+        target.namespaces.push(config::WatchedNamespace {
+            name: namespace.to_string(),
+            hidden: BTreeSet::new(),
+        });
+        // Just pushed above; index is guaranteed valid.
+        let last = target.namespaces.len() - 1;
+        return Ok(&mut target.namespaces[last].hidden);
+    }
+    Err(unknown_namespace(server, namespace))
 }
 
 fn k8s_target_mut<'a>(config: &'a mut AppConfig, server: &str) -> CommandResult<&'a mut K8sTarget> {
@@ -419,6 +457,7 @@ pub(crate) async fn open_ssh_terminal(
 #[tauri::command]
 pub(crate) async fn open_pod_logs(
     store: State<'_, Arc<ConfigStore>>,
+    latest: State<'_, LatestMetrics>,
     server: String,
     namespace: String,
     pod: String,
@@ -429,7 +468,10 @@ pub(crate) async fn open_pod_logs(
         Some(ServerConfig::Ssh(_)) => return Err(wrong_kind(server, "a Kubernetes")),
         None => return Err(CommandError::UnknownServer(server)),
     };
-    if target.namespace(&namespace).is_none() {
+    if target.namespace(&namespace).is_none()
+        && !target.auto_discover
+        && !discovered_namespace(&latest, &server, &namespace)
+    {
         return Err(unknown_namespace(server, &namespace));
     }
     terminal::run_in_terminal(&terminal::pod_logs_command(target, &namespace, &pod)?)?;
@@ -631,6 +673,7 @@ mod tests {
     fn cluster(name: &str, context: &str, namespaces: &[&str]) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
+            auto_discover: false,
             name: name.into(),
             kubeconfig: None,
             context: context.to_string(),
@@ -674,7 +717,7 @@ mod tests {
             name: "api".to_string(),
         };
 
-        hidden_mut(&mut config, "prod".to_string(), "s3")
+        hidden_mut(&mut config, "prod".to_string(), "s3", false)
             .expect("watched namespace")
             .insert(api.clone());
 
@@ -684,15 +727,19 @@ mod tests {
         assert!(prod.namespaces[0].hidden.is_empty());
         assert!(prod.namespaces[1].hidden.contains(&api));
         assert!(matches!(
-            hidden_mut(&mut config, "prod".to_string(), "kube-system"),
+            hidden_mut(&mut config, "prod".to_string(), "kube-system", false),
             Err(CommandError::UnknownNamespace { .. })
         ));
+        // Auto-discovered namespaces create their hidden-workload slot on demand.
+        hidden_mut(&mut config, "prod".to_string(), "discovered-ns", true)
+            .expect("dynamic namespace")
+            .insert(api.clone());
         assert!(matches!(
-            hidden_mut(&mut config, "bastion".to_string(), "s3"),
+            hidden_mut(&mut config, "bastion".to_string(), "s3", false),
             Err(CommandError::WrongServerKind { .. })
         ));
         assert!(matches!(
-            hidden_mut(&mut config, "nope".to_string(), "s3"),
+            hidden_mut(&mut config, "nope".to_string(), "s3", false),
             Err(CommandError::UnknownServer(_))
         ));
     }

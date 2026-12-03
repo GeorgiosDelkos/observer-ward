@@ -87,6 +87,35 @@ export function hiddenOf(cluster, namespace) {
   return server?.namespaces?.find((ns) => ns.name === namespace)?.hidden ?? [];
 }
 
+/** Whether cluster `name` dynamically discovers all accessible namespaces. */
+export function isAutoDiscover(name) {
+  return Boolean(serverConfig(name)?.auto_discover || metricsOf(name)?.auto_discover);
+}
+
+/** Whether a namespace report carries auxiliary Kubernetes resources. */
+export function hasResources(ns) {
+  const r = ns?.resources;
+  if (!r) {
+    return false;
+  }
+  return (r.workloads?.length ?? 0) > 0
+    || (r.services?.length ?? 0) > 0
+    || (r.pvcs?.length ?? 0) > 0
+    || r.configmaps != null;
+}
+
+/** Total count of discovered auxiliary resources in a namespace. */
+export function resourceCount(ns) {
+  const r = ns?.resources;
+  if (!r) {
+    return 0;
+  }
+  return (r.workloads?.length ?? 0)
+    + (r.services?.length ?? 0)
+    + (r.pvcs?.length ?? 0)
+    + (r.configmaps ?? 0);
+}
+
 export function podKey(cluster, namespace, pod) {
   return `${cluster}/${namespace}/${pod}`;
 }
@@ -163,23 +192,42 @@ function keepListedPods(report, before) {
   return { ...report, metrics: { ...report.metrics, namespaces } };
 }
 
-/** Keep only watched namespaces and pods of workloads not hidden: the
- * backend filters too, this covers a poll already running during an edit. */
+/** Keep only watched namespaces (or all discovered namespaces in auto-discover
+ * mode) and pods/resources of workloads not hidden: the backend filters too,
+ * this covers a poll already running during an edit. */
 function filtered(report, server) {
   if (report.status !== "online" || server.type !== "k8s") {
     return report;
   }
-  const namespaces = [];
-  for (const watched of server.namespaces) {
-    const ns = report.metrics.namespaces?.find((n) => n.name === watched.name);
-    if (!ns) {
-      continue;
+  const autoDiscover = Boolean(report.metrics.auto_discover || server.auto_discover);
+  const applyHidden = (ns, hidden) => {
+    const pods = Array.isArray(ns.pods)
+      ? (hidden?.length
+        ? ns.pods.filter((p) => !hidden.some((w) => w.kind === p.workload.kind && w.name === p.workload.name))
+        : ns.pods)
+      : null;
+    if (!ns.resources || !hidden?.length) {
+      return { ...ns, pods };
     }
-    const hidden = watched.hidden ?? [];
-    const pods = ns.pods?.filter(
-      (p) => !hidden.some((w) => w.kind === p.workload.kind && w.name === p.workload.name),
+    const workloads = (ns.resources.workloads ?? []).filter(
+      (w) => !hidden.some((h) => h.kind === w.kind && h.name === w.name),
     );
-    namespaces.push({ ...ns, pods: pods ?? null });
+    return { ...ns, pods, resources: { ...ns.resources, workloads } };
+  };
+  const namespaces = [];
+  if (autoDiscover) {
+    const hiddenByNs = new Map((server.namespaces ?? []).map((w) => [w.name, w.hidden ?? []]));
+    for (const ns of report.metrics.namespaces ?? []) {
+      namespaces.push(applyHidden(ns, hiddenByNs.get(ns.name)));
+    }
+  } else {
+    for (const watched of server.namespaces) {
+      const ns = report.metrics.namespaces?.find((n) => n.name === watched.name);
+      if (!ns) {
+        continue;
+      }
+      namespaces.push(applyHidden(ns, watched.hidden));
+    }
   }
   return { ...report, metrics: { ...report.metrics, namespaces } };
 }
@@ -259,11 +307,38 @@ export function podLevel(cluster, namespace, pod) {
   return result;
 }
 
+export function workloadLevel(w) {
+  if (w.kind === "CronJob" || w.suspended || w.desired === 0) {
+    return "ok";
+  }
+  return w.ready < w.desired ? "warn" : "ok";
+}
+
+export function pvcLevel(pvc) {
+  if (pvc.phase === "Lost") {
+    return "crit";
+  }
+  if (pvc.phase === "Pending") {
+    return "warn";
+  }
+  return "ok";
+}
+
 export function namespaceLevel(cluster, ns) {
-  return (ns.pods ?? []).reduce(
+  let result = (ns.pods ?? []).reduce(
     (worst, pod) => worse(worst, podLevel(cluster, ns.name, pod)),
     "ok",
   );
+  const res = ns.resources;
+  if (res) {
+    for (const w of res.workloads ?? []) {
+      result = worse(result, workloadLevel(w));
+    }
+    for (const pvc of res.pvcs ?? []) {
+      result = worse(result, pvcLevel(pvc));
+    }
+  }
+  return result;
 }
 
 /** A cluster's health: offline, its totals, nodes, and watched pods. */
@@ -367,6 +442,41 @@ function clusterAttention(cluster) {
       if (item) {
         items.push(item);
       }
+    }
+    items.push(...resourceAttention(cluster, ns));
+  }
+  return items;
+}
+
+function resourceAttention(cluster, ns) {
+  const res = ns.resources;
+  if (!res) {
+    return [];
+  }
+  const items = [];
+  const where = `${cluster} / ${ns.name}`;
+  const go = { page: "namespace", cluster, namespace: ns.name, tab: "resources" };
+  for (const pvc of res.pvcs ?? []) {
+    const lvl = pvcLevel(pvc);
+    if (lvl !== "ok") {
+      items.push({
+        level: lvl,
+        icon: "!",
+        title: `PVC ${pvc.name} is ${pvc.phase.toLowerCase()}`,
+        detail: where,
+        go,
+      });
+    }
+  }
+  for (const w of res.workloads ?? []) {
+    if (workloadLevel(w) !== "ok") {
+      items.push({
+        level: "warn",
+        icon: "!",
+        title: `${w.name}: ${w.ready}/${w.desired} ready`,
+        detail: `${where} · ${w.kind}`,
+        go,
+      });
     }
   }
   return items;

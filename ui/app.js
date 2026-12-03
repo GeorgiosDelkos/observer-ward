@@ -10,6 +10,7 @@ import {
   hiddenOf,
   ingestAlerts,
   ingestMetrics,
+  isAutoDiscover,
   metricsOf,
   serverConfig,
   setConfig,
@@ -192,8 +193,10 @@ function validateNav() {
     Object.assign(nav, { page: "home", cluster: null, namespace: null, open: null });
   }
   if (nav.page === "namespace") {
-    const watched = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
-    if (!watched) {
+    const configured = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
+    const discovered = isAutoDiscover(nav.cluster)
+      && metricsOf(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
+    if (!configured && !discovered) {
       Object.assign(nav, { page: "cluster", namespace: null, open: null });
     }
   }
@@ -231,7 +234,8 @@ function resize() {
 
 function go(next) {
   const from = nav.page;
-  Object.assign(nav, { open: null, allIssues: false }, next);
+  const tabDefault = next.page === "namespace" && !next.tab ? { tab: "pods" } : {};
+  Object.assign(nav, { open: null, allIssues: false }, tabDefault, next);
   closeMenu();
   const direction = DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back";
   if (nav.page === "add") {
@@ -263,7 +267,7 @@ function go(next) {
 function goBack() {
   switch (nav.page) {
     case "namespace":
-      go({ page: "cluster", namespace: null });
+      go({ page: "cluster", namespace: null, tab: "namespaces" });
       break;
     case "add":
     case "settings":
@@ -425,14 +429,14 @@ function clusterMenu(cluster) {
     // A cluster without node access has no totals to copy.
     { label: "Copy metrics", run: () => copy(metricsSummary(cluster)), hidden: !totals },
     { label: "Copy error", run: () => copy(error), hidden: !error },
-    { label: "Watch another namespace", run: () => go({ page: "add", cluster, back: "cluster" }) },
+    { label: "Watch another namespace", hidden: isAutoDiscover(cluster), run: () => go({ page: "add", cluster, back: "cluster" }) },
     { label: "Prometheus…", run: () => openPrometheusSheet(cluster) },
     { label: "Remove cluster…", danger: true, run: () => confirmRemove(cluster, "cluster") },
   ];
 }
 
 function namespaceMenu(cluster, namespace) {
-  const last = (serverConfig(cluster)?.namespaces?.length ?? 0) < 2;
+  const last = isAutoDiscover(cluster) || (serverConfig(cluster)?.namespaces?.length ?? 0) < 2;
   return [
     { label: "Copy kubectl command", run: () => copy(kubectlFor(cluster, namespace)) },
     {

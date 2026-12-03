@@ -223,6 +223,12 @@ async fn query_if(
     Ok(response.data.result)
 }
 
+/// Lightweight check that `service` answers Prometheus instant queries through
+/// the Kubernetes API service proxy.
+pub(super) async fn probe(client: &Client, service: &PrometheusService) -> bool {
+    query_if(true, client, service, "1").await.is_ok()
+}
+
 /// `a|b` alternation of `namespaces` for a regex label matcher inside a raw
 /// (backtick) query string, with regex metacharacters backslash-escaped.
 /// Prometheus anchors such matchers itself. A name containing a backtick

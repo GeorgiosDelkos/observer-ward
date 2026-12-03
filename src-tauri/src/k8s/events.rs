@@ -108,7 +108,7 @@ struct EventPage {
 }
 
 /// Fetch recent events for pods in `namespace`, keyed by pod name, each
-/// formatted as `"{type}: {reason}"`.
+/// formatted as `"{type}: {reason}"` or `"{type}: {reason} — {message}"`.
 ///
 /// The list comes back in name order, not time order, so every page is
 /// read (within [`MAX_EVENT_PAGES`] and [`EVENT_BUDGET`]) before the
@@ -252,7 +252,7 @@ fn describe(event: &PodEvent) -> String {
     let Some(message) = event.message.as_deref().map(collapse_and_truncate) else {
         return format!("{event_type}: {reason}");
     };
-    if message.is_empty() {
+    if message.is_empty() || message.eq_ignore_ascii_case(reason) {
         format!("{event_type}: {reason}")
     } else {
         format!("{event_type}: {reason} — {message}")
@@ -267,7 +267,7 @@ fn collapse_and_truncate(raw: &str) -> String {
     let mut truncated = false;
     for word in raw.split_whitespace() {
         if !out.is_empty() {
-            if chars >= EVENT_MESSAGE_LIMIT {
+            if chars + 1 >= EVENT_MESSAGE_LIMIT {
                 truncated = true;
                 break;
             }
@@ -287,6 +287,9 @@ fn collapse_and_truncate(raw: &str) -> String {
         }
     }
     if truncated {
+        while out.ends_with(' ') {
+            out.pop();
+        }
         out.push('…');
     }
     out
@@ -534,5 +537,14 @@ mod tests {
                 .count(),
             EVENT_MESSAGE_LIMIT + 1
         );
+
+        // No trailing space before ellipsis when truncation falls on a word boundary.
+        let boundary = format!("{} extra", "a".repeat(EVENT_MESSAGE_LIMIT - 1));
+        assert!(!collapse_and_truncate(&boundary).ends_with(" …"));
+
+        // Message identical to reason is not duplicated.
+        let mut dup = pod_event("web", "BackOff");
+        dup.message = Some("backoff".to_string());
+        assert_eq!(describe(&dup), "Warning: BackOff");
     }
 }

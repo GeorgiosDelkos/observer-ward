@@ -135,7 +135,7 @@ function render({ direction = null } = {}) {
 }
 
 /** Attributes that, with `data-action`, identify a control across renders. */
-const FOCUS_IDS = ["key", "cluster", "namespace", "tab", "host"];
+const FOCUS_IDS = ["key", "cluster", "namespace", "tab", "host", "pod", "previous"];
 
 /** A selector for the focused control, or null when focus is elsewhere. */
 function focusKey(el) {
@@ -363,7 +363,12 @@ function refreshNow() {
   state.syncing = true;
   document.querySelector(".pulse")?.classList.add("busy");
   updateLive();
-  invoke("refresh_now").catch(report);
+  invoke("refresh_now").catch((err) => {
+    state.syncing = false;
+    document.querySelector(".pulse")?.classList.remove("busy");
+    updateLive();
+    report(err);
+  });
 }
 
 /** Sign in through the cluster's credential plugin; the backend then polls it at once. */
@@ -701,7 +706,9 @@ els.win.addEventListener("dblclick", (e) => {
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "r") {
     e.preventDefault();
-    refreshNow();
+    if (!e.repeat) {
+      refreshNow();
+    }
     return;
   }
   if (e.key !== "Escape") {

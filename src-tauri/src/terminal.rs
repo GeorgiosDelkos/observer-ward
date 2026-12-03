@@ -119,7 +119,7 @@ pub(crate) fn pod_logs_command(
 
     let mode = if previous { "--previous" } else { "-f" };
     let mut cmd = format!(
-        "kubectl logs {mode} --all-containers=true --prefix=true '{pod}' -n '{namespace}' --context '{}'",
+        "kubectl logs {mode} --all-containers=true --prefix=true --ignore-errors=true '{pod}' -n '{namespace}' --context '{}'",
         target.context
     );
     if let Some(kubeconfig) = &target.kubeconfig {
@@ -309,13 +309,13 @@ mod tests {
         let cmd = pod_logs_command(&k8s_target(None), "s3", "web-1", false).expect("command");
         assert_eq!(
             cmd,
-            "kubectl logs -f --all-containers=true --prefix=true 'web-1' -n 's3' --context 'prod-ctx'"
+            "kubectl logs -f --all-containers=true --prefix=true --ignore-errors=true 'web-1' -n 's3' --context 'prod-ctx'"
         );
 
         let prev = pod_logs_command(&k8s_target(None), "s3", "web-1", true).expect("previous");
         assert_eq!(
             prev,
-            "kubectl logs --previous --all-containers=true --prefix=true 'web-1' -n 's3' --context 'prod-ctx'"
+            "kubectl logs --previous --all-containers=true --prefix=true --ignore-errors=true 'web-1' -n 's3' --context 'prod-ctx'"
         );
 
         let target = k8s_target(Some("/etc/kube/prod"));

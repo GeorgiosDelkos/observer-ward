@@ -185,20 +185,26 @@ fn tray_icon_rect(rect: &Rect) -> Option<TrayIconRect> {
     Some(TrayIconRect { x, y, width })
 }
 
-/// Horizontal physical-pixel bounds of the monitor holding the tray icon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Physical-pixel bounds and scale factor of the monitor holding the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct MonitorBounds {
     left: i32,
     right: i32,
+    top: i32,
+    bottom: i32,
+    scale_factor: f64,
 }
 
+/// Logical screen-edge margin (pt) when clamping the popover horizontally.
+const EDGE_MARGIN_LOGICAL: f64 = 8.0;
+
 /// Top-left of a popover centered on a menu-bar icon, clamped horizontally
-/// inside `bounds` when known so a status icon near the right edge of the
-/// menu bar never clips the popover off-screen.
+/// inside `bounds` (with a small inset) so a status icon near the right edge
+/// of the menu bar never clips the popover off-screen.
 ///
 /// The rect is already global physical pixels, so no monitor origin is added.
-/// When `icon.y - popover.height` would be negative or overflow, the top is
-/// pinned to the icon so the popover hangs downward.
+/// When `icon.y - popover.height` would sit above `bounds.top` (or overflow),
+/// the top is pinned to the icon so the popover hangs downward.
 fn popover_origin(
     icon: TrayIconRect,
     popover: PopoverSize,
@@ -210,17 +216,29 @@ fn popover_origin(
         .saturating_sub(popover.width / 2);
     let x = match bounds {
         Some(b) => {
-            let max_x = b.right.saturating_sub(popover.width);
-            if max_x <= b.left {
-                b.left
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "small positive logical margin scaled by display DPI fits easily in i32"
+            )]
+            let margin = (EDGE_MARGIN_LOGICAL * b.scale_factor.max(1.0)).round() as i32;
+            let min_x = b.left.saturating_add(margin);
+            let max_x = b.right.saturating_sub(popover.width).saturating_sub(margin);
+            if max_x <= min_x {
+                let raw_max = b.right.saturating_sub(popover.width);
+                if raw_max <= b.left {
+                    b.left
+                } else {
+                    centered.clamp(b.left, raw_max)
+                }
             } else {
-                centered.clamp(b.left, max_x)
+                centered.clamp(min_x, max_x)
             }
         }
         None => centered,
     };
+    let top_edge = bounds.map_or(0, |b| b.top);
     let y = match icon.y.checked_sub(popover.height) {
-        Some(y) if y >= 0 => y,
+        Some(y) if y >= top_edge => y,
         Some(_) | None => icon.y,
     };
     (x, y)
@@ -230,17 +248,26 @@ fn monitor_bounds_for_icon(window: &WebviewWindow, icon: TrayIconRect) -> Option
     let icon_center_x = icon.x.saturating_add(icon.width / 2);
     let to_bounds = |monitor: &tauri::Monitor| -> Option<MonitorBounds> {
         let left = monitor.position().x;
+        let top = monitor.position().y;
         let width = i32::try_from(monitor.size().width).ok()?;
+        let height = i32::try_from(monitor.size().height).ok()?;
         Some(MonitorBounds {
             left,
             right: left.saturating_add(width),
+            top,
+            bottom: top.saturating_add(height),
+            scale_factor: monitor.scale_factor(),
         })
     };
     if let Ok(monitors) = window.available_monitors() {
+        // Match both X and Y so vertically stacked displays of different widths
+        // resolve to the monitor that actually contains the tray icon.
         for monitor in &monitors {
             if let Some(bounds) = to_bounds(monitor)
                 && icon_center_x >= bounds.left
                 && icon_center_x < bounds.right
+                && icon.y >= bounds.top
+                && icon.y < bounds.bottom
             {
                 return Some(bounds);
             }
@@ -251,6 +278,25 @@ fn monitor_bounds_for_icon(window: &WebviewWindow, icon: TrayIconRect) -> Option
         .ok()
         .flatten()
         .and_then(|m| to_bounds(&m))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "positive popover pixel dimensions rescaled by display DPI remain positive and fit u32"
+)]
+fn scale_popover_for_target(
+    outer: tauri::PhysicalSize<u32>,
+    current_scale: f64,
+    target_scale: f64,
+) -> Option<PopoverSize> {
+    if current_scale <= 0.0 || target_scale <= 0.0 || (current_scale - target_scale).abs() < 1e-6 {
+        return popover_size(outer.width, outer.height);
+    }
+    let ratio = target_scale / current_scale;
+    let w = (f64::from(outer.width) * ratio).round() as u32;
+    let h = (f64::from(outer.height) * ratio).round() as u32;
+    popover_size(w, h)
 }
 
 fn popover_size(outer_width: u32, outer_height: u32) -> Option<PopoverSize> {
@@ -270,11 +316,13 @@ fn place_popover(window: &WebviewWindow, icon: TrayIconRect) {
             return;
         }
     };
-    let Some(popover) = popover_size(outer.width, outer.height) else {
+    let bounds = monitor_bounds_for_icon(window, icon);
+    let current_scale = window.scale_factor().unwrap_or(1.0);
+    let target_scale = bounds.map_or(current_scale, |b| b.scale_factor);
+    let Some(popover) = scale_popover_for_target(outer, current_scale, target_scale) else {
         tracing::warn!("popover size does not fit in a screen coordinate");
         return;
     };
-    let bounds = monitor_bounds_for_icon(window, icon);
     let (x, y) = popover_origin(icon, popover, bounds);
     if let Err(e) = window.set_position(PhysicalPosition::new(x, y)) {
         tracing::warn!("failed to position window: {e}");
@@ -745,16 +793,19 @@ mod tests {
     }
 
     #[test]
-    fn popover_clamps_horizontally_to_monitor_edges() {
+    fn popover_clamps_horizontally_and_respects_monitor_top() {
         let screen = MonitorBounds {
             left: 0,
             right: 2560,
+            top: 0,
+            bottom: 1440,
+            scale_factor: 2.0,
         };
         let popover = PopoverSize {
             width: 800,
             height: 400,
         };
-        // Icon near the right edge of the menu bar: right edge must not overflow 2560.
+        // Icon near the right edge of a 2x Retina menu bar: clamped with 16px (8pt) margin.
         let (x, _) = popover_origin(
             TrayIconRect {
                 x: 2450,
@@ -764,12 +815,15 @@ mod tests {
             popover,
             Some(screen),
         );
-        assert_eq!(x, 2560 - 800);
+        assert_eq!(x, 2560 - 800 - 16);
 
-        // Icon near the left edge of a secondary display with a negative origin.
+        // Icon near the left edge of a 1x secondary display with negative origin.
         let left_display = MonitorBounds {
             left: -1920,
             right: 0,
+            top: 0,
+            bottom: 1080,
+            scale_factor: 1.0,
         };
         let (x, _) = popover_origin(
             TrayIconRect {
@@ -780,7 +834,27 @@ mod tests {
             popover,
             Some(left_display),
         );
-        assert_eq!(x, -1920);
+        assert_eq!(x, -1920 + 8);
+
+        // Lower stacked display (top = 1080): popover hangs down below its menu bar
+        // instead of overflowing upward into the upper display.
+        let lower_display = MonitorBounds {
+            left: 0,
+            right: 1920,
+            top: 1080,
+            bottom: 2160,
+            scale_factor: 1.0,
+        };
+        let (_, y) = popover_origin(
+            TrayIconRect {
+                x: 900,
+                y: 1084,
+                width: 30,
+            },
+            popover,
+            Some(lower_display),
+        );
+        assert_eq!(y, 1084);
 
         // Narrower monitor than popover falls back to the monitor's left edge.
         let (x, _) = popover_origin(
@@ -793,6 +867,9 @@ mod tests {
             Some(MonitorBounds {
                 left: 50,
                 right: 400,
+                top: 0,
+                bottom: 900,
+                scale_factor: 1.0,
             }),
         );
         assert_eq!(x, 50);

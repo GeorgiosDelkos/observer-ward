@@ -255,7 +255,12 @@ function push(series, value) {
 
 function trackRestarts(key, cluster, count, now) {
   const before = state.restarts.get(key);
-  const raisedAt = before && count > before.count ? now : before?.raisedAt ?? 0;
+  let raisedAt = before?.raisedAt ?? 0;
+  if (before && count > before.count) {
+    raisedAt = now;
+  } else if (before && count < before.count) {
+    raisedAt = 0;
+  }
   state.restarts.set(key, { cluster, count, raisedAt });
 }
 

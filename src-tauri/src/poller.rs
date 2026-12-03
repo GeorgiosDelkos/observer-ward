@@ -62,8 +62,8 @@ fn backoff_decision(count: u32, elapsed: Duration) -> BackoffDecision {
     BackoffDecision::Expired
 }
 
-/// Crit always wins over a restart badge so a hot cluster is not
-/// painted as "just a restart" because of a lifetime restartCount.
+/// Crit always wins over a restart badge so a critical outage or hot cluster
+/// is never downgraded to the restart badge.
 fn tray_icon_kind(level: MetricLevel, restarts: bool) -> TrayIconKind {
     match (level, restarts) {
         (MetricLevel::Crit, _) => TrayIconKind::Crit,
@@ -544,6 +544,10 @@ impl RestartTracker {
                                     if pod.restart_count > rec.count {
                                         rec.raised_at = Some(now);
                                         restarted.push((key, pod.restart_count));
+                                    } else if pod.restart_count < rec.count {
+                                        // Pod was recreated cleanly under the same name (e.g.
+                                        // StatefulSet): clear any prior restart badge.
+                                        rec.raised_at = None;
                                     }
                                     rec.count = pod.restart_count;
                                 }
@@ -590,10 +594,10 @@ struct Notifier {
     levels: HashMap<String, [MetricLevel; USAGE_METRICS.len()]>,
     /// Servers currently offline, so an outage notifies once per transition.
     offline_servers: HashSet<ServerName>,
-    /// Unhealthy node labels -> their last reported problem summary.
-    unhealthy_nodes: HashMap<String, String>,
-    /// Failing pod labels -> their last failing status.
-    failing_pods: HashMap<String, PodStatus>,
+    /// Unhealthy nodes keyed by `(cluster, node_name)` -> last problem summary.
+    unhealthy_nodes: HashMap<(ServerName, String), String>,
+    /// Failing pods keyed by `(cluster, "namespace/pod")` -> last failing status.
+    failing_pods: HashMap<(ServerName, String), PodStatus>,
     /// Active alert fingerprints from the last successful Grafana fetch.
     alert_fingerprints: HashSet<String>,
 }
@@ -662,17 +666,14 @@ impl Notifier {
     ) -> Vec<Notice> {
         let mut notices = Vec::new();
         let mut next_offline = HashSet::new();
+        let mut offline_k8s = HashSet::new();
         let mut next_nodes = HashMap::new();
         let mut next_pods = HashMap::new();
-        let mut preserved_ns_prefixes = Vec::new();
+        let mut preserved_ns = Vec::new();
 
         for report in reports {
             match report {
                 ServerReport::Ssh {
-                    name,
-                    health: Health::Offline { error, .. },
-                }
-                | ServerReport::K8s {
                     name,
                     health: Health::Offline { error, .. },
                 } => {
@@ -686,47 +687,29 @@ impl Notifier {
                 }
                 ServerReport::K8s {
                     name,
+                    health: Health::Offline { error, .. },
+                } => {
+                    next_offline.insert(name.clone());
+                    offline_k8s.insert(name.clone());
+                    if !self.offline_servers.contains(name) {
+                        notices.push(Notice {
+                            title: format!("{name} is offline"),
+                            body: error.clone(),
+                        });
+                    }
+                }
+                ServerReport::K8s {
+                    name,
                     health: Health::Online { metrics },
                 } => {
-                    for node in metrics
-                        .capacity
-                        .iter()
-                        .flat_map(|capacity| capacity.nodes.iter())
-                    {
-                        let Some(summary) = node_issue(node) else {
-                            continue;
-                        };
-                        let label = format!("{name} node {}", node.name);
-                        if self.unhealthy_nodes.get(&label) != Some(&summary) {
-                            notices.push(Notice {
-                                title: format!("{label}: {summary}"),
-                                body: format!("Node {} requires attention", node.name),
-                            });
-                        }
-                        next_nodes.insert(label, summary);
-                    }
-                    for ns in &metrics.namespaces {
-                        let Some(pods) = &ns.pods else {
-                            preserved_ns_prefixes.push(format!("{name}/{}/", ns.name));
-                            continue;
-                        };
-                        for pod in pods {
-                            let Some(status) = pod.status.filter(|s| s.is_failing()) else {
-                                continue;
-                            };
-                            let label = format!("{name}/{}/{}", ns.name, pod.name);
-                            if self.failing_pods.get(&label) != Some(&status) {
-                                notices.push(Notice {
-                                    title: format!("{label}: {}", status.as_str()),
-                                    body: pod
-                                        .last_event
-                                        .clone()
-                                        .unwrap_or_else(|| status.as_str().to_string()),
-                                });
-                            }
-                            next_pods.insert(label, status);
-                        }
-                    }
+                    self.collect_cluster_health_notices(
+                        name,
+                        metrics,
+                        &mut next_nodes,
+                        &mut next_pods,
+                        &mut preserved_ns,
+                        &mut notices,
+                    );
                 }
                 ServerReport::Ssh {
                     health: Health::Online { .. },
@@ -735,15 +718,32 @@ impl Notifier {
             }
         }
 
-        for prefix in &preserved_ns_prefixes {
-            for (label, &status) in &self.failing_pods {
-                if label.starts_with(prefix) {
-                    next_pods.insert(label.clone(), status);
-                }
+        // Preserve node/pod failure state across transient cluster outages and
+        // failed pod listings so reconnecting does not replay existing alerts.
+        for ((cluster, node), summary) in &self.unhealthy_nodes {
+            if offline_k8s.contains(cluster) {
+                next_nodes.insert((cluster.clone(), node.clone()), summary.clone());
+            }
+        }
+        for ((cluster, pod_path), &status) in &self.failing_pods {
+            let preserve_ns = preserved_ns
+                .iter()
+                .any(|(c, prefix)| c == cluster && pod_path.starts_with(prefix));
+            if offline_k8s.contains(cluster) || preserve_ns {
+                next_pods.insert((cluster.clone(), pod_path.clone()), status);
             }
         }
 
+        // Suppress repeated "restarted" notices while a pod is already tracked
+        // as failing (e.g. CrashLoopBackOff backoff retries).
+        let failing_labels: HashSet<String> = next_pods
+            .keys()
+            .map(|(cluster, pod_path)| format!("{cluster}/{pod_path}"))
+            .collect();
         for (label, count) in restarted_pods {
+            if failing_labels.contains(label) {
+                continue;
+            }
             notices.push(Notice {
                 title: format!("{label} restarted"),
                 body: if *count == 1 {
@@ -758,6 +758,57 @@ impl Notifier {
         self.unhealthy_nodes = next_nodes;
         self.failing_pods = next_pods;
         notices
+    }
+
+    fn collect_cluster_health_notices(
+        &self,
+        name: &ServerName,
+        metrics: &crate::metrics::ClusterMetrics,
+        next_nodes: &mut HashMap<(ServerName, String), String>,
+        next_pods: &mut HashMap<(ServerName, String), PodStatus>,
+        preserved_ns: &mut Vec<(ServerName, String)>,
+        notices: &mut Vec<Notice>,
+    ) {
+        for node in metrics
+            .capacity
+            .iter()
+            .flat_map(|capacity| capacity.nodes.iter())
+        {
+            let Some(summary) = node_issue(node) else {
+                continue;
+            };
+            let key = (name.clone(), node.name.clone());
+            if self.unhealthy_nodes.get(&key) != Some(&summary) {
+                notices.push(Notice {
+                    title: format!("{name} node {}: {summary}", node.name),
+                    body: format!("Node {} requires attention", node.name),
+                });
+            }
+            next_nodes.insert(key, summary);
+        }
+        for ns in &metrics.namespaces {
+            let Some(pods) = &ns.pods else {
+                preserved_ns.push((name.clone(), format!("{}/", ns.name)));
+                continue;
+            };
+            for pod in pods {
+                let Some(status) = pod.status.filter(|s| s.is_failing()) else {
+                    continue;
+                };
+                let pod_path = format!("{}/{}", ns.name, pod.name);
+                let key = (name.clone(), pod_path);
+                if self.failing_pods.get(&key) != Some(&status) {
+                    notices.push(Notice {
+                        title: format!("{name}/{}/{}: {}", ns.name, pod.name, status.as_str()),
+                        body: pod
+                            .last_event
+                            .clone()
+                            .unwrap_or_else(|| status.as_str().to_string()),
+                    });
+                }
+                next_pods.insert(key, status);
+            }
+        }
     }
 
     /// A notice for every active alert not seen in the last fetch.
@@ -1445,6 +1496,11 @@ mod tests {
         // Still flagged inside the window, cleared once window elapses.
         assert!(tracker.has_recent(t1 + Duration::from_secs(3_599)));
         assert!(!tracker.has_recent(t1 + RECENT_RESTART_WINDOW));
+
+        // Recreated cleanly under the same name (count drops to 0): badge clears immediately.
+        let t2 = t1 + Duration::from_secs(30);
+        assert_eq!(tracker.observe(&at(0), t2), []);
+        assert!(!tracker.has_recent(t2));
     }
 
     #[test]
@@ -1458,16 +1514,40 @@ mod tests {
 
         let mut crashing = pod("api-1", 2, None);
         crashing.status = Some(PodStatus::CrashLoopBackOff);
-        let bad = [cluster("prod", Usage::default(), Some(vec![crashing]))];
-        let pod_notices = notifier.health_notices(&bad, &[("prod/default/api-1".to_string(), 2)]);
+        let healthy_restarted = pod("worker-0", 1, None);
+        let bad = [cluster(
+            "prod",
+            Usage::default(),
+            Some(vec![crashing, healthy_restarted]),
+        )];
+        // CrashLoopBackOff suppresses redundant "restarted" spam for the same pod,
+        // while a running pod that restarted still notifies.
+        let pod_notices = notifier.health_notices(
+            &bad,
+            &[
+                ("prod/default/api-1".to_string(), 2),
+                ("prod/default/worker-0".to_string(), 1),
+            ],
+        );
         let titles: Vec<&str> = pod_notices.iter().map(|n| n.title.as_str()).collect();
         assert_eq!(
             titles,
             [
                 "prod/default/api-1: CrashLoopBackOff",
-                "prod/default/api-1 restarted"
+                "prod/default/worker-0 restarted"
             ]
         );
+        assert_eq!(notifier.health_notices(&bad, &[]), []);
+
+        // A transient offline cluster blip must not replay existing failing pods on reconnect.
+        let k8s_down = [ServerReport::K8s {
+            name: "prod".into(),
+            health: Health::Offline {
+                error: "timeout".to_string(),
+                needs_login: false,
+            },
+        }];
+        let _ = notifier.health_notices(&k8s_down, &[]);
         assert_eq!(notifier.health_notices(&bad, &[]), []);
     }
 

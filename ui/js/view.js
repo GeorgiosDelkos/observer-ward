@@ -18,7 +18,6 @@ import {
   rate,
 } from "./format.js";
 import {
-  FAILED_STATUSES,
   clusterLevel,
   clusters,
   errorOf,
@@ -657,7 +656,7 @@ function podDetail(nav, pod) {
   ].join("");
   const event = pod.last_event ? `<div class="event">● ${escapeHtml(pod.last_event)}</div>` : "";
   const ids = `data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}"`;
-  const hasPrevious = pod.restart_count > 0 || FAILED_STATUSES.has(pod.status);
+  const hasPrevious = pod.restart_count > 0 || pod.status === "CrashLoopBackOff";
   const prevBtn = hasPrevious
     ? `<button class="pill" data-action="logs" ${ids} data-pod="${escapeHtml(pod.name)}" data-previous="true">Prev logs</button>`
     : "";

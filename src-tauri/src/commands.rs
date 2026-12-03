@@ -15,7 +15,8 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Notify;
 
 use crate::config::{
-    self, AppConfig, ConfigError, ConfigStore, K8sTarget, ServerConfig, Settings, WorkloadRef,
+    self, AppConfig, ConfigError, ConfigStore, GrafanaConfig, K8sTarget, ServerConfig, Settings,
+    WorkloadRef,
 };
 use crate::error::error_chain;
 use crate::grafana::{self, GrafanaError, TokenEpoch};
@@ -114,6 +115,37 @@ pub(crate) async fn save_settings(
         .await?;
     wake.0.notify_one();
     Ok(next)
+}
+
+/// Set or clear the user-facing `display_name` of server `name`, persisted in
+/// `config.json` so notifications, attention rows, and cards stay in sync.
+#[tauri::command]
+pub(crate) async fn rename_server(
+    store: State<'_, Arc<ConfigStore>>,
+    name: String,
+    display_name: Option<String>,
+) -> CommandResult<AppConfig> {
+    store
+        .update(|config| {
+            let server = config
+                .servers
+                .iter_mut()
+                .find(|s| s.name().as_str() == name)
+                .ok_or_else(|| CommandError::UnknownServer(name.clone()))?;
+            server.set_display_name(display_name);
+            Ok(())
+        })
+        .await
+}
+
+/// Probe a Grafana connection from Settings before saving and return the
+/// number of currently active alerts.
+#[tauri::command]
+pub(crate) async fn test_grafana_connection(
+    grafana: GrafanaConfig,
+    token: Option<String>,
+) -> CommandResult<usize> {
+    Ok(grafana::test_connection(&grafana, token).await?)
 }
 
 /// Add a server; see [`AppConfig::add_server`] for a context that is
@@ -469,7 +501,7 @@ pub(crate) async fn open_ssh_terminal(
         Some(ServerConfig::K8s(_)) => return Err(wrong_kind(name, "an SSH")),
         None => return Err(CommandError::UnknownServer(name)),
     };
-    terminal::run_in_terminal(&terminal::ssh_command(target)?)?;
+    terminal::run_in_terminal(config.terminal, &terminal::ssh_command(target)?)?;
     Ok(())
 }
 
@@ -497,7 +529,7 @@ pub(crate) async fn open_pod_logs(
         return Err(unknown_namespace(server, &namespace));
     }
     let cmd = terminal::pod_logs_command(target, &namespace, &pod, previous.unwrap_or(false))?;
-    terminal::run_in_terminal(&cmd)?;
+    terminal::run_in_terminal(config.terminal, &cmd)?;
     Ok(())
 }
 
@@ -710,6 +742,7 @@ mod tests {
             prometheus: None,
             auto_discover: None,
             name: name.into(),
+            display_name: None,
             kubeconfig: None,
             context: context.to_string(),
             namespaces: namespaces
@@ -725,6 +758,7 @@ mod tests {
     fn bastion() -> ServerConfig {
         ServerConfig::Ssh(SshTarget {
             name: "bastion".into(),
+            display_name: None,
             host: "10.0.1.50".to_string(),
             port: 22,
             user: "admin".to_string(),
@@ -786,6 +820,7 @@ mod tests {
                 prometheus: None,
                 auto_discover: Some(true),
                 name: "bao".into(),
+                display_name: None,
                 kubeconfig: None,
                 context: "bao".to_string(),
                 namespaces: Vec::new(),
@@ -857,6 +892,7 @@ mod tests {
     async fn new_ssh_server_is_not_validated_up_front() {
         let server = ServerConfig::Ssh(SshTarget {
             name: "bastion".into(),
+            display_name: None,
             host: "10.0.1.50".to_string(),
             port: 22,
             user: "admin".to_string(),

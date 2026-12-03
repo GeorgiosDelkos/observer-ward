@@ -4,6 +4,7 @@ import { beforeEach, test } from "node:test";
 import {
   attention,
   clusterLevel,
+  displayName,
   hasResources,
   ingestMetrics,
   isAutoDiscover,
@@ -307,4 +308,18 @@ test("zero configmaps do not show an empty resources tab, and explicit auto_disc
   ingestMetrics({ servers: [report] });
   assert.equal(isAutoDiscover("prod"), false);
   assert.deepEqual(metricsOf("prod").namespaces.map((n) => n.name), ["default"]);
+});
+
+test("config display_name flows into displayName and attention items", () => {
+  setConfig({
+    warn_threshold: 70,
+    crit_threshold: 90,
+    servers: [
+      { type: "ssh", name: "bastion", display_name: "Prod Bastion", host: "h", port: 22, user: "u" },
+    ],
+    grafana: null,
+  });
+  assert.equal(displayName("bastion"), "Prod Bastion");
+  ingestMetrics({ servers: [{ kind: "ssh", name: "bastion", status: "offline", error: "timeout" }] });
+  assert.equal(attention()[0].title, "Prod Bastion is offline");
 });

@@ -20,6 +20,7 @@ import {
 import {
   clusterLevel,
   clusters,
+  displayName,
   errorOf,
   hasCapacity,
   hasResources,
@@ -60,35 +61,6 @@ const ICONS = {
 };
 
 // ── Shared pieces ───────────────────────────────
-
-const ALIAS_KEY = "ow-aliases";
-
-function aliases() {
-  try {
-    return JSON.parse(localStorage.getItem(ALIAS_KEY) ?? "{}");
-  } catch {
-    return {};
-  }
-}
-
-/** A server's display name: its alias when one is set. */
-export function displayName(name) {
-  return aliases()[name] || name;
-}
-
-export function saveAlias(name, alias) {
-  const all = aliases();
-  if (alias && alias !== name) {
-    all[name] = alias;
-  } else {
-    delete all[name];
-  }
-  try {
-    localStorage.setItem(ALIAS_KEY, JSON.stringify(all));
-  } catch {
-    // Storage refused: the alias lasts for this session's render only.
-  }
-}
 
 const dot = (lvl) => `<span class="dot ${lvl}"></span>`;
 

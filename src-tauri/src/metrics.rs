@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::config::{K8sTarget, ServerName, WorkloadRef};
+use crate::config::{K8sTarget, ServerName, Thresholds, WorkloadRef};
 
 /// Event payload sent to the frontend as `metrics-update`.
 #[derive(Debug, Clone, Serialize)]
@@ -579,19 +579,26 @@ impl MetricLevel {
     }
 }
 
-/// Thresholds shared with the frontend bars: green < 60, amber < 85.
+/// Classify a percentage against configurable `thresholds` (default: 60 / 85).
 #[must_use]
-pub(crate) fn classify_level(percent: f64) -> MetricLevel {
-    if percent >= 85.0 {
+pub(crate) fn classify_level_with(percent: f64, thresholds: Thresholds) -> MetricLevel {
+    if percent >= thresholds.crit {
         MetricLevel::Crit
-    } else if percent >= 60.0 {
+    } else if percent >= thresholds.warn {
         MetricLevel::Warn
     } else {
         MetricLevel::Ok
     }
 }
 
-/// The metric names, in the order of [`Usage::levels`].
+/// Thresholds shared with the frontend bars: default green < 60, amber < 85.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn classify_level(percent: f64) -> MetricLevel {
+    classify_level_with(percent, Thresholds::default())
+}
+
+/// The metric names, in the order of [`Usage::levels_with`].
 pub(crate) const USAGE_METRICS: [&str; 3] = ["CPU", "MEM", "DISK"];
 
 impl Usage {
@@ -601,8 +608,15 @@ impl Usage {
     }
 
     #[must_use]
+    pub(crate) fn levels_with(&self, thresholds: Thresholds) -> [MetricLevel; USAGE_METRICS.len()] {
+        self.percents()
+            .map(|value| classify_level_with(value, thresholds))
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub(crate) fn levels(&self) -> [MetricLevel; USAGE_METRICS.len()] {
-        self.percents().map(classify_level)
+        self.levels_with(Thresholds::default())
     }
 }
 
@@ -656,25 +670,28 @@ pub(crate) fn online_usage(reports: &[ServerReport]) -> impl Iterator<Item = (St
     })
 }
 
-fn max_usage_level(worst: MetricLevel, usage: Usage) -> MetricLevel {
-    usage.levels().into_iter().fold(worst, Ord::max)
+fn max_usage_level(worst: MetricLevel, usage: Usage, thresholds: Thresholds) -> MetricLevel {
+    usage
+        .levels_with(thresholds)
+        .into_iter()
+        .fold(worst, Ord::max)
 }
 
 #[must_use]
-pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
+pub(crate) fn worst_level_with(reports: &[ServerReport], thresholds: Thresholds) -> MetricLevel {
     let mut worst = MetricLevel::Ok;
     for report in reports {
         match report {
             ServerReport::Ssh {
                 health: Health::Online { metrics },
                 ..
-            } => worst = max_usage_level(worst, metrics.usage),
+            } => worst = max_usage_level(worst, metrics.usage, thresholds),
             ServerReport::K8s {
                 health: Health::Online { metrics },
                 ..
             } => {
                 if let Some(capacity) = &metrics.capacity {
-                    worst = max_usage_level(worst, capacity.usage.usage);
+                    worst = max_usage_level(worst, capacity.usage.usage, thresholds);
                     for node in &capacity.nodes {
                         if !node.ready || !node.problems.is_empty() {
                             return MetricLevel::Crit;
@@ -682,7 +699,7 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
                         if capacity.nodes.len() > 1
                             && let Some(usage) = node.usage
                         {
-                            worst = max_usage_level(worst, usage.usage);
+                            worst = max_usage_level(worst, usage.usage, thresholds);
                         }
                     }
                 }
@@ -696,7 +713,7 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
                         }
                     }
                     if let Some(usage) = pod.usage {
-                        worst = max_usage_level(worst, usage.usage);
+                        worst = max_usage_level(worst, usage.usage, thresholds);
                     }
                 }
                 for namespace in &metrics.namespaces {
@@ -736,6 +753,12 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
         }
     }
     worst
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
+    worst_level_with(reports, Thresholds::default())
 }
 
 /// Severity of a Grafana alert, derived from the conventional
@@ -999,6 +1022,7 @@ pub(crate) mod tests {
             prometheus: None,
             auto_discover: None,
             name: "prod".into(),
+            display_name: None,
             kubeconfig: None,
             context: "ctx".to_string(),
             namespaces: vec![

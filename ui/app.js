@@ -5,6 +5,7 @@ import { escapeHtml, percentText } from "./js/format.js";
 import { mountAdd, mountSettings } from "./js/forms.js";
 import {
   attention,
+  displayName,
   errorOf,
   hasCapacity,
   hiddenOf,
@@ -20,12 +21,10 @@ import {
   bottom,
   clusterPage,
   clusterTop,
-  displayName,
   homePage,
   homeTop,
   namespacePage,
   namespaceTop,
-  saveAlias,
   subTop,
   updateLive,
 } from "./js/view.js";
@@ -676,16 +675,25 @@ els.win.addEventListener("dblclick", (e) => {
   input.focus();
   input.select();
   let done = false;
-  const finish = (save) => {
+  const finish = async (save) => {
     if (done) {
       return;
     }
     done = true;
-    if (save) {
-      saveAlias(name, input.value.trim());
-    }
+    const nextLabel = input.value.trim();
     // Gone first: render() leaves the page alone while a rename is open.
     input.remove();
+    if (save) {
+      try {
+        const config = await invoke("rename_server", {
+          name,
+          displayName: nextLabel || null,
+        });
+        setConfig(config);
+      } catch (err) {
+        report(err);
+      }
+    }
     render();
   };
   input.addEventListener("blur", () => finish(true));

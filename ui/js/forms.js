@@ -436,6 +436,67 @@ export function mountSettings(root, { onSaved, onResize }) {
   const formEl = root.querySelector("form");
   const $ = (id) => formEl.querySelector(`#${id}`);
   const error = $("s-error");
+  const grafanaStatus = $("s-grafana-status");
+  let tokenStored = false;
+
+  function setStatus(text, isError = false) {
+    grafanaStatus.textContent = text;
+    grafanaStatus.className = isError ? "form-error inline" : "hint inline";
+    grafanaStatus.hidden = !text;
+    onResize();
+  }
+
+  function syncTokenControls() {
+    $("s-token").placeholder = tokenStored ? "Stored · leave blank to keep" : "Service account token";
+    $("s-clear-token").hidden = !tokenStored;
+    onResize();
+  }
+
+  formEl.addEventListener("click", async (e) => {
+    const testBtn = e.target.closest("#s-test-grafana");
+    if (testBtn) {
+      const url = $("s-url").value.trim();
+      if (!url) {
+        setStatus("Enter a Grafana URL first.", true);
+        return;
+      }
+      testBtn.disabled = true;
+      setStatus("Testing connection…");
+      try {
+        const count = await invoke("test_grafana_connection", {
+          grafana: {
+            name: GRAFANA_CONN_NAME,
+            url,
+            verify_tls: $("s-tls").checked,
+            enabled: true,
+          },
+          token: $("s-token").value.trim() || null,
+        });
+        setStatus(`Connected · ${count} active ${count === 1 ? "alert" : "alerts"}`);
+      } catch (err) {
+        setStatus(String(err), true);
+      } finally {
+        testBtn.disabled = false;
+      }
+      return;
+    }
+
+    const clearBtn = e.target.closest("#s-clear-token");
+    if (clearBtn) {
+      clearBtn.disabled = true;
+      try {
+        await invoke("delete_grafana_token", { name: GRAFANA_CONN_NAME });
+        tokenStored = false;
+        $("s-token").value = "";
+        syncTokenControls();
+        setStatus("Stored token removed.");
+      } catch (err) {
+        setStatus(String(err), true);
+      } finally {
+        clearBtn.disabled = false;
+      }
+    }
+  });
 
   // Bound before the slow loads below, so Enter never submits natively.
   formEl.addEventListener("submit", async (e) => {
@@ -443,10 +504,25 @@ export function mountSettings(root, { onSaved, onResize }) {
     error.hidden = true;
     const fg = Number.parseInt($("s-fg").value, 10);
     const bg = Number.parseInt($("s-bg").value, 10);
-    $("s-fg").classList.toggle("invalid", !(fg >= 5 && fg <= 120));
-    $("s-bg").classList.toggle("invalid", !(bg >= 30 && bg <= 600));
-    if (!(fg >= 5 && fg <= 120) || !(bg >= 30 && bg <= 600)) {
+    const warn = Number.parseInt($("s-warn").value, 10);
+    const crit = Number.parseInt($("s-crit").value, 10);
+    const fgOk = fg >= 5 && fg <= 120;
+    const bgOk = bg >= 30 && bg <= 600;
+    const warnOk = warn >= 1 && warn <= 98;
+    const critOk = crit >= 2 && crit <= 99;
+    const orderOk = warn < crit;
+    $("s-fg").classList.toggle("invalid", !fgOk);
+    $("s-bg").classList.toggle("invalid", !bgOk);
+    $("s-warn").classList.toggle("invalid", !warnOk || !orderOk);
+    $("s-crit").classList.toggle("invalid", !critOk || !orderOk);
+    if (!fgOk || !bgOk) {
       error.textContent = "Open refreshes every 5–120 s; hidden every 30–600 s.";
+      error.hidden = false;
+      onResize();
+      return;
+    }
+    if (!warnOk || !critOk || !orderOk) {
+      error.textContent = "Warn threshold (1–98%) must be lower than critical (2–99%).";
       error.hidden = false;
       onResize();
       return;
@@ -455,6 +531,9 @@ export function mountSettings(root, { onSaved, onResize }) {
     const settings = {
       foreground_poll_secs: fg,
       background_poll_secs: bg,
+      warn_threshold: warn,
+      crit_threshold: crit,
+      terminal: $("s-terminal").value || "terminal",
       notifications_enabled: $("s-notify").checked,
       grafana: url
         ? { name: GRAFANA_CONN_NAME, url, verify_tls: $("s-tls").checked, enabled: $("s-grafana").checked }
@@ -464,10 +543,16 @@ export function mountSettings(root, { onSaved, onResize }) {
       // The token first: if the Keychain refuses it, nothing is saved,
       // rather than a URL that then polls without a token.
       const token = $("s-token").value.trim();
-      if (token) {
+      if (url && token) {
         await invoke("set_grafana_token", { name: GRAFANA_CONN_NAME, token });
       }
       const config = await invoke("save_settings", { settings });
+      if (!url && tokenStored) {
+        // Clearing Grafana removes any orphaned Keychain token too.
+        await invoke("delete_grafana_token", { name: GRAFANA_CONN_NAME }).catch((err) => {
+          console.warn("delete_grafana_token failed:", err);
+        });
+      }
       await invoke($("s-login").checked ? "plugin:autostart|enable" : "plugin:autostart|disable");
       onSaved(config);
     } catch (err) {
@@ -477,26 +562,30 @@ export function mountSettings(root, { onSaved, onResize }) {
     }
   });
 
-  loadSettings($, error).then(() => {
+  loadSettings($, error).then((hasToken) => {
+    tokenStored = hasToken;
     if (formEl.isConnected) {
-      onResize();
+      syncTokenControls();
     }
   });
 }
 
 /** Fill the settings form from the config, the Keychain and autostart. */
 async function loadSettings($, error) {
+  let hasToken = false;
   try {
     const config = await invoke("get_config");
     $("s-fg").value = config.foreground_poll_secs ?? 10;
     $("s-bg").value = config.background_poll_secs ?? 300;
+    $("s-warn").value = config.warn_threshold ?? 60;
+    $("s-crit").value = config.crit_threshold ?? 85;
+    $("s-terminal").value = config.terminal ?? "terminal";
     $("s-notify").checked = config.notifications_enabled ?? false;
     const grafana = config.grafana ?? null;
     $("s-grafana").checked = Boolean(grafana?.enabled);
     $("s-url").value = grafana?.url ?? "";
     $("s-tls").checked = grafana ? grafana.verify_tls !== false : true;
-    const hasToken = await invoke("has_grafana_token", { name: GRAFANA_CONN_NAME });
-    $("s-token").placeholder = hasToken ? "Stored · leave blank to keep" : "Service account token";
+    hasToken = await invoke("has_grafana_token", { name: GRAFANA_CONN_NAME });
   } catch (err) {
     error.textContent = `Could not load settings: ${err}`;
     error.hidden = false;
@@ -506,6 +595,7 @@ async function loadSettings($, error) {
   } catch (err) {
     console.warn("autostart status unavailable:", err);
   }
+  return hasToken;
 }
 
 function settingsHtml() {
@@ -517,10 +607,24 @@ function settingsHtml() {
       <label class="srow" for="s-fg"><span>While open</span><span class="unit"><input id="s-fg" type="number" min="5" max="120"> s</span></label>
       <label class="srow" for="s-bg"><span>While hidden</span><span class="unit"><input id="s-bg" type="number" min="30" max="600"> s</span></label>
     </div>
+    <div class="sec"><span class="label">Thresholds</span></div>
+    <div class="card rows">
+      <label class="srow" for="s-warn"><span>Warning</span><span class="unit"><input id="s-warn" type="number" min="1" max="98"> %</span></label>
+      <label class="srow" for="s-crit"><span>Critical</span><span class="unit"><input id="s-crit" type="number" min="2" max="99"> %</span></label>
+    </div>
     <div class="sec"><span class="label">General</span></div>
     <div class="card rows">
       <div class="srow"><label for="s-login">Open at login</label>${toggle("s-login")}</div>
       <div class="srow"><label for="s-notify">Notify at thresholds</label>${toggle("s-notify")}</div>
+      <label class="srow" for="s-terminal"><span>Terminal app</span>
+        <select id="s-terminal" class="select">
+          <option value="terminal">Terminal.app</option>
+          <option value="iterm2">iTerm2</option>
+          <option value="warp">Warp</option>
+          <option value="ghostty">Ghostty</option>
+          <option value="wezterm">WezTerm</option>
+        </select>
+      </label>
     </div>
     <div class="sec"><span class="label">Grafana alerts</span></div>
     <div class="card rows">
@@ -528,6 +632,11 @@ function settingsHtml() {
       <div class="field"><label for="s-url">URL</label><input id="s-url" type="text" placeholder="https://grafana.internal" spellcheck="false"></div>
       <div class="field"><label for="s-token">API token</label><input id="s-token" type="password" autocomplete="off"></div>
       <div class="srow"><label for="s-tls">Verify TLS certificate</label>${toggle("s-tls")}</div>
+      <div class="srow srow-actions">
+        <button type="button" class="pill" id="s-test-grafana">Test connection</button>
+        <button type="button" class="pill danger" id="s-clear-token" hidden>Clear token</button>
+      </div>
+      <p class="hint inline" id="s-grafana-status" hidden></p>
     </div>
     <p class="form-error" id="s-error" role="alert" hidden></p>
     <button type="submit" class="pill primary wide">Save</button>

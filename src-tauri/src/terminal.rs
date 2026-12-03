@@ -1,4 +1,4 @@
-//! Launch kubectl/ssh in Warp or Terminal.app.
+//! Launch kubectl/ssh in the configured macOS terminal app.
 //!
 //! Commands are built only from saved server config plus a pod name, and
 //! every interpolated value is checked by [`validate_shell_safe`] before
@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::config::{K8sTarget, SshTarget, expand_tilde};
+use crate::config::{K8sTarget, SshTarget, TerminalApp, expand_tilde};
 
-/// How long the temp script handed to Warp is kept before deletion. Warp
-/// reads it on launch, which can take a while when it is not running yet.
-const WARP_SCRIPT_TTL: Duration = Duration::from_mins(1);
+/// How long a temp script handed to a script-launched terminal (Warp, Ghostty,
+/// `WezTerm`) is kept before deletion. Cold-starting a terminal can take a moment.
+const TEMP_SCRIPT_TTL: Duration = Duration::from_mins(1);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TerminalError {
@@ -132,11 +132,13 @@ pub(crate) fn pod_logs_command(
     Ok(cmd)
 }
 
-pub(crate) fn run_in_terminal(cmd: &str) -> Result<(), TerminalError> {
-    if Path::new("/Applications/Warp.app").exists() {
-        run_in_warp(cmd)
-    } else {
-        run_in_terminal_app(cmd)
+pub(crate) fn run_in_terminal(app: TerminalApp, cmd: &str) -> Result<(), TerminalError> {
+    match app {
+        TerminalApp::Terminal => run_in_terminal_app(cmd),
+        TerminalApp::ITerm2 => run_in_iterm2(cmd),
+        TerminalApp::Warp => run_script_in_app("Warp", &[], cmd),
+        TerminalApp::Ghostty => run_script_in_app("Ghostty", &["--args", "-e"], cmd),
+        TerminalApp::WezTerm => run_script_in_app("WezTerm", &["--args", "start", "--"], cmd),
     }
 }
 
@@ -145,7 +147,11 @@ pub(crate) fn run_in_terminal(cmd: &str) -> Result<(), TerminalError> {
 /// failing when two terminal launches land in the same millisecond.
 static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
+fn run_script_in_app(
+    app_name: &'static str,
+    extra_args: &[&str],
+    cmd: &str,
+) -> Result<(), TerminalError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -177,17 +183,19 @@ fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
         })?;
     drop(file);
 
-    std::process::Command::new("open")
-        .args(["-a", "Warp"])
-        .arg(&tmp)
-        .spawn()
-        .map_err(|source| TerminalError::Io {
-            action: "open Warp",
-            source,
-        })?;
+    let mut open = std::process::Command::new("open");
+    open.args(["-a", app_name]);
+    if !extra_args.is_empty() {
+        open.args(extra_args);
+    }
+    open.arg(&tmp);
+    open.spawn().map_err(|source| TerminalError::Io {
+        action: "open terminal app",
+        source,
+    })?;
 
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(WARP_SCRIPT_TTL).await;
+        tokio::time::sleep(TEMP_SCRIPT_TTL).await;
         if let Err(e) = tokio::task::spawn_blocking(move || {
             if let Err(err) = std::fs::remove_file(&tmp) {
                 tracing::debug!("failed to remove temp script {}: {err}", tmp.display());
@@ -198,6 +206,25 @@ fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
             tracing::debug!("temp script cleanup task failed: {e}");
         }
     });
+    Ok(())
+}
+
+fn run_in_iterm2(cmd: &str) -> Result<(), TerminalError> {
+    let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "tell application \"iTerm\"\n\
+         activate\n\
+         create window with default profile command \"{escaped}\"\n\
+         end tell"
+    );
+    std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .spawn()
+        .map_err(|source| TerminalError::Io {
+            action: "open iTerm2",
+            source,
+        })?;
     Ok(())
 }
 
@@ -233,6 +260,7 @@ mod tests {
     fn ssh_target(host: &str, user: &str) -> SshTarget {
         SshTarget {
             name: "box".into(),
+            display_name: None,
             host: host.to_string(),
             port: 2222,
             user: user.to_string(),
@@ -245,6 +273,7 @@ mod tests {
             prometheus: None,
             auto_discover: None,
             name: "prod".into(),
+            display_name: None,
             kubeconfig: kubeconfig.map(PathBuf::from),
             context: "prod-ctx".to_string(),
             namespaces: Vec::new(),

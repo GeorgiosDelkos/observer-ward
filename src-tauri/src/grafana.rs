@@ -373,6 +373,36 @@ pub(crate) fn validate_url(base: &str) -> Result<(), GrafanaError> {
     alerts_url(base).map(drop)
 }
 
+/// Probe a Grafana connection from the settings form and return how many
+/// active alerts it currently reports. Uses `token_override` when non-empty,
+/// otherwise reads the stored Keychain token for `config.name`.
+///
+/// # Errors
+///
+/// [`GrafanaError`] if URL validation, Keychain lookup, HTTP fetch, or
+/// response parsing fails.
+pub(crate) async fn test_connection(
+    config: &GrafanaConfig,
+    token_override: Option<String>,
+) -> Result<usize, GrafanaError> {
+    let token = if let Some(t) = token_override.filter(|t| !t.trim().is_empty()) {
+        t
+    } else {
+        let name = config.name.clone();
+        tokio::task::spawn_blocking(move || read_token(&name))
+            .await
+            .map_err(GrafanaError::KeychainTask)??
+    };
+    let backend = GrafanaBackend::new(config, token)?;
+    let alerts = tokio::time::timeout(POLL_TIMEOUT, backend.fetch_alerts())
+        .await
+        .map_err(|_| GrafanaError::Timeout)??;
+    Ok(alerts
+        .iter()
+        .filter(|a| a.state == AlertState::Active)
+        .count())
+}
+
 // -- Poll-loop source ------------------------------------------------------
 
 /// Reads a token from the keychain. A plain function so tests can count

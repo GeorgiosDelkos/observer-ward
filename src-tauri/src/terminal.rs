@@ -83,15 +83,23 @@ fn validate_pod_name(pod: &str) -> Result<(), TerminalError> {
 /// `ssh` invocation for a saved SSH server.
 pub(crate) fn ssh_command(target: &SshTarget) -> Result<String, TerminalError> {
     let host = crate::ssh::ssh_cli_host(&target.host);
-    let key_path = expand_tilde(&target.key_path);
     validate_shell_safe(&host, "host")?;
     validate_shell_safe(&target.user, "user")?;
-    let key_path = safe_path(&key_path, "key_path")?;
 
-    Ok(format!(
-        "ssh -p {} -i '{key_path}' '{}'@'{host}'",
-        target.port, target.user
-    ))
+    let mut cmd = format!("ssh -p {}", target.port);
+    if let Some(key_path) = &target.key_path {
+        let key_path = expand_tilde(key_path);
+        let key_path = safe_path(&key_path, "key_path")?;
+        cmd.push_str(" -i '");
+        cmd.push_str(key_path);
+        cmd.push('\'');
+    }
+    cmd.push_str(" '");
+    cmd.push_str(&target.user);
+    cmd.push_str("'@'");
+    cmd.push_str(&host);
+    cmd.push('\'');
+    Ok(cmd)
 }
 
 /// `kubectl logs -f` invocation for `pod` in `namespace` of a saved cluster.
@@ -222,7 +230,7 @@ mod tests {
             host: host.to_string(),
             port: 2222,
             user: user.to_string(),
-            key_path: PathBuf::from("/home/me/.ssh/id_ed25519"),
+            key_path: Some(PathBuf::from("/home/me/.ssh/id_ed25519")),
         }
     }
 
@@ -274,6 +282,13 @@ mod tests {
         assert_eq!(
             cmd,
             "ssh -p 2222 -i '/home/me/.ssh/id_ed25519' 'deploy'@'[2001:db8::1]'"
+        );
+
+        let mut agent_only = ssh_target("10.0.0.5", "deploy");
+        agent_only.key_path = None;
+        assert_eq!(
+            ssh_command(&agent_only).expect("agent command"),
+            "ssh -p 2222 'deploy'@'10.0.0.5'"
         );
     }
 

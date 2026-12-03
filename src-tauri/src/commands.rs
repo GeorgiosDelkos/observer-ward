@@ -714,7 +714,7 @@ mod tests {
             host: "10.0.1.50".to_string(),
             port: 22,
             user: "admin".to_string(),
-            key_path: PathBuf::from("/k"),
+            key_path: Some(PathBuf::from("/k")),
         })
     }
 
@@ -846,7 +846,7 @@ mod tests {
             host: "10.0.1.50".to_string(),
             port: 22,
             user: "admin".to_string(),
-            key_path: PathBuf::from("/does/not/exist"),
+            key_path: Some(PathBuf::from("/does/not/exist")),
         });
 
         validate_new_server(&server)

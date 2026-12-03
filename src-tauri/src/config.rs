@@ -568,7 +568,7 @@ pub(crate) struct WorkloadRef {
     pub(crate) name: String,
 }
 
-/// An SSH host reached with key authentication.
+/// An SSH host reached with key or `ssh-agent` authentication.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SshTarget {
     pub(crate) name: ServerName,
@@ -576,8 +576,25 @@ pub(crate) struct SshTarget {
     #[serde(default = "default_ssh_port")]
     pub(crate) port: u16,
     pub(crate) user: String,
-    /// Private key file. May start with `~/`.
-    pub(crate) key_path: PathBuf,
+    /// Private key file. May start with `~/`. When omitted or blank,
+    /// authentication uses `ssh-agent` (`$SSH_AUTH_SOCK`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_path"
+    )]
+    pub(crate) key_path: Option<PathBuf>,
+}
+
+fn deserialize_optional_path<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from))
 }
 
 fn default_ssh_port() -> u16 {
@@ -887,7 +904,7 @@ mod tests {
             host: "10.0.0.5".to_string(),
             port: 22,
             user: "deploy".to_string(),
-            key_path: PathBuf::from("/home/user/.ssh/id_ed25519"),
+            key_path: Some(PathBuf::from("/home/user/.ssh/id_ed25519")),
         })
     }
 
@@ -1610,5 +1627,27 @@ mod tests {
             })
             .expect("existing cluster");
         assert_eq!(existing.auto_discover, Some(true));
+    }
+
+    #[test]
+    fn ssh_key_path_is_optional_and_blank_reads_as_none() {
+        for raw in [
+            r#"{"type":"ssh","name":"a","host":"h","user":"u"}"#,
+            r#"{"type":"ssh","name":"a","host":"h","user":"u","key_path":null}"#,
+            r#"{"type":"ssh","name":"a","host":"h","user":"u","key_path":"   "}"#,
+        ] {
+            let parsed: ServerConfig = serde_json::from_str(raw).expect(raw);
+            match parsed {
+                ServerConfig::Ssh(target) => {
+                    assert_eq!(target.key_path, None, "{raw}");
+                    let out = serde_json::to_value(&target).expect("serialize");
+                    assert!(
+                        out.get("key_path").is_none(),
+                        "unset key_path omitted from JSON"
+                    );
+                }
+                ServerConfig::K8s(_) => panic!("expected ssh"),
+            }
+        }
     }
 }

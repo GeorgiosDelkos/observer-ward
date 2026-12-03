@@ -43,7 +43,7 @@ Colour only ever means state: green below 60%, amber from 60%, red from 85%.
 ## Features
 
 - **Kubernetes:** one entry per cluster, watching any number of namespaces. Cluster totals and requested capacity, per-node health (ready, cordoned, memory, disk and PID pressure) and usage, and per-pod metrics grouped by workload (restarts, age, PVC usage, latest event).
-- **SSH hosts:** CPU, memory, disk and network over key-based SSH.
+- **SSH hosts:** CPU, memory, disk and network over key-based or `ssh-agent` SSH.
 - **Grafana alerts:** firing alerts in the attention list, with native notifications. The API token stays in the macOS Keychain.
 - **Notifications:** optional native notifications when a cluster, node, pod or host crosses a threshold.
 - **Hide noise:** hide a workload (Deployment, StatefulSet, DaemonSet, CronJob, Argo Rollout) so its pods leave the list, the tray icon and notifications. It stays hidden across restarts and rollouts.
@@ -100,10 +100,10 @@ CronJob pods are matched to their CronJob through one list of the namespace's Jo
 ### Add an SSH host
 
 1. Click **+** and choose **SSH host**.
-2. Fill in **Name**, **Host**, **Port**, **User** and **Private key** (for example `~/.ssh/id_ed25519`).
+2. Fill in **Name**, **Host**, **Port**, **User** and optionally **Private key** (for example `~/.ssh/id_ed25519`; leave blank or use a passphrase-protected key to authenticate via `ssh-agent`).
 3. Click **Add**.
 
-Password authentication is not supported. The remote host must provide `top`, `free`, `df` and `/proc/net/dev`.
+Password authentication is not supported. The remote Linux host must provide `/proc/stat`, `/proc/meminfo`, `df` and `/proc/net/dev`.
 
 ### Grafana alerts
 

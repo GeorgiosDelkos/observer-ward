@@ -1,10 +1,14 @@
 //! Per-pod metric assembly from Metrics API samples and pod specs.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use k8s_openapi::api::core::v1::{Pod, PodStatus as K8sPodStatus, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
+use kube::Resource;
+use kube::api::ObjectMeta;
+use kube::core::NamespaceResourceScope;
+use serde::{Deserialize, Serialize};
 
 use crate::config::WorkloadRef;
 use crate::metrics::{
@@ -15,15 +19,141 @@ use crate::metrics::{
 use super::error::K8sError;
 use super::jobs::{CRON_JOB, JOB, JobOwners};
 use super::metrics_api::PodMetrics as PodMetricsSample;
-use super::nodes::node_totals;
 use super::quantity::{parse_cpu_quantity, parse_memory_quantity};
+
+/// Lean deserialization view of `core/v1 Pod`: skips container `env`, `args`,
+/// `command`, `probes`, `volumeMounts`, `status.conditions`, and other fields
+/// never read by metrics collection.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PodItem {
+    #[serde(default)]
+    pub(super) metadata: ObjectMeta,
+    #[serde(default)]
+    pub(super) spec: Option<PodSpecItem>,
+    #[serde(default)]
+    pub(super) status: Option<PodStatusItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PodSpecItem {
+    #[serde(default)]
+    pub(super) node_name: Option<String>,
+    #[serde(default)]
+    pub(super) containers: Vec<ContainerItem>,
+    #[serde(default)]
+    pub(super) init_containers: Option<Vec<ContainerItem>>,
+    #[serde(default)]
+    pub(super) resources: Option<ResourceRequirementsItem>,
+    #[serde(default)]
+    pub(super) overhead: Option<BTreeMap<String, Quantity>>,
+    #[serde(default)]
+    pub(super) volumes: Option<Vec<VolumeItem>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ContainerItem {
+    #[serde(default)]
+    pub(super) restart_policy: Option<String>,
+    #[serde(default)]
+    pub(super) resources: Option<ResourceRequirementsItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ResourceRequirementsItem {
+    #[serde(default)]
+    pub(super) limits: Option<BTreeMap<String, Quantity>>,
+    #[serde(default)]
+    pub(super) requests: Option<BTreeMap<String, Quantity>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct VolumeItem {
+    #[serde(default)]
+    pub(super) persistent_volume_claim: Option<PvcVolumeSourceItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PvcVolumeSourceItem {
+    #[serde(default)]
+    pub(super) claim_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PodStatusItem {
+    #[serde(default)]
+    pub(super) phase: Option<String>,
+    #[serde(default)]
+    pub(super) start_time: Option<Time>,
+    #[serde(default)]
+    pub(super) container_statuses: Option<Vec<ContainerStatusItem>>,
+    #[serde(default)]
+    pub(super) init_container_statuses: Option<Vec<ContainerStatusItem>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ContainerStatusItem {
+    #[serde(default)]
+    pub(super) restart_count: i32,
+    #[serde(default)]
+    pub(super) state: Option<ContainerStateItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ContainerStateItem {
+    #[serde(default)]
+    pub(super) waiting: Option<ContainerReasonItem>,
+    #[serde(default)]
+    pub(super) terminated: Option<ContainerReasonItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ContainerReasonItem {
+    #[serde(default)]
+    pub(super) reason: Option<String>,
+}
+
+impl Resource for PodItem {
+    type DynamicType = ();
+    type Scope = NamespaceResourceScope;
+
+    fn kind(_dt: &()) -> Cow<'_, str> {
+        "Pod".into()
+    }
+    fn group(_dt: &()) -> Cow<'_, str> {
+        "".into()
+    }
+    fn version(_dt: &()) -> Cow<'_, str> {
+        "v1".into()
+    }
+    fn plural(_dt: &()) -> Cow<'_, str> {
+        "pods".into()
+    }
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+    fn meta_mut(&mut self) -> &mut ObjectMeta {
+        &mut self.metadata
+    }
+}
 
 /// Cluster-wide inputs shared by every pod card of one poll.
 pub(super) struct PodContext<'a> {
-    /// The cluster's node reports. A pod without a limit may use whatever
-    /// its node has free, so its node's allocatable is the ceiling it is
-    /// measured against.
+    /// The cluster's node reports, sorted by name. A pod without a limit may
+    /// use whatever its node has free, so its node's allocatable is the
+    /// ceiling it is measured against.
     pub(super) nodes: &'a [NodeMetrics],
+    /// Precomputed total allocatable across `nodes` (`None` when zero).
+    pub(super) cluster_allocatable: Option<Resources>,
     pub(super) pvc: &'a HashMap<String, Capacity>,
     /// Throughput per pod name.
     pub(super) net: &'a HashMap<String, NetRate>,
@@ -43,17 +173,13 @@ pub(super) struct PodContext<'a> {
 /// is unknown, so a hidden workload's pod would come back unhideable.
 pub(super) fn assemble_pods(
     samples: &[PodMetricsSample],
-    specs: &[Pod],
+    specs: &[PodItem],
     ctx: &PodContext<'_>,
 ) -> Vec<PodMetrics> {
     let sample_by_name: HashMap<&str, &PodMetricsSample> = samples
         .iter()
         .filter_map(|s| s.metadata.name.as_deref().map(|n| (n, s)))
         .collect();
-    let cluster_allocatable = {
-        let alloc = node_totals(ctx.nodes).allocatable;
-        (alloc != Resources::default()).then_some(alloc)
-    };
 
     let mut pods: Vec<PodMetrics> = specs
         .iter()
@@ -68,7 +194,7 @@ pub(super) fn assemble_pods(
                 return None;
             }
             let usage = sample_by_name.get(name).and_then(|sample| {
-                sample_usage_with(name, sample, spec, ctx, cluster_allocatable)
+                sample_usage_with(name, sample, spec, ctx, ctx.cluster_allocatable)
                     .inspect_err(|e| {
                         tracing::warn!(
                             "ignoring metrics for pod {name}: {}",
@@ -113,7 +239,7 @@ fn cron_job_by_name(job: &str) -> Option<&str> {
 
 fn pod_card(
     name: &str,
-    spec: &Pod,
+    spec: &PodItem,
     status: Option<PodStatus>,
     workload: WorkloadRef,
     usage: Option<PodUsage>,
@@ -140,18 +266,16 @@ fn pod_card(
 fn sample_usage(
     name: &str,
     sample: &PodMetricsSample,
-    spec: &Pod,
+    spec: &PodItem,
     ctx: &PodContext<'_>,
 ) -> Result<Option<PodUsage>, K8sError> {
-    let alloc = node_totals(ctx.nodes).allocatable;
-    let cluster_allocatable = (alloc != Resources::default()).then_some(alloc);
-    sample_usage_with(name, sample, spec, ctx, cluster_allocatable)
+    sample_usage_with(name, sample, spec, ctx, ctx.cluster_allocatable)
 }
 
 fn sample_usage_with(
     name: &str,
     sample: &PodMetricsSample,
-    spec: &Pod,
+    spec: &PodItem,
     ctx: &PodContext<'_>,
     cluster_allocatable: Option<Resources>,
 ) -> Result<Option<PodUsage>, K8sError> {
@@ -187,7 +311,7 @@ fn sample_usage_with(
 /// node; a pod without a limit may run past it, so usage against a request
 /// reads over 100% for a pod that is merely busy.
 fn pod_ceiling(
-    pod: &Pod,
+    pod: &PodItem,
     nodes: &[NodeMetrics],
     cluster_allocatable: Option<Resources>,
 ) -> Option<Ceiling> {
@@ -225,7 +349,7 @@ fn pod_ceiling(
 /// usage and never raises a false warning. `None` when no node reports
 /// allocatable.
 fn node_allocatable(
-    pod: &Pod,
+    pod: &PodItem,
     nodes: &[NodeMetrics],
     cluster_allocatable: Option<Resources>,
 ) -> Option<(Resources, CeilingSource)> {
@@ -233,17 +357,22 @@ fn node_allocatable(
         .spec
         .as_ref()
         .and_then(|s| s.node_name.as_deref())
-        .and_then(|node| nodes.iter().find(|n| n.name == node)?.allocatable);
+        .and_then(|node| {
+            let idx = nodes
+                .binary_search_by_key(&node, |n| n.name.as_str())
+                .ok()?;
+            nodes[idx].allocatable
+        });
     if let Some(node) = on_node {
         return Some((node, CeilingSource::Node));
     }
     cluster_allocatable.map(|cluster| (cluster, CeilingSource::Cluster))
 }
 
-/// PVC usage per pod name, summed over the claims each pod in `specs`
+/// PVC usage per pod name, summed over the unique claims each pod in `specs`
 /// mounts, from usage keyed by claim. A pod without a known claim is absent.
 pub(super) fn pvc_by_pod(
-    specs: &[Pod],
+    specs: &[PodItem],
     by_claim: &HashMap<String, Capacity>,
 ) -> HashMap<String, Capacity> {
     specs
@@ -251,11 +380,15 @@ pub(super) fn pvc_by_pod(
         .filter_map(|pod| {
             let name = pod.metadata.name.clone()?;
             let volumes = pod.spec.as_ref()?.volumes.as_ref()?;
+            let mut seen_claims: HashSet<&str> = HashSet::new();
             let mut total: Option<Capacity> = None;
             for volume in volumes {
                 let Some(claim) = &volume.persistent_volume_claim else {
                     continue;
                 };
+                if !seen_claims.insert(claim.claim_name.as_str()) {
+                    continue;
+                }
                 let Some(usage) = by_claim.get(&claim.claim_name) else {
                     continue;
                 };
@@ -284,7 +417,7 @@ const REPLICA_SET_OWNERS: [(&str, &str); 2] = [
 /// resolved to the Deployment (or Argo Rollout) that made it, and a Job
 /// to its cron job when `job_owners` knows one. A pod without a controller
 /// is its own workload.
-pub(super) fn pod_workload(name: &str, pod: &Pod, job_owners: &JobOwners) -> WorkloadRef {
+pub(super) fn pod_workload(name: &str, pod: &PodItem, job_owners: &JobOwners) -> WorkloadRef {
     let Some(owner) = controller(pod) else {
         return WorkloadRef {
             kind: POD.to_string(),
@@ -318,18 +451,20 @@ pub(super) fn pod_workload(name: &str, pod: &Pod, job_owners: &JobOwners) -> Wor
     })
 }
 
-/// The Jobs controlling a pod in `specs`. Succeeded pods count too: one
-/// still sampled by metrics-server gets a card.
-pub(super) fn jobs_of(specs: &[Pod]) -> HashSet<&str> {
+/// The Jobs controlling an active (non-`Succeeded`) pod in `specs`.
+/// `assemble_pods` always skips `Succeeded` pods, so completed `CronJob` pods
+/// do not trigger unnecessary Job listings.
+pub(super) fn jobs_of(specs: &[PodItem]) -> HashSet<&str> {
     specs
         .iter()
+        .filter(|pod| derive_pod_status(pod) != Some(PodStatus::Succeeded))
         .filter_map(controller)
         .filter(|owner| owner.kind == JOB)
         .map(|owner| owner.name.as_str())
         .collect()
 }
 
-fn controller(pod: &Pod) -> Option<&OwnerReference> {
+fn controller(pod: &PodItem) -> Option<&OwnerReference> {
     pod.metadata
         .owner_references
         .as_deref()?
@@ -350,30 +485,34 @@ fn replica_set_owner<'a>(replica_set: &'a str, template_hash: &str) -> Option<&'
         .filter(|name| !name.is_empty())
 }
 
-/// Sum restart counts across all containers in a pod.
-pub(super) fn pod_restart_count(pod: &Pod) -> u32 {
-    let statuses = pod
-        .status
-        .as_ref()
-        .and_then(|s| s.container_statuses.as_deref())
-        .unwrap_or_default();
+/// Sum restart counts across all containers (including init containers and
+/// native sidecars) in a pod.
+pub(super) fn pod_restart_count(pod: &PodItem) -> u32 {
+    let Some(status) = pod.status.as_ref() else {
+        return 0;
+    };
+    let all_statuses = status
+        .init_container_statuses
+        .iter()
+        .flatten()
+        .chain(status.container_statuses.iter().flatten());
 
     // Saturating: a plain `sum` panics on overflow in debug builds, and a
     // negative count from a misbehaving API server clamps to zero.
-    statuses.iter().fold(0_u32, |total, cs| {
+    all_statuses.fold(0_u32, |total, cs| {
         total.saturating_add(u32::try_from(cs.restart_count).unwrap_or(0))
     })
 }
 
 /// The pod start time as RFC 3339 with second precision.
-pub(super) fn pod_start_time(pod: &Pod) -> Option<String> {
+pub(super) fn pod_start_time(pod: &PodItem) -> Option<String> {
     let start = pod.status.as_ref()?.start_time.as_ref()?;
     k8s_openapi::jiff::fmt::strtime::format("%Y-%m-%dT%H:%M:%SZ", start.0).ok()
 }
 
 /// The pod's status for display. Container-level reasons such as
 /// `CrashLoopBackOff` override the phase since they are more specific.
-pub(super) fn derive_pod_status(pod: &Pod) -> Option<PodStatus> {
+pub(super) fn derive_pod_status(pod: &PodItem) -> Option<PodStatus> {
     let status = pod.status.as_ref()?;
     container_override(status).or_else(|| status.phase.as_deref().map(phase))
 }
@@ -388,12 +527,14 @@ fn phase(phase: &str) -> PodStatus {
     }
 }
 
-/// A waiting/terminated container reason that should override the phase.
-fn container_override(status: &K8sPodStatus) -> Option<PodStatus> {
+/// A waiting/terminated container reason (on either regular containers or
+/// init/native-sidecar containers) that should override the phase.
+fn container_override(status: &PodStatusItem) -> Option<PodStatus> {
     status
-        .container_statuses
+        .init_container_statuses
         .iter()
         .flatten()
+        .chain(status.container_statuses.iter().flatten())
         .filter_map(|cs| cs.state.as_ref())
         .find_map(|state| {
             let waiting = state.waiting.as_ref().and_then(|w| w.reason.as_deref());
@@ -459,7 +600,7 @@ fn zip_with<T>(a: Option<T>, b: Option<T>, f: impl FnOnce(T, T) -> T) -> Option<
 /// reports container usage only, which the overhead never holds.
 /// A pod-level limit (`spec.resources`, beta in Kubernetes 1.34) replaces
 /// the containers' for its resource, as Kubernetes applies it.
-fn pod_limits(pod: &Pod) -> Limits {
+fn pod_limits(pod: &PodItem) -> Limits {
     let Some(spec) = &pod.spec else {
         return Limits::default();
     };
@@ -497,7 +638,7 @@ fn pod_limits(pod: &Pod) -> Limits {
 /// The limits of a container, or of a whole pod. A request is deliberately
 /// no fallback: it reserves room, it does not cap usage. A zero limit is no
 /// limit, as the kubelet treats it.
-fn limits_of(resources: Option<&ResourceRequirements>) -> Limits {
+fn limits_of(resources: Option<&ResourceRequirementsItem>) -> Limits {
     let limits = resources.and_then(|r| r.limits.as_ref());
     let limit = |resource: &str| limits.and_then(|l| l.get(resource));
     Limits {
@@ -533,14 +674,11 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use k8s_openapi::api::core::v1::{
-        Container, ContainerState, ContainerStateTerminated, ContainerStateWaiting,
-        ContainerStatus, PodSpec,
-    };
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
     use kube::api::ObjectMeta;
 
     use crate::k8s::metrics_api::{ContainerMetrics, ContainerMetricsUsage};
+    use crate::k8s::nodes::node_totals;
 
     fn q(s: &str) -> Quantity {
         Quantity(s.to_string())
@@ -553,48 +691,48 @@ mod tests {
         );
     }
 
-    fn named_pod(name: &str) -> Pod {
-        Pod {
+    fn named_pod(name: &str) -> PodItem {
+        PodItem {
             metadata: ObjectMeta {
                 name: Some(name.to_string()),
                 ..ObjectMeta::default()
             },
-            ..Pod::default()
+            ..PodItem::default()
         }
     }
 
-    fn with_status(mut pod: Pod, status: K8sPodStatus) -> Pod {
+    fn with_status(mut pod: PodItem, status: PodStatusItem) -> PodItem {
         pod.status = Some(status);
         pod
     }
 
-    fn make_pod_with_restarts(name: &str, restarts: &[i32]) -> Pod {
+    fn make_pod_with_restarts(name: &str, restarts: &[i32]) -> PodItem {
         let statuses = restarts
             .iter()
-            .map(|&r| ContainerStatus {
+            .map(|&r| ContainerStatusItem {
                 restart_count: r,
-                ..ContainerStatus::default()
+                ..ContainerStatusItem::default()
             })
             .collect();
         with_status(
             named_pod(name),
-            K8sPodStatus {
+            PodStatusItem {
                 container_statuses: Some(statuses),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         )
     }
 
-    fn with_container_state(phase: &str, state: ContainerState) -> Pod {
+    fn with_container_state(phase: &str, state: ContainerStateItem) -> PodItem {
         with_status(
             named_pod("p"),
-            K8sPodStatus {
+            PodStatusItem {
                 phase: Some(phase.to_string()),
-                container_statuses: Some(vec![ContainerStatus {
+                container_statuses: Some(vec![ContainerStatusItem {
                     state: Some(state),
-                    ..ContainerStatus::default()
+                    ..ContainerStatusItem::default()
                 }]),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         )
     }
@@ -624,30 +762,28 @@ mod tests {
         if map.is_empty() { None } else { Some(map) }
     }
 
-    fn make_pod_with_resources(name: &str, containers: &[ContainerRes]) -> Pod {
+    fn make_pod_with_resources(name: &str, containers: &[ContainerRes]) -> PodItem {
         let containers = containers
             .iter()
-            .map(|c| Container {
-                name: "app".to_string(),
-                resources: Some(ResourceRequirements {
+            .map(|c| ContainerItem {
+                resources: Some(ResourceRequirementsItem {
                     requests: qty_map(c.cpu_request, c.mem_request),
                     limits: qty_map(c.cpu_limit, c.mem_limit),
-                    ..ResourceRequirements::default()
                 }),
-                ..Container::default()
+                ..ContainerItem::default()
             })
             .collect();
-        Pod {
-            spec: Some(PodSpec {
+        PodItem {
+            spec: Some(PodSpecItem {
                 containers,
-                ..PodSpec::default()
+                ..PodSpecItem::default()
             }),
             ..named_pod(name)
         }
     }
 
     /// `pod` scheduled on `node`.
-    fn on_node(mut pod: Pod, node: &str) -> Pod {
+    fn on_node(mut pod: PodItem, node: &str) -> PodItem {
         pod.spec.get_or_insert_default().node_name = Some(node.to_string());
         pod
     }
@@ -710,8 +846,10 @@ mod tests {
         }
 
         fn ctx(&self) -> PodContext<'_> {
+            let alloc = node_totals(&self.nodes).allocatable;
             PodContext {
                 nodes: &self.nodes,
+                cluster_allocatable: (alloc != Resources::default()).then_some(alloc),
                 pvc: &self.pvc,
                 net: &self.net,
                 events: &self.events,
@@ -723,19 +861,17 @@ mod tests {
 
     const GI: u64 = 1024 * 1024 * 1024;
 
-    fn init_container(restart_policy: Option<&str>, cpu_limit: Option<&str>) -> Container {
-        Container {
-            name: "init".to_string(),
+    fn init_container(restart_policy: Option<&str>, cpu_limit: Option<&str>) -> ContainerItem {
+        ContainerItem {
             restart_policy: restart_policy.map(str::to_string),
-            resources: Some(ResourceRequirements {
+            resources: Some(ResourceRequirementsItem {
                 limits: qty_map(cpu_limit, cpu_limit.map(|_| "1Gi")),
-                ..ResourceRequirements::default()
+                ..ResourceRequirementsItem::default()
             }),
-            ..Container::default()
         }
     }
 
-    fn limited_app(name: &str) -> Pod {
+    fn limited_app(name: &str) -> PodItem {
         make_pod_with_resources(
             name,
             &[ContainerRes {
@@ -874,9 +1010,9 @@ mod tests {
                 },
             ],
         );
-        pod.spec.as_mut().unwrap().resources = Some(ResourceRequirements {
+        pod.spec.as_mut().unwrap().resources = Some(ResourceRequirementsItem {
             limits: qty_map(Some("3"), None),
-            ..ResourceRequirements::default()
+            ..ResourceRequirementsItem::default()
         });
 
         let limits = pod_limits(&pod);
@@ -885,9 +1021,9 @@ mod tests {
 
         // Over fully limited containers, the pod-level limit still wins.
         let mut pod = limited_app("pod-level-over-limits");
-        pod.spec.as_mut().unwrap().resources = Some(ResourceRequirements {
+        pod.spec.as_mut().unwrap().resources = Some(ResourceRequirementsItem {
             limits: qty_map(Some("500m"), Some("3Gi")),
-            ..ResourceRequirements::default()
+            ..ResourceRequirementsItem::default()
         });
         let limits = pod_limits(&pod);
         assert_f64_near(limits.cpu_millicores.unwrap(), 500.0, 1e-9);
@@ -1053,16 +1189,16 @@ mod tests {
     fn assemble_pods_keeps_unsampled_pods_and_skips_succeeded() {
         let pending = with_status(
             named_pod("pending"),
-            K8sPodStatus {
+            PodStatusItem {
                 phase: Some("Pending".to_string()),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         );
         let done = with_status(
             named_pod("done"),
-            K8sPodStatus {
+            PodStatusItem {
                 phase: Some("Succeeded".to_string()),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         );
         let web = on_node(named_pod("web"), NODE);
@@ -1116,20 +1252,20 @@ mod tests {
 
     #[test]
     fn pvc_usage_by_claim_is_summed_per_pod() {
-        use k8s_openapi::api::core::v1::{PersistentVolumeClaimVolumeSource, PodSpec, Volume};
-
-        let claim = |name: &str| Volume {
-            name: name.to_string(),
-            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+        let claim = |name: &str| VolumeItem {
+            persistent_volume_claim: Some(PvcVolumeSourceItem {
                 claim_name: name.to_string(),
-                ..PersistentVolumeClaimVolumeSource::default()
             }),
-            ..Volume::default()
         };
         let mut db = named_pod("db-0");
-        db.spec = Some(PodSpec {
-            volumes: Some(vec![claim("data-db-0"), claim("wal-db-0"), claim("gone")]),
-            ..PodSpec::default()
+        db.spec = Some(PodSpecItem {
+            volumes: Some(vec![
+                claim("data-db-0"),
+                claim("data-db-0"),
+                claim("wal-db-0"),
+                claim("gone"),
+            ]),
+            ..PodSpecItem::default()
         });
         let by_claim = HashMap::from([
             (
@@ -1162,7 +1298,7 @@ mod tests {
         );
     }
 
-    fn owned_pod(kind: &str, owner: &str, hash_label: Option<(&str, &str)>) -> Pod {
+    fn owned_pod(kind: &str, owner: &str, hash_label: Option<(&str, &str)>) -> PodItem {
         let mut pod = named_pod("p");
         pod.metadata.owner_references = Some(vec![
             OwnerReference {
@@ -1264,25 +1400,25 @@ mod tests {
         );
     }
 
-    fn succeeded(pod: Pod) -> Pod {
+    fn succeeded(pod: PodItem) -> PodItem {
         with_status(
             pod,
-            K8sPodStatus {
+            PodStatusItem {
                 phase: Some("Succeeded".to_string()),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         )
     }
 
     #[test]
-    fn jobs_of_every_job_owned_pod_are_looked_up() {
+    fn jobs_of_only_active_job_owned_pods_are_looked_up() {
         let specs = [
             owned_pod(JOB, "nightly-1", None),
             succeeded(owned_pod(JOB, "nightly-0", None)),
             owned_pod(REPLICA_SET, "api-1", None),
         ];
 
-        assert_eq!(jobs_of(&specs), HashSet::from(["nightly-1", "nightly-0"]));
+        assert_eq!(jobs_of(&specs), HashSet::from(["nightly-1"]));
     }
 
     #[test]
@@ -1406,7 +1542,7 @@ mod tests {
     #[test]
     fn restart_count_zero_without_statuses() {
         assert_eq!(pod_restart_count(&named_pod("bare")), 0);
-        let empty = with_status(named_pod("empty"), K8sPodStatus::default());
+        let empty = with_status(named_pod("empty"), PodStatusItem::default());
         assert_eq!(pod_restart_count(&empty), 0);
     }
 
@@ -1415,9 +1551,9 @@ mod tests {
         let ts = k8s_openapi::jiff::Timestamp::from_second(1_700_000_000).unwrap();
         let pod = with_status(
             named_pod("timed"),
-            K8sPodStatus {
+            PodStatusItem {
                 start_time: Some(Time(ts)),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         );
         assert_eq!(
@@ -1431,9 +1567,9 @@ mod tests {
     fn status_comes_from_phase() {
         let pod = with_status(
             named_pod("run"),
-            K8sPodStatus {
+            PodStatusItem {
                 phase: Some("Running".to_string()),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         );
         assert_eq!(derive_pod_status(&pod), Some(PodStatus::Running));
@@ -1441,9 +1577,9 @@ mod tests {
 
         let odd = with_status(
             named_pod("odd"),
-            K8sPodStatus {
+            PodStatusItem {
                 phase: Some("Evicted?".to_string()),
-                ..K8sPodStatus::default()
+                ..PodStatusItem::default()
             },
         );
         assert_eq!(derive_pod_status(&odd), Some(PodStatus::Unknown));
@@ -1453,38 +1589,62 @@ mod tests {
     fn container_reasons_override_phase() {
         let crash = with_container_state(
             "Running",
-            ContainerState {
-                waiting: Some(ContainerStateWaiting {
+            ContainerStateItem {
+                waiting: Some(ContainerReasonItem {
                     reason: Some("CrashLoopBackOff".to_string()),
-                    ..ContainerStateWaiting::default()
                 }),
-                ..ContainerState::default()
+                ..ContainerStateItem::default()
             },
         );
         assert_eq!(derive_pod_status(&crash), Some(PodStatus::CrashLoopBackOff));
 
         let oom = with_container_state(
             "Running",
-            ContainerState {
-                terminated: Some(ContainerStateTerminated {
+            ContainerStateItem {
+                terminated: Some(ContainerReasonItem {
                     reason: Some("OOMKilled".to_string()),
-                    ..ContainerStateTerminated::default()
                 }),
-                ..ContainerState::default()
+                ..ContainerStateItem::default()
             },
         );
         assert_eq!(derive_pod_status(&oom), Some(PodStatus::OomKilled));
 
         let creating = with_container_state(
             "Pending",
-            ContainerState {
-                waiting: Some(ContainerStateWaiting {
+            ContainerStateItem {
+                waiting: Some(ContainerReasonItem {
                     reason: Some("ContainerCreating".to_string()),
-                    ..ContainerStateWaiting::default()
                 }),
-                ..ContainerState::default()
+                ..ContainerStateItem::default()
             },
         );
         assert_eq!(derive_pod_status(&creating), Some(PodStatus::Pending));
+    }
+
+    #[test]
+    fn init_and_sidecar_container_statuses_contribute_restarts_and_overrides() {
+        let pod = with_status(
+            named_pod("with-sidecar"),
+            PodStatusItem {
+                phase: Some("Running".to_string()),
+                init_container_statuses: Some(vec![ContainerStatusItem {
+                    restart_count: 4,
+                    state: Some(ContainerStateItem {
+                        waiting: Some(ContainerReasonItem {
+                            reason: Some("CrashLoopBackOff".to_string()),
+                        }),
+                        ..ContainerStateItem::default()
+                    }),
+                }]),
+                container_statuses: Some(vec![ContainerStatusItem {
+                    restart_count: 1,
+                    state: None,
+                }]),
+                ..PodStatusItem::default()
+            },
+        );
+
+        assert_eq!(pod_restart_count(&pod), 5);
+        assert_eq!(derive_pod_status(&pod), Some(PodStatus::CrashLoopBackOff));
     }
 }

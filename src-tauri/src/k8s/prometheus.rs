@@ -26,6 +26,7 @@
 //! is `eth0`.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use kube::Client;
 use serde::Deserialize;
@@ -35,6 +36,17 @@ use crate::metrics::{Capacity, NetRate};
 
 use super::K8sError;
 use super::figures::{HostFigures, NamespaceFigures, PvcUsage};
+
+/// Per-query budget for Prometheus instant queries. Disk, network, and PVC
+/// figures are optional, so a slow Prometheus must not push the cluster poll
+/// past its overall timeout and take the cluster offline.
+const PROMETHEUS_BUDGET: Duration = Duration::from_secs(8);
+
+/// Maximum byte length of the `namespace=~` regex before falling back to
+/// unscoped `namespace!=""` queries (filtered client-side). Keeps `GET` URLs
+/// well below API-server / proxy limits while preserving read-only `get` RBAC
+/// on `services/proxy` (`POST` would require `create`).
+const MAX_NAMESPACE_REGEX_LEN: usize = 1500;
 
 /// The root filesystem: `rootfs` is a second, initramfs entry for `/` that
 /// node-exporter can report beside the real one; overlays and tmpfs are
@@ -62,6 +74,15 @@ const POD_TX: &str = r#"max by (namespace, pod) (rate(container_network_transmit
 const PVC_USED: &str = r"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace=~`{namespaces}`})";
 const PVC_CAPACITY: &str = r"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes{namespace=~`{namespaces}`})";
 
+/// Unscoped fallbacks used when the namespace regex exceeds
+/// [`MAX_NAMESPACE_REGEX_LEN`]; results are filtered to watched namespaces in
+/// Rust.
+const POD_RX_ALL: &str = r#"max by (namespace, pod) (rate(container_network_receive_bytes_total{interface="eth0",namespace!=""}[5m]))"#;
+const POD_TX_ALL: &str = r#"max by (namespace, pod) (rate(container_network_transmit_bytes_total{interface="eth0",namespace!=""}[5m]))"#;
+const PVC_USED_ALL: &str =
+    r#"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace!=""})"#;
+const PVC_CAPACITY_ALL: &str = r#"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes{namespace!=""})"#;
+
 /// What one poll read from Prometheus: the figures of every query that
 /// answered, and the first failure if any did not. A failed query leaves
 /// only its own figures out.
@@ -77,8 +98,9 @@ pub(super) struct Reading {
 /// namespaces, concurrently over the cluster connection.
 ///
 /// A query fails with [`K8sError::QueryPrometheus`] when it cannot be sent
-/// or Prometheus answers with an error (no `services/proxy` permission, no
-/// such service, a query it cannot parse), and with
+/// or Prometheus answers with an HTTP error, [`K8sError::PrometheusTimeout`]
+/// when it exceeds [`PROMETHEUS_BUDGET`], [`K8sError::PrometheusStatus`] when
+/// an HTTP 200 payload carries a non-`"success"` status, and
 /// [`K8sError::BuildPrometheusRequest`] when the request cannot be built.
 pub(super) async fn host_figures(
     client: &Client,
@@ -87,9 +109,7 @@ pub(super) async fn host_figures(
     namespaces: &[String],
 ) -> Reading {
     let watched = namespace_regex(namespaces);
-    let per_namespace = |query: &str| query.replace("{namespaces}", &watched);
-    let (pod_rx, pod_tx) = (per_namespace(POD_RX), per_namespace(POD_TX));
-    let (pvc_used, pvc_capacity) = (per_namespace(PVC_USED), per_namespace(PVC_CAPACITY));
+    let (pod_rx, pod_tx, pvc_used, pvc_capacity) = namespace_queries(&watched);
     let node_query = |promql| query_if(!nodes.is_empty(), client, service, promql);
     let namespace_query = |promql| query_if(!watched.is_empty(), client, service, promql);
 
@@ -123,48 +143,106 @@ pub(super) async fn host_figures(
         &per_node(&answered(disk_size)),
     );
     let node_net = rates(&per_node(&answered(node_rx)), &per_node(&answered(node_tx)));
-    let (pod_rx, pod_tx) = (answered(pod_rx), answered(pod_tx));
-    let (pvc_used, pvc_capacity) = (answered(pvc_used), answered(pvc_capacity));
 
+    let watched_set: HashSet<&str> = namespaces.iter().map(String::as_str).collect();
+    let pod_rx_by_ns = group_by_namespace(&answered(pod_rx), &watched_set, "pod");
+    let pod_tx_by_ns = group_by_namespace(&answered(pod_tx), &watched_set, "pod");
+    let pvc_used_by_ns =
+        group_by_namespace(&answered(pvc_used), &watched_set, "persistentvolumeclaim");
+    let pvc_cap_by_ns = group_by_namespace(
+        &answered(pvc_capacity),
+        &watched_set,
+        "persistentvolumeclaim",
+    );
+
+    let empty = HashMap::new();
     let mut figures = HostFigures {
         node_disks,
         cluster_net: total(&node_net),
-        namespaces: HashMap::new(),
+        namespaces: HashMap::with_capacity(namespaces.len()),
     };
     for namespace in namespaces {
-        let in_namespace = |samples: &[Sample], key: &str| {
-            let here = samples
-                .iter()
-                .filter(|s| s.label("namespace") == Some(namespace.as_str()));
-            by_label(here, key)
-        };
-        let pod_net = rates(&in_namespace(&pod_rx, "pod"), &in_namespace(&pod_tx, "pod"));
-        let claims = capacities(
-            &in_namespace(&pvc_used, "persistentvolumeclaim"),
-            &in_namespace(&pvc_capacity, "persistentvolumeclaim"),
-        );
+        let rx = pod_rx_by_ns.get(namespace).unwrap_or(&empty);
+        let tx = pod_tx_by_ns.get(namespace).unwrap_or(&empty);
+        let used = pvc_used_by_ns.get(namespace).unwrap_or(&empty);
+        let cap = pvc_cap_by_ns.get(namespace).unwrap_or(&empty);
         figures.namespaces.insert(
             namespace.clone(),
             NamespaceFigures {
-                pod_net,
-                pvc: PvcUsage::ByClaim(claims),
+                pod_net: rates(rx, tx),
+                pvc: PvcUsage::ByClaim(capacities(used, cap)),
             },
         );
     }
     Reading { figures, failure }
 }
 
+/// Build the four per-namespace `PromQL` queries. Falls back to unscoped
+/// `namespace!=""` queries when the namespace alternation would push `GET`
+/// URLs past [`MAX_NAMESPACE_REGEX_LEN`].
+fn namespace_queries(watched_regex: &str) -> (String, String, String, String) {
+    if watched_regex.len() > MAX_NAMESPACE_REGEX_LEN {
+        (
+            POD_RX_ALL.to_string(),
+            POD_TX_ALL.to_string(),
+            PVC_USED_ALL.to_string(),
+            PVC_CAPACITY_ALL.to_string(),
+        )
+    } else {
+        let scoped = |query: &str| query.replace("{namespaces}", watched_regex);
+        (
+            scoped(POD_RX),
+            scoped(POD_TX),
+            scoped(PVC_USED),
+            scoped(PVC_CAPACITY),
+        )
+    }
+}
+
+/// Single-pass O(samples) grouping into `namespace -> (key -> bytes)` for
+/// watched namespaces only.
+fn group_by_namespace(
+    samples: &[Sample],
+    watched: &HashSet<&str>,
+    key: &str,
+) -> HashMap<String, HashMap<String, u64>> {
+    let mut grouped: HashMap<String, HashMap<String, u64>> = HashMap::new();
+    for sample in samples {
+        let Some(ns) = sample.label("namespace") else {
+            continue;
+        };
+        if !watched.contains(ns) {
+            continue;
+        }
+        let Some(item_key) = sample.label(key) else {
+            continue;
+        };
+        let Some(bytes) = sample.bytes() else {
+            continue;
+        };
+        grouped
+            .entry(ns.to_string())
+            .or_default()
+            .insert(item_key.to_string(), bytes);
+    }
+    grouped
+}
+
 /// An instant query's result: one value per series. Prometheus reports a
 /// failed query with `"status": "error"` (usually HTTP 4xx, which kube turns
-/// into an error before this is parsed, though we still verify `"success"`).
+/// into an error before this is parsed; `"success"` is still verified for
+/// HTTP 200 responses).
 #[derive(Debug, Deserialize)]
 struct QueryResponse {
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     data: QueryData,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct QueryData {
     #[serde(default)]
     result: Vec<Sample>,
@@ -207,6 +285,19 @@ async fn query_if(
         return Ok(Vec::new());
     }
     let response = query_raw(client, service, promql).await?;
+    if response.status != "success" {
+        return Err(K8sError::PrometheusStatus {
+            service: service.to_string(),
+            status: if response.status.is_empty() {
+                "unknown".to_string()
+            } else {
+                response.status
+            },
+            detail: response
+                .error
+                .unwrap_or_else(|| "unexpected response status".to_string()),
+        });
+    }
     Ok(response.data.result)
 }
 
@@ -223,13 +314,15 @@ async fn query_raw(
     let request = http::Request::get(&path)
         .body(Vec::new())
         .map_err(|source| K8sError::BuildPrometheusRequest { source })?;
-    client
-        .request(request)
-        .await
-        .map_err(|source| K8sError::QueryPrometheus {
+    let Ok(result) = tokio::time::timeout(PROMETHEUS_BUDGET, client.request(request)).await else {
+        return Err(K8sError::PrometheusTimeout {
             service: service.to_string(),
-            source: Box::new(source),
-        })
+        });
+    };
+    result.map_err(|source| K8sError::QueryPrometheus {
+        service: service.to_string(),
+        source: Box::new(source),
+    })
 }
 
 /// Lightweight check that `service` answers Prometheus instant queries through
@@ -403,5 +496,19 @@ mod tests {
             "",
             "no namespaces, no namespace queries"
         );
+    }
+
+    #[test]
+    fn long_namespace_regex_falls_back_to_unscoped_queries() {
+        let small = super::namespace_queries("default|prod");
+        assert!(small.0.contains("namespace=~`default|prod`"));
+
+        let huge_regex = (0..120)
+            .map(|i| format!("team-service-namespace-{i:03}"))
+            .collect::<Vec<_>>()
+            .join("|");
+        let fallback = super::namespace_queries(&huge_regex);
+        assert!(fallback.0.contains(r#"namespace!="""#));
+        assert!(fallback.2.contains(r#"namespace!="""#));
     }
 }

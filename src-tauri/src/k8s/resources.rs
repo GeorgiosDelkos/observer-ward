@@ -1,29 +1,229 @@
-//! Permission-aware collection of non-pod Kubernetes resources per namespace:
+//! Permission-aware collection of non-pod Kubernetes resources:
 //! Deployments, `StatefulSets`, `DaemonSets`, `CronJobs`, Services, PVCs, and
 //! metadata-only `ConfigMap` counts.
 //!
 //! Every list runs from the API server watch cache (`resourceVersion=0`)
-//! within a tight budget. Any `403 Forbidden` resource type is remembered per
-//! namespace for the current client so it is never re-requested until
-//! credentials refresh.
+//! within a tight budget using lean deserialization types that skip heavy
+//! fields like `PodTemplateSpec`. When watching multiple namespaces, cluster-wide
+//! `Api::all` lists are tried first and grouped by namespace; any kind that
+//! returns `403 Forbidden` at cluster scope is remembered for the client and
+//! falls back to per-namespace listing, where per-namespace `403`s are also
+//! remembered.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
-use k8s_openapi::api::batch::v1::CronJob;
-use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim, Service};
-use kube::Client;
-use kube::api::{Api, ListParams};
+use k8s_openapi::api::core::v1::ConfigMap;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use kube::api::{Api, ListParams, ObjectMeta};
+use kube::core::NamespaceResourceScope;
+use kube::{Client, Resource};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::metrics::{
     NamespaceResources, PvcPhase, PvcSummary, ServiceSummary, WorkloadKind, WorkloadSummary,
 };
 
-/// Upper bound on listing auxiliary resources for one namespace.
+/// Upper bound on listing one auxiliary resource kind.
 const RESOURCES_BUDGET: Duration = Duration::from_secs(5);
 
-/// Resource kinds already refused (`403 Forbidden`) for one namespace under
-/// the current client.
+// -- Lean deserialization types (skip PodTemplateSpec, status.conditions, etc.) --
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeploymentItem {
+    #[serde(default)]
+    metadata: ObjectMeta,
+    #[serde(default)]
+    spec: Option<ReplicasSpec>,
+    #[serde(default)]
+    status: Option<ReadyReplicasStatus>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatefulSetItem {
+    #[serde(default)]
+    metadata: ObjectMeta,
+    #[serde(default)]
+    spec: Option<ReplicasSpec>,
+    #[serde(default)]
+    status: Option<ReadyReplicasStatus>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplicasSpec {
+    #[serde(default)]
+    replicas: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadyReplicasStatus {
+    #[serde(default)]
+    ready_replicas: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonSetItem {
+    #[serde(default)]
+    metadata: ObjectMeta,
+    #[serde(default)]
+    status: Option<DaemonSetStatusItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonSetStatusItem {
+    #[serde(default)]
+    desired_number_scheduled: i32,
+    #[serde(default)]
+    number_ready: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CronJobItem {
+    #[serde(default)]
+    metadata: ObjectMeta,
+    #[serde(default)]
+    spec: Option<CronJobSpecItem>,
+    #[serde(default)]
+    status: Option<CronJobStatusItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CronJobSpecItem {
+    #[serde(default)]
+    suspend: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CronJobStatusItem {
+    #[serde(default)]
+    active: Option<Vec<ActiveJobRef>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct ActiveJobRef {}
+
+/// Lean deserialization view of `core/v1 Service`, also reused by Prometheus
+/// service discovery so Services are never listed twice.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServiceItem {
+    #[serde(default)]
+    pub(super) metadata: ObjectMeta,
+    #[serde(default)]
+    pub(super) spec: Option<ServiceSpecItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServiceSpecItem {
+    #[serde(default, rename = "clusterIP")]
+    pub(super) cluster_ip: Option<String>,
+    #[serde(default, rename = "type")]
+    pub(super) type_: Option<String>,
+    #[serde(default)]
+    pub(super) ports: Option<Vec<ServicePortItem>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ServicePortItem {
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) port: i32,
+    #[serde(default)]
+    pub(super) protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PvcItem {
+    #[serde(default)]
+    metadata: ObjectMeta,
+    #[serde(default)]
+    spec: Option<PvcSpecItem>,
+    #[serde(default)]
+    status: Option<PvcStatusItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PvcSpecItem {
+    #[serde(default)]
+    resources: Option<PvcResourcesItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PvcResourcesItem {
+    #[serde(default)]
+    requests: Option<BTreeMap<String, Quantity>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PvcStatusItem {
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    capacity: Option<BTreeMap<String, Quantity>>,
+}
+
+macro_rules! impl_namespaced_resource {
+    ($ty:ty, $kind:literal, $group:literal, $version:literal, $plural:literal) => {
+        impl Resource for $ty {
+            type DynamicType = ();
+            type Scope = NamespaceResourceScope;
+
+            fn kind(_dt: &()) -> Cow<'_, str> {
+                $kind.into()
+            }
+            fn group(_dt: &()) -> Cow<'_, str> {
+                $group.into()
+            }
+            fn version(_dt: &()) -> Cow<'_, str> {
+                $version.into()
+            }
+            fn plural(_dt: &()) -> Cow<'_, str> {
+                $plural.into()
+            }
+            fn meta(&self) -> &ObjectMeta {
+                &self.metadata
+            }
+            fn meta_mut(&mut self) -> &mut ObjectMeta {
+                &mut self.metadata
+            }
+        }
+    };
+}
+
+impl_namespaced_resource!(DeploymentItem, "Deployment", "apps", "v1", "deployments");
+impl_namespaced_resource!(StatefulSetItem, "StatefulSet", "apps", "v1", "statefulsets");
+impl_namespaced_resource!(DaemonSetItem, "DaemonSet", "apps", "v1", "daemonsets");
+impl_namespaced_resource!(CronJobItem, "CronJob", "batch", "v1", "cronjobs");
+impl_namespaced_resource!(ServiceItem, "Service", "", "v1", "services");
+impl_namespaced_resource!(
+    PvcItem,
+    "PersistentVolumeClaim",
+    "",
+    "v1",
+    "persistentvolumeclaims"
+);
+
+/// Resource kinds already refused (`403 Forbidden`) for one namespace or at
+/// cluster scope under the current client.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -39,23 +239,57 @@ pub(super) struct ResourceRefusals {
     pub(super) configmaps: bool,
 }
 
+impl ResourceRefusals {
+    /// True only when every single auxiliary resource kind returned `403`.
+    pub(super) const fn all_forbidden(self) -> bool {
+        self.deployments
+            && self.statefulsets
+            && self.daemonsets
+            && self.cronjobs
+            && self.services
+            && self.pvcs
+            && self.configmaps
+    }
+}
+
+/// Output of cluster-wide (`Api::all`) auxiliary resource collection.
+#[derive(Default)]
+pub(super) struct ClusterResources {
+    /// Resources collected at cluster scope, grouped by watched namespace.
+    pub(super) by_namespace: HashMap<String, NamespaceResources>,
+    /// Updated cluster-scope `403 Forbidden` flags.
+    pub(super) cluster_refused: ResourceRefusals,
+    /// Kinds that succeeded at cluster scope and do not need per-namespace
+    /// fallback queries.
+    pub(super) covered: ResourceRefusals,
+    /// Raw cluster-wide services when `Api::<ServiceItem>::all` succeeded,
+    /// available for Prometheus auto-discovery without re-listing services.
+    pub(super) services: Option<Vec<ServiceItem>>,
+}
+
 enum ResourceOutcome<T> {
     Ok(T),
     Forbidden,
     Skipped,
 }
 
-async fn list_kind<K>(client: &Client, namespace: &str, skip: bool) -> ResourceOutcome<Vec<K>>
+async fn list_kind_namespaced<K>(
+    client: &Client,
+    namespace: &str,
+    skip: bool,
+    limit: &Arc<Semaphore>,
+) -> ResourceOutcome<Vec<K>>
 where
-    K: kube::Resource<Scope = kube::core::NamespaceResourceScope>
+    K: Resource<Scope = NamespaceResourceScope>
         + Clone
         + serde::de::DeserializeOwned
         + std::fmt::Debug,
-    <K as kube::Resource>::DynamicType: Default,
+    <K as Resource>::DynamicType: Default,
 {
     if skip {
         return ResourceOutcome::Skipped;
     }
+    let _permit = limit.acquire().await.ok();
     let api: Api<K> = Api::namespaced(client.clone(), namespace);
     let params = ListParams::default().match_any();
     let Ok(listed) = tokio::time::timeout(RESOURCES_BUDGET, api.list(&params)).await else {
@@ -75,10 +309,48 @@ where
     }
 }
 
-async fn count_configmaps(client: &Client, namespace: &str, skip: bool) -> ResourceOutcome<u32> {
+async fn list_kind_all<K>(
+    client: &Client,
+    skip: bool,
+    limit: &Arc<Semaphore>,
+) -> ResourceOutcome<Vec<K>>
+where
+    K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+    <K as Resource>::DynamicType: Default,
+{
     if skip {
         return ResourceOutcome::Skipped;
     }
+    let _permit = limit.acquire().await.ok();
+    let api: Api<K> = Api::all(client.clone());
+    let params = ListParams::default().match_any();
+    let Ok(listed) = tokio::time::timeout(RESOURCES_BUDGET, api.list(&params)).await else {
+        return ResourceOutcome::Skipped;
+    };
+    match listed {
+        Ok(list) => ResourceOutcome::Ok(list.items),
+        Err(kube::Error::Api(status)) if status.is_forbidden() => ResourceOutcome::Forbidden,
+        Err(e) => {
+            tracing::debug!(
+                "skipping cluster-wide {} list: {}",
+                K::kind(&K::DynamicType::default()),
+                crate::error::error_chain(&e)
+            );
+            ResourceOutcome::Skipped
+        }
+    }
+}
+
+async fn count_configmaps_namespaced(
+    client: &Client,
+    namespace: &str,
+    skip: bool,
+    limit: &Arc<Semaphore>,
+) -> ResourceOutcome<u32> {
+    if skip {
+        return ResourceOutcome::Skipped;
+    }
+    let _permit = limit.acquire().await.ok();
     let api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
     let params = ListParams::default().match_any();
     // Metadata-only list: never transfer ConfigMap data payloads.
@@ -99,24 +371,235 @@ async fn count_configmaps(client: &Client, namespace: &str, skip: bool) -> Resou
     }
 }
 
-/// Fetch every permitted auxiliary resource kind in `namespace`, updating
+async fn count_configmaps_all(
+    client: &Client,
+    watched: &HashSet<&str>,
+    skip: bool,
+    limit: &Arc<Semaphore>,
+) -> ResourceOutcome<HashMap<String, u32>> {
+    if skip {
+        return ResourceOutcome::Skipped;
+    }
+    let _permit = limit.acquire().await.ok();
+    let api: Api<ConfigMap> = Api::all(client.clone());
+    let params = ListParams::default().match_any();
+    let Ok(listed) = tokio::time::timeout(RESOURCES_BUDGET, api.list_metadata(&params)).await
+    else {
+        return ResourceOutcome::Skipped;
+    };
+    match listed {
+        Ok(list) => {
+            let mut counts: HashMap<String, u32> = HashMap::new();
+            for item in list.items {
+                if let Some(ns) = item.metadata.namespace.as_deref()
+                    && watched.contains(ns)
+                {
+                    let count = counts.entry(ns.to_string()).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+            ResourceOutcome::Ok(counts)
+        }
+        Err(kube::Error::Api(status)) if status.is_forbidden() => ResourceOutcome::Forbidden,
+        Err(e) => {
+            tracing::debug!(
+                "skipping cluster-wide ConfigMap list: {}",
+                crate::error::error_chain(&e)
+            );
+            ResourceOutcome::Skipped
+        }
+    }
+}
+
+/// Group one cluster-wide list outcome into `by_namespace` for watched
+/// namespaces, updating `covered` or `refused`.
+fn fold_cluster_items<T>(
+    outcome: ResourceOutcome<Vec<T>>,
+    watched: &HashSet<&str>,
+    by_namespace: &mut HashMap<String, NamespaceResources>,
+    covered: &mut bool,
+    refused: &mut bool,
+    namespace_of: impl Fn(&T) -> Option<&str>,
+    push: impl Fn(&mut NamespaceResources, &T),
+) -> Option<Vec<T>> {
+    match outcome {
+        ResourceOutcome::Ok(items) => {
+            *covered = true;
+            for item in &items {
+                if let Some(ns) = namespace_of(item)
+                    && watched.contains(ns)
+                {
+                    push(by_namespace.entry(ns.to_string()).or_default(), item);
+                }
+            }
+            Some(items)
+        }
+        ResourceOutcome::Forbidden => {
+            *refused = true;
+            None
+        }
+        ResourceOutcome::Skipped => None,
+    }
+}
+
+/// Fetch every permitted auxiliary resource kind cluster-wide (`Api::all`) in
+/// one request per kind, grouping summaries into `watched` namespaces. Kinds
+/// refused with `403` are recorded in `cluster_refused` so callers fall back
+/// to per-namespace listing for only those kinds.
+pub(super) async fn fetch_cluster_resources(
+    client: &Client,
+    watched: &HashSet<&str>,
+    mut cluster_refused: ResourceRefusals,
+    limit: &Arc<Semaphore>,
+) -> ClusterResources {
+    if watched.is_empty() || cluster_refused.all_forbidden() {
+        return ClusterResources {
+            cluster_refused,
+            ..ClusterResources::default()
+        };
+    }
+
+    let (deployments, statefulsets, daemonsets, cronjobs, services, pvcs, configmaps) = tokio::join!(
+        list_kind_all::<DeploymentItem>(client, cluster_refused.deployments, limit),
+        list_kind_all::<StatefulSetItem>(client, cluster_refused.statefulsets, limit),
+        list_kind_all::<DaemonSetItem>(client, cluster_refused.daemonsets, limit),
+        list_kind_all::<CronJobItem>(client, cluster_refused.cronjobs, limit),
+        list_kind_all::<ServiceItem>(client, cluster_refused.services, limit),
+        list_kind_all::<PvcItem>(client, cluster_refused.pvcs, limit),
+        count_configmaps_all(client, watched, cluster_refused.configmaps, limit),
+    );
+
+    let mut by_namespace: HashMap<String, NamespaceResources> =
+        HashMap::with_capacity(watched.len());
+    let mut covered = ResourceRefusals::default();
+
+    fold_cluster_items(
+        deployments,
+        watched,
+        &mut by_namespace,
+        &mut covered.deployments,
+        &mut cluster_refused.deployments,
+        |d| d.metadata.namespace.as_deref(),
+        |res, d| res.workloads.extend(summarize_deployment(d)),
+    );
+    fold_cluster_items(
+        statefulsets,
+        watched,
+        &mut by_namespace,
+        &mut covered.statefulsets,
+        &mut cluster_refused.statefulsets,
+        |s| s.metadata.namespace.as_deref(),
+        |res, s| res.workloads.extend(summarize_statefulset(s)),
+    );
+    fold_cluster_items(
+        daemonsets,
+        watched,
+        &mut by_namespace,
+        &mut covered.daemonsets,
+        &mut cluster_refused.daemonsets,
+        |d| d.metadata.namespace.as_deref(),
+        |res, d| res.workloads.extend(summarize_daemonset(d)),
+    );
+    fold_cluster_items(
+        cronjobs,
+        watched,
+        &mut by_namespace,
+        &mut covered.cronjobs,
+        &mut cluster_refused.cronjobs,
+        |c| c.metadata.namespace.as_deref(),
+        |res, c| res.workloads.extend(summarize_cronjob(c)),
+    );
+    let raw_services = fold_cluster_items(
+        services,
+        watched,
+        &mut by_namespace,
+        &mut covered.services,
+        &mut cluster_refused.services,
+        |s| s.metadata.namespace.as_deref(),
+        |res, s| res.services.extend(summarize_service(s)),
+    );
+    fold_cluster_items(
+        pvcs,
+        watched,
+        &mut by_namespace,
+        &mut covered.pvcs,
+        &mut cluster_refused.pvcs,
+        |p| p.metadata.namespace.as_deref(),
+        |res, p| res.pvcs.extend(summarize_pvc(p)),
+    );
+    match configmaps {
+        ResourceOutcome::Ok(counts) => {
+            covered.configmaps = true;
+            for (ns, count) in counts {
+                if count > 0 {
+                    by_namespace.entry(ns).or_default().configmaps = Some(count);
+                }
+            }
+        }
+        ResourceOutcome::Forbidden => cluster_refused.configmaps = true,
+        ResourceOutcome::Skipped => {}
+    }
+
+    ClusterResources {
+        by_namespace,
+        cluster_refused,
+        covered,
+        services: raw_services,
+    }
+}
+
+/// Fetch every permitted auxiliary resource kind in `namespace` that was not
+/// already `covered` by a cluster-wide fetch, merging into `base` and updating
 /// `refused` with any newly forbidden kinds.
 pub(super) async fn fetch_namespace_resources(
     client: &Client,
     namespace: &str,
     mut refused: ResourceRefusals,
+    covered: ResourceRefusals,
+    base: Option<NamespaceResources>,
+    limit: &Arc<Semaphore>,
 ) -> (Option<NamespaceResources>, ResourceRefusals) {
-    let (deployments, statefulsets, daemonsets, cronjobs, services, pvcs, configmaps) = tokio::join!(
-        list_kind::<Deployment>(client, namespace, refused.deployments),
-        list_kind::<StatefulSet>(client, namespace, refused.statefulsets),
-        list_kind::<DaemonSet>(client, namespace, refused.daemonsets),
-        list_kind::<CronJob>(client, namespace, refused.cronjobs),
-        list_kind::<Service>(client, namespace, refused.services),
-        list_kind::<PersistentVolumeClaim>(client, namespace, refused.pvcs),
-        count_configmaps(client, namespace, refused.configmaps),
-    );
+    let mut out = base.unwrap_or_default();
 
-    let mut out = NamespaceResources::default();
+    let (deployments, statefulsets, daemonsets, cronjobs, services, pvcs, configmaps) = tokio::join!(
+        list_kind_namespaced::<DeploymentItem>(
+            client,
+            namespace,
+            refused.deployments || covered.deployments,
+            limit,
+        ),
+        list_kind_namespaced::<StatefulSetItem>(
+            client,
+            namespace,
+            refused.statefulsets || covered.statefulsets,
+            limit,
+        ),
+        list_kind_namespaced::<DaemonSetItem>(
+            client,
+            namespace,
+            refused.daemonsets || covered.daemonsets,
+            limit,
+        ),
+        list_kind_namespaced::<CronJobItem>(
+            client,
+            namespace,
+            refused.cronjobs || covered.cronjobs,
+            limit,
+        ),
+        list_kind_namespaced::<ServiceItem>(
+            client,
+            namespace,
+            refused.services || covered.services,
+            limit,
+        ),
+        list_kind_namespaced::<PvcItem>(client, namespace, refused.pvcs || covered.pvcs, limit),
+        count_configmaps_namespaced(
+            client,
+            namespace,
+            refused.configmaps || covered.configmaps,
+            limit,
+        ),
+    );
 
     match deployments {
         ResourceOutcome::Ok(items) => {
@@ -183,7 +666,7 @@ fn non_neg_u32(v: Option<i32>) -> u32 {
     v.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
 }
 
-fn summarize_deployment(dep: &Deployment) -> Option<WorkloadSummary> {
+fn summarize_deployment(dep: &DeploymentItem) -> Option<WorkloadSummary> {
     let name = dep.metadata.name.clone()?;
     let desired = dep
         .spec
@@ -200,7 +683,7 @@ fn summarize_deployment(dep: &Deployment) -> Option<WorkloadSummary> {
     })
 }
 
-fn summarize_statefulset(sts: &StatefulSet) -> Option<WorkloadSummary> {
+fn summarize_statefulset(sts: &StatefulSetItem) -> Option<WorkloadSummary> {
     let name = sts.metadata.name.clone()?;
     let desired = sts
         .spec
@@ -217,7 +700,7 @@ fn summarize_statefulset(sts: &StatefulSet) -> Option<WorkloadSummary> {
     })
 }
 
-fn summarize_daemonset(ds: &DaemonSet) -> Option<WorkloadSummary> {
+fn summarize_daemonset(ds: &DaemonSetItem) -> Option<WorkloadSummary> {
     let name = ds.metadata.name.clone()?;
     let status = ds.status.as_ref();
     let desired = non_neg_u32(status.map(|s| s.desired_number_scheduled));
@@ -231,7 +714,7 @@ fn summarize_daemonset(ds: &DaemonSet) -> Option<WorkloadSummary> {
     })
 }
 
-fn summarize_cronjob(cj: &CronJob) -> Option<WorkloadSummary> {
+fn summarize_cronjob(cj: &CronJobItem) -> Option<WorkloadSummary> {
     let name = cj.metadata.name.clone()?;
     let suspended = cj.spec.as_ref().and_then(|s| s.suspend).unwrap_or(false);
     let active = cj
@@ -248,7 +731,7 @@ fn summarize_cronjob(cj: &CronJob) -> Option<WorkloadSummary> {
     })
 }
 
-fn summarize_service(svc: &Service) -> Option<ServiceSummary> {
+fn summarize_service(svc: &ServiceItem) -> Option<ServiceSummary> {
     let name = svc.metadata.name.clone()?;
     let spec = svc.spec.as_ref();
     let kind = spec
@@ -266,7 +749,7 @@ fn summarize_service(svc: &Service) -> Option<ServiceSummary> {
     Some(ServiceSummary { name, kind, ports })
 }
 
-fn summarize_pvc(pvc: &PersistentVolumeClaim) -> Option<PvcSummary> {
+fn summarize_pvc(pvc: &PvcItem) -> Option<PvcSummary> {
     let name = pvc.metadata.name.clone()?;
     let phase = match pvc
         .status
@@ -307,14 +790,6 @@ fn summarize_pvc(pvc: &PersistentVolumeClaim) -> Option<PvcSummary> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use k8s_openapi::api::apps::v1::{
-        DaemonSetStatus, DeploymentSpec, DeploymentStatus, StatefulSetSpec, StatefulSetStatus,
-    };
-    use k8s_openapi::api::batch::v1::{CronJobSpec, CronJobStatus};
-    use k8s_openapi::api::core::v1::{
-        ObjectReference, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus, ServicePort,
-        ServiceSpec, VolumeResourceRequirements,
-    };
     use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
     use kube::api::ObjectMeta;
 
@@ -322,18 +797,14 @@ mod tests {
 
     #[test]
     fn summarizes_workloads() {
-        let dep = Deployment {
+        let dep = DeploymentItem {
             metadata: ObjectMeta {
                 name: Some("api".to_string()),
                 ..ObjectMeta::default()
             },
-            spec: Some(DeploymentSpec {
-                replicas: Some(3),
-                ..DeploymentSpec::default()
-            }),
-            status: Some(DeploymentStatus {
+            spec: Some(ReplicasSpec { replicas: Some(3) }),
+            status: Some(ReadyReplicasStatus {
                 ready_replicas: Some(2),
-                ..DeploymentStatus::default()
             }),
         };
         assert_eq!(
@@ -347,18 +818,14 @@ mod tests {
             }
         );
 
-        let sts = StatefulSet {
+        let sts = StatefulSetItem {
             metadata: ObjectMeta {
                 name: Some("db".to_string()),
                 ..ObjectMeta::default()
             },
-            spec: Some(StatefulSetSpec {
-                replicas: Some(2),
-                ..StatefulSetSpec::default()
-            }),
-            status: Some(StatefulSetStatus {
+            spec: Some(ReplicasSpec { replicas: Some(2) }),
+            status: Some(ReadyReplicasStatus {
                 ready_replicas: Some(2),
-                ..StatefulSetStatus::default()
             }),
         };
         assert_eq!(
@@ -366,32 +833,28 @@ mod tests {
             WorkloadKind::StatefulSet
         );
 
-        let ds = DaemonSet {
+        let ds = DaemonSetItem {
             metadata: ObjectMeta {
                 name: Some("agent".to_string()),
                 ..ObjectMeta::default()
             },
-            status: Some(DaemonSetStatus {
+            status: Some(DaemonSetStatusItem {
                 desired_number_scheduled: 4,
                 number_ready: 3,
-                ..DaemonSetStatus::default()
             }),
-            ..DaemonSet::default()
         };
         assert_eq!(summarize_daemonset(&ds).expect("ds").ready, 3);
 
-        let cj = CronJob {
+        let cj = CronJobItem {
             metadata: ObjectMeta {
                 name: Some("sweep".to_string()),
                 ..ObjectMeta::default()
             },
-            spec: Some(CronJobSpec {
+            spec: Some(CronJobSpecItem {
                 suspend: Some(true),
-                ..CronJobSpec::default()
             }),
-            status: Some(CronJobStatus {
-                active: Some(vec![ObjectReference::default()]),
-                ..CronJobStatus::default()
+            status: Some(CronJobStatusItem {
+                active: Some(vec![ActiveJobRef {}]),
             }),
         };
         let cj_summary = summarize_cronjob(&cj).expect("cj");
@@ -401,21 +864,20 @@ mod tests {
 
     #[test]
     fn summarizes_services_and_pvcs() {
-        let svc = Service {
+        let svc = ServiceItem {
             metadata: ObjectMeta {
                 name: Some("web".to_string()),
                 ..ObjectMeta::default()
             },
-            spec: Some(ServiceSpec {
+            spec: Some(ServiceSpecItem {
                 type_: Some("LoadBalancer".to_string()),
-                ports: Some(vec![ServicePort {
+                ports: Some(vec![ServicePortItem {
                     port: 443,
                     protocol: Some("TCP".to_string()),
-                    ..ServicePort::default()
+                    ..ServicePortItem::default()
                 }]),
-                ..ServiceSpec::default()
+                ..ServiceSpecItem::default()
             }),
-            ..Service::default()
         };
         assert_eq!(
             summarize_service(&svc).expect("svc"),
@@ -426,24 +888,22 @@ mod tests {
             }
         );
 
-        let pvc = PersistentVolumeClaim {
+        let pvc = PvcItem {
             metadata: ObjectMeta {
                 name: Some("data".to_string()),
                 ..ObjectMeta::default()
             },
-            spec: Some(PersistentVolumeClaimSpec {
-                resources: Some(VolumeResourceRequirements {
+            spec: Some(PvcSpecItem {
+                resources: Some(PvcResourcesItem {
                     requests: Some(BTreeMap::from([(
                         "storage".to_string(),
                         Quantity("20Gi".to_string()),
                     )])),
-                    ..VolumeResourceRequirements::default()
                 }),
-                ..PersistentVolumeClaimSpec::default()
             }),
-            status: Some(PersistentVolumeClaimStatus {
+            status: Some(PvcStatusItem {
                 phase: Some("Pending".to_string()),
-                ..PersistentVolumeClaimStatus::default()
+                capacity: None,
             }),
         };
         assert_eq!(

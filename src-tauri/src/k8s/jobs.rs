@@ -47,7 +47,7 @@ pub(super) async fn list_job_owners(
     wanted: &HashSet<&str>,
 ) -> JobList {
     let api: Api<Job> = Api::namespaced(client.clone(), namespace);
-    let params = ListParams::default();
+    let params = ListParams::default().match_any();
     let list = api.list_metadata(&params);
     let Ok(listed) = tokio::time::timeout(JOB_LIST_BUDGET, list).await else {
         tracing::warn!("listing jobs in {namespace} ran out of time; retrying next poll");

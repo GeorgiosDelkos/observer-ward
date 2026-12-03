@@ -1,31 +1,36 @@
-//! CPU and memory reserved by pod requests across the whole cluster.
+//! CPU and memory reserved by pod requests across the whole cluster, plus
+//! single-shot cluster-wide pod fetching so watched namespaces reuse the
+//! same response instead of listing pods a second time.
 //!
 //! The scheduler places a pod only where its requests fit in what is left
 //! of a node's allocatable capacity, so this, not usage, says whether the
 //! cluster has room. It needs every pod in every namespace, which a
 //! namespace-scoped account may not be allowed to list: then the figure is
-//! simply absent.
+//! simply absent and each watched namespace lists its own pods instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Container, Pod};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::Client;
 use kube::api::{Api, ListParams};
+use tokio::sync::Semaphore;
 
 use super::CpuMem;
 use super::error::QuantityParseError;
+use super::pods::{ContainerItem, PodItem};
 use super::quantity::{parse_cpu_quantity, parse_memory_quantity};
 
 /// Time allowed for the cluster-wide pod list. The figure is optional, so
 /// a slow list must not push the whole cluster poll past its timeout.
 const REQUESTS_BUDGET: Duration = Duration::from_secs(8);
 
-/// Pods that hold node resources: placed on a node and not finished. A
-/// pending pod the scheduler could not place holds none, and counting it
-/// would overstate a full cluster.
-const HOLDING_PODS: &str = "spec.nodeName!=,status.phase!=Succeeded,status.phase!=Failed";
+/// Every non-succeeded pod in the cluster. Includes Failed and unscheduled
+/// Pending pods so watched namespaces can reuse this exact listing without
+/// issuing per-namespace pod queries; [`is_holding_pod`] filters down to
+/// scheduled non-failed pods when summing cluster requests.
+const ACTIVE_PODS: &str = "status.phase!=Succeeded";
 
 /// The outcome of summing requests across the cluster.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,28 +43,82 @@ pub(super) enum RequestList {
     Failed,
 }
 
-/// Sum the requests of every pod holding node resources, within
-/// [`REQUESTS_BUDGET`]. The list is served from the API server's watch
-/// cache (`resourceVersion=0`), which may be slightly stale but spares
-/// etcd a full read of every pod on each poll.
-pub(super) async fn list_requests(client: &Client) -> RequestList {
-    let api: Api<Pod> = Api::all(client.clone());
-    let params = ListParams::default().fields(HOLDING_PODS).match_any();
+/// Outcome of a single cluster-wide pod list used for both cluster requests
+/// and watched namespace pod cards.
+pub(super) enum ClusterPods {
+    Listed {
+        requested: CpuMem,
+        by_namespace: HashMap<String, Vec<PodItem>>,
+    },
+    /// Listing pods in all namespaces returned `403 Forbidden`.
+    Forbidden,
+    /// Transient failure or timeout (already logged); caller falls back to
+    /// per-namespace pod listings.
+    Failed,
+}
+
+/// Fetch all non-succeeded pods once from the watch cache (`resourceVersion=0`),
+/// summing cluster-wide requests for scheduled non-failed pods and retaining
+/// pods belonging to `watched` namespaces.
+pub(super) async fn fetch_cluster_pods(
+    client: &Client,
+    watched: &HashSet<&str>,
+    limit: &Arc<Semaphore>,
+) -> ClusterPods {
+    let _permit = limit.acquire().await.ok();
+    let api: Api<PodItem> = Api::all(client.clone());
+    let params = ListParams::default().fields(ACTIVE_PODS).match_any();
     let Ok(listed) = tokio::time::timeout(REQUESTS_BUDGET, api.list(&params)).await else {
-        tracing::warn!("listing pods for requests ran out of time; retrying next poll");
-        return RequestList::Failed;
+        tracing::warn!("listing cluster pods ran out of time; retrying next poll");
+        return ClusterPods::Failed;
     };
     match listed {
-        Ok(list) => RequestList::Requested(list.items.iter().map(pod_requests).sum()),
-        Err(kube::Error::Api(status)) if status.is_forbidden() => RequestList::Forbidden,
+        Ok(list) => {
+            let mut requested = CpuMem::default();
+            let mut by_namespace: HashMap<String, Vec<PodItem>> =
+                HashMap::with_capacity(watched.len());
+            for pod in list.items {
+                if is_holding_pod(&pod) {
+                    let req = pod_requests(&pod);
+                    requested.cpu += req.cpu;
+                    requested.mem = requested.mem.saturating_add(req.mem);
+                }
+                if let Some(ns) = pod.metadata.namespace.as_deref()
+                    && watched.contains(ns)
+                {
+                    by_namespace.entry(ns.to_string()).or_default().push(pod);
+                }
+            }
+            ClusterPods::Listed {
+                requested,
+                by_namespace,
+            }
+        }
+        Err(kube::Error::Api(status)) if status.is_forbidden() => ClusterPods::Forbidden,
         Err(e) => {
             tracing::warn!(
-                "cannot list pods for requests, retrying next poll: {}",
+                "cannot list cluster pods, retrying next poll: {}",
                 crate::error::error_chain(&e)
             );
-            RequestList::Failed
+            ClusterPods::Failed
         }
     }
+}
+
+/// Whether `pod` holds node resources: placed on a node and not finished.
+/// An unscheduled Pending pod holds none, and counting it would overstate a
+/// full cluster.
+fn is_holding_pod(pod: &PodItem) -> bool {
+    let scheduled = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.node_name.as_deref())
+        .is_some_and(|n| !n.is_empty());
+    if !scheduled {
+        return false;
+    }
+    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+    !matches!(phase, Some("Succeeded" | "Failed"))
 }
 
 /// What the scheduler reserves for `pod`, per resource, plus the pod
@@ -75,7 +134,7 @@ pub(super) async fn list_requests(client: &Client) -> RequestList {
 /// The reservation is the larger of the two. A pod-level request
 /// (`spec.resources`, beta in Kubernetes 1.34) replaces the containers'
 /// for its resource.
-fn pod_requests(pod: &Pod) -> CpuMem {
+fn pod_requests(pod: &PodItem) -> CpuMem {
     let Some(spec) = &pod.spec else {
         return CpuMem::default();
     };
@@ -107,7 +166,7 @@ fn pod_requests(pod: &Pod) -> CpuMem {
         .sum()
 }
 
-fn container_requests(container: &Container) -> CpuMem {
+fn container_requests(container: &ContainerItem) -> CpuMem {
     quantities(
         container
             .resources
@@ -137,31 +196,30 @@ fn quantity<T>(
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::api::core::v1::{PodSpec, ResourceRequirements};
-
+    use super::super::pods::{PodSpecItem, PodStatusItem, ResourceRequirementsItem};
     use super::*;
 
-    fn container(cpu: &str, mem: &str) -> Container {
-        Container {
-            resources: Some(ResourceRequirements {
+    fn container(cpu: &str, mem: &str) -> ContainerItem {
+        ContainerItem {
+            resources: Some(ResourceRequirementsItem {
                 requests: Some(BTreeMap::from([
                     ("cpu".to_string(), Quantity(cpu.to_string())),
                     ("memory".to_string(), Quantity(mem.to_string())),
                 ])),
-                ..ResourceRequirements::default()
+                ..ResourceRequirementsItem::default()
             }),
-            ..Container::default()
+            ..ContainerItem::default()
         }
     }
 
-    fn pod(containers: Vec<Container>, init: Vec<Container>) -> Pod {
-        Pod {
-            spec: Some(PodSpec {
+    fn pod(containers: Vec<ContainerItem>, init: Vec<ContainerItem>) -> PodItem {
+        PodItem {
+            spec: Some(PodSpecItem {
                 containers,
                 init_containers: Some(init),
-                ..PodSpec::default()
+                ..PodSpecItem::default()
             }),
-            ..Pod::default()
+            ..PodItem::default()
         }
     }
 
@@ -176,8 +234,8 @@ mod tests {
         assert_eq!(requests.mem, 2 * 1024 * 1024 * 1024, "containers need 2Gi");
     }
 
-    fn sidecar(cpu: &str, mem: &str) -> Container {
-        Container {
+    fn sidecar(cpu: &str, mem: &str) -> ContainerItem {
+        ContainerItem {
             restart_policy: Some("Always".to_string()),
             ..container(cpu, mem)
         }
@@ -215,12 +273,12 @@ mod tests {
     fn a_pod_level_request_replaces_the_containers_for_its_resource() {
         let mut pod = pod(vec![container("250m", "1Gi")], Vec::new());
         if let Some(spec) = pod.spec.as_mut() {
-            spec.resources = Some(ResourceRequirements {
+            spec.resources = Some(ResourceRequirementsItem {
                 requests: Some(BTreeMap::from([(
                     "cpu".to_string(),
                     Quantity("2".to_string()),
                 )])),
-                ..ResourceRequirements::default()
+                ..ResourceRequirementsItem::default()
             });
             spec.overhead = Some(BTreeMap::from([(
                 "cpu".to_string(),
@@ -236,7 +294,7 @@ mod tests {
 
     #[test]
     fn overhead_adds_and_missing_requests_count_as_zero() {
-        let mut with_overhead = pod(vec![Container::default()], Vec::new());
+        let mut with_overhead = pod(vec![ContainerItem::default()], Vec::new());
         if let Some(spec) = with_overhead.spec.as_mut() {
             spec.overhead = Some(BTreeMap::from([(
                 "cpu".to_string(),
@@ -248,6 +306,28 @@ mod tests {
 
         assert!((requests.cpu - 0.1).abs() < 1e-9);
         assert_eq!(requests.mem, 0);
-        assert_eq!(pod_requests(&Pod::default()), CpuMem::default());
+        assert_eq!(pod_requests(&PodItem::default()), CpuMem::default());
+    }
+
+    #[test]
+    fn holding_pod_requires_node_and_non_terminal_phase() {
+        let make = |node: Option<&str>, phase: Option<&str>| PodItem {
+            spec: Some(PodSpecItem {
+                node_name: node.map(str::to_string),
+                ..PodSpecItem::default()
+            }),
+            status: Some(PodStatusItem {
+                phase: phase.map(str::to_string),
+                ..PodStatusItem::default()
+            }),
+            ..PodItem::default()
+        };
+
+        assert!(is_holding_pod(&make(Some("n1"), Some("Running"))));
+        assert!(is_holding_pod(&make(Some("n1"), Some("Pending"))));
+        assert!(!is_holding_pod(&make(None, Some("Pending"))));
+        assert!(!is_holding_pod(&make(Some(""), Some("Running"))));
+        assert!(!is_holding_pod(&make(Some("n1"), Some("Failed"))));
+        assert!(!is_holding_pod(&make(Some("n1"), Some("Succeeded"))));
     }
 }

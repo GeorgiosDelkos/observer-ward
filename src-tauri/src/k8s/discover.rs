@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Namespace, Service, ServicePort};
+use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
 use kube::api::{Api, ListParams};
 use tokio::task::JoinSet;
@@ -13,6 +13,7 @@ use tokio::task::JoinSet;
 use crate::config::PrometheusService;
 
 use super::prometheus;
+use super::resources::{ServiceItem, ServicePortItem};
 
 /// Budget for listing cluster namespaces during auto-discovery.
 const DISCOVER_NS_BUDGET: Duration = Duration::from_secs(6);
@@ -40,10 +41,11 @@ pub(super) enum NamespaceDiscovery {
     Failed,
 }
 
-/// List all namespaces visible to `client`, sorted alphabetically.
+/// List all namespaces visible to `client`, sorted alphabetically, from the
+/// API server watch cache (`resourceVersion=0`).
 pub(super) async fn discover_namespaces(client: &Client) -> NamespaceDiscovery {
     let api: Api<Namespace> = Api::all(client.clone());
-    let params = ListParams::default();
+    let params = ListParams::default().match_any();
     let list = api.list_metadata(&params);
     let Ok(listed) = tokio::time::timeout(DISCOVER_NS_BUDGET, list).await else {
         tracing::warn!("listing namespaces for auto-discovery timed out");
@@ -93,15 +95,22 @@ pub(super) fn merge_namespace_names(
 }
 
 /// Discover a reachable in-cluster Prometheus service through the Kubernetes
-/// API service proxy. Probes the top candidates concurrently so discovery
-/// finishes within one [`PROM_PROBE_TIMEOUT`] window and returns the
-/// highest-ranked service that answers.
+/// API service proxy. Reuses `prefetched_services` when the poll already
+/// listed cluster services, probes the top candidates concurrently, and aborts
+/// lower-ranked probes as soon as no uncompleted rank can beat the best match.
 pub(super) async fn discover_prometheus(
     client: &Client,
     namespaces: &[String],
+    prefetched_services: Option<&[ServiceItem]>,
 ) -> Option<PrometheusService> {
-    let services = list_candidate_services(client, namespaces).await;
-    let candidates: Vec<PrometheusService> = rank_prometheus_candidates(&services)
+    let fetched;
+    let services: &[ServiceItem] = if let Some(existing) = prefetched_services {
+        existing
+    } else {
+        fetched = list_candidate_services(client, namespaces).await;
+        &fetched
+    };
+    let candidates: Vec<PrometheusService> = rank_prometheus_candidates(services)
         .into_iter()
         .take(MAX_PROM_PROBES)
         .collect();
@@ -109,24 +118,38 @@ pub(super) async fn discover_prometheus(
         return None;
     }
 
+    let mut pending_ranks: u8 = 0;
     let mut tasks = JoinSet::new();
     for (rank, candidate) in candidates.into_iter().enumerate() {
+        pending_ranks |= 1_u8 << rank;
         let client = client.clone();
         tasks.spawn(async move {
             let ok =
                 tokio::time::timeout(PROM_PROBE_TIMEOUT, prometheus::probe(&client, &candidate))
                     .await
                     .unwrap_or(false);
-            ok.then_some((rank, candidate))
+            (rank, ok.then_some(candidate))
         });
     }
 
     let mut best: Option<(usize, PrometheusService)> = None;
     while let Some(joined) = tasks.join_next().await {
-        if let Ok(Some((rank, candidate))) = joined
-            && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
-        {
-            best = Some((rank, candidate));
+        if let Ok((rank, found)) = joined {
+            pending_ranks &= !(1_u8 << rank);
+            if let Some(candidate) = found
+                && best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank)
+            {
+                best = Some((rank, candidate));
+            }
+            // If every rank better than `best_rank` has already finished, no
+            // remaining task can beat `best`; abort them immediately.
+            if let Some((best_rank, _)) = &best {
+                let better_mask = (1_u8 << *best_rank) - 1;
+                if pending_ranks & better_mask == 0 {
+                    tasks.abort_all();
+                    break;
+                }
+            }
         }
     }
     if let Some((_, service)) = best {
@@ -145,11 +168,26 @@ const FALLBACK_MONITORING_NAMESPACES: [&str; 4] = [
     "kube-prometheus-stack",
 ];
 
-async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<Service> {
-    let all: Api<Service> = Api::all(client.clone());
+async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<ServiceItem> {
+    let all: Api<ServiceItem> = Api::all(client.clone());
     let params = ListParams::default().match_any();
-    if let Ok(Ok(list)) = tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, all.list(&params)).await {
-        return list.items;
+    match tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, all.list(&params)).await {
+        Ok(Ok(list)) => return list.items,
+        Ok(Err(kube::Error::Api(status))) if status.is_forbidden() => {
+            // Only fall back to per-namespace service listing on 403; on a
+            // timeout or 5xx, fanning out 12 more requests makes load worse.
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(
+                "skipping Prometheus service discovery after list failure: {}",
+                crate::error::error_chain(&e)
+            );
+            return Vec::new();
+        }
+        Err(_) => {
+            tracing::debug!("skipping Prometheus service discovery after list timeout");
+            return Vec::new();
+        }
     }
 
     // Fall back to searching accessible namespaces plus conventional
@@ -163,7 +201,7 @@ async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<
 
     let mut tasks = JoinSet::new();
     for ns in ordered.into_iter().take(MAX_SERVICE_NAMESPACES) {
-        let api: Api<Service> = Api::namespaced(client.clone(), ns);
+        let api: Api<ServiceItem> = Api::namespaced(client.clone(), ns);
         let params = params.clone();
         tasks.spawn(async move {
             tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, api.list(&params))
@@ -186,14 +224,17 @@ async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<
 
 /// Names of Prometheus companion components that are not the Prometheus HTTP
 /// query server.
-const COMPANION_EXCLUSIONS: [&str; 7] = [
+const COMPANION_EXCLUSIONS: [&str; 10] = [
     "operator",
     "alertmanager",
     "pushgateway",
-    "node-exporter",
+    "exporter",
     "blackbox",
     "adapter",
     "operated",
+    "kube-state-metrics",
+    "grafana",
+    "webhook",
 ];
 
 fn is_monitoring_namespace(name: &str) -> bool {
@@ -204,7 +245,7 @@ fn is_monitoring_namespace(name: &str) -> bool {
         || lower.contains("metric")
 }
 
-fn has_prometheus_label(service: &Service) -> bool {
+fn has_prometheus_label(service: &ServiceItem) -> bool {
     let Some(labels) = service.metadata.labels.as_ref() else {
         return false;
     };
@@ -221,8 +262,8 @@ fn is_companion_service(name: &str) -> bool {
 }
 
 /// Select the best HTTP query port for a Prometheus service.
-fn pick_prometheus_port(ports: &[ServicePort]) -> Option<String> {
-    let tcp_ports: Vec<&ServicePort> = ports
+fn pick_prometheus_port(ports: &[ServicePortItem]) -> Option<String> {
+    let tcp_ports: Vec<&ServicePortItem> = ports
         .iter()
         .filter(|p| p.protocol.as_deref().unwrap_or("TCP") == "TCP" && p.port > 0)
         .collect();
@@ -230,7 +271,7 @@ fn pick_prometheus_port(ports: &[ServicePort]) -> Option<String> {
         return None;
     }
 
-    let preferred_name = |p: &&ServicePort| {
+    let preferred_name = |p: &&ServicePortItem| {
         p.name.as_deref().is_some_and(|name| {
             matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -238,7 +279,7 @@ fn pick_prometheus_port(ports: &[ServicePort]) -> Option<String> {
             )
         })
     };
-    let preferred_port = |p: &&ServicePort| matches!(p.port, 9090 | 80 | 8080);
+    let preferred_port = |p: &&ServicePortItem| matches!(p.port, 9090 | 80 | 8080);
 
     let chosen = tcp_ports
         .iter()
@@ -249,7 +290,7 @@ fn pick_prometheus_port(ports: &[ServicePort]) -> Option<String> {
 }
 
 /// Filter and rank candidate Prometheus services, best match first.
-pub(super) fn rank_prometheus_candidates(services: &[Service]) -> Vec<PrometheusService> {
+pub(super) fn rank_prometheus_candidates(services: &[ServiceItem]) -> Vec<PrometheusService> {
     let mut scored: Vec<(bool, bool, usize, PrometheusService)> = services
         .iter()
         .filter_map(|svc| {
@@ -294,9 +335,9 @@ pub(super) fn rank_prometheus_candidates(services: &[Service]) -> Vec<Prometheus
 mod tests {
     use std::collections::{BTreeMap, HashSet};
 
-    use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
     use kube::api::ObjectMeta;
 
+    use super::super::resources::{ServiceItem, ServicePortItem, ServiceSpecItem};
     use super::{merge_namespace_names, rank_prometheus_candidates};
 
     fn service(
@@ -304,8 +345,8 @@ mod tests {
         name: &str,
         labels: &[(&str, &str)],
         ports: &[(Option<&str>, i32)],
-    ) -> Service {
-        Service {
+    ) -> ServiceItem {
+        ServiceItem {
             metadata: ObjectMeta {
                 name: Some(name.to_string()),
                 namespace: Some(namespace.to_string()),
@@ -317,20 +358,19 @@ mod tests {
                 ),
                 ..ObjectMeta::default()
             },
-            spec: Some(ServiceSpec {
+            spec: Some(ServiceSpecItem {
                 ports: Some(
                     ports
                         .iter()
-                        .map(|(pname, port)| ServicePort {
+                        .map(|(pname, port)| ServicePortItem {
                             name: pname.map(str::to_string),
                             port: *port,
-                            ..ServicePort::default()
+                            protocol: None,
                         })
                         .collect(),
                 ),
-                ..ServiceSpec::default()
+                ..ServiceSpecItem::default()
             }),
-            ..Service::default()
         }
     }
 
@@ -361,9 +401,27 @@ mod tests {
             ),
             service(
                 "monitoring",
+                "prometheus-postgres-exporter",
+                &[],
+                &[(Some("http"), 9187)],
+            ),
+            service(
+                "monitoring",
                 "kube-prometheus-stack-alertmanager",
                 &[],
                 &[(Some("http-web"), 9093)],
+            ),
+            service(
+                "monitoring",
+                "kube-prometheus-stack-kube-state-metrics",
+                &[],
+                &[(Some("http"), 8080)],
+            ),
+            service(
+                "monitoring",
+                "kube-prometheus-stack-grafana",
+                &[],
+                &[(Some("http"), 80)],
             ),
             service(
                 "default",
@@ -378,27 +436,27 @@ mod tests {
                 &[(Some("reloader-web"), 8080), (Some("http-web"), 9090)],
             ),
             // Headless and ExternalName services cannot be proxied and must be skipped.
-            Service {
-                spec: Some(ServiceSpec {
+            ServiceItem {
+                spec: Some(ServiceSpecItem {
                     cluster_ip: Some("None".to_string()),
-                    ports: Some(vec![ServicePort {
+                    ports: Some(vec![ServicePortItem {
                         name: Some("web".to_string()),
                         port: 9090,
-                        ..ServicePort::default()
+                        protocol: None,
                     }]),
-                    ..ServiceSpec::default()
+                    ..ServiceSpecItem::default()
                 }),
                 ..service("monitoring", "prometheus-headless", &[], &[])
             },
-            Service {
-                spec: Some(ServiceSpec {
+            ServiceItem {
+                spec: Some(ServiceSpecItem {
                     type_: Some("ExternalName".to_string()),
-                    ports: Some(vec![ServicePort {
+                    ports: Some(vec![ServicePortItem {
                         name: Some("web".to_string()),
                         port: 9090,
-                        ..ServicePort::default()
+                        protocol: None,
                     }]),
-                    ..ServiceSpec::default()
+                    ..ServiceSpecItem::default()
                 }),
                 ..service("monitoring", "prometheus-ext", &[], &[])
             },

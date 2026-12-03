@@ -1,11 +1,12 @@
 //! Kubelet `/stats/summary` types and node-stats collection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use k8s_openapi::api::core::v1::Node;
 use kube::Client;
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::metrics::{Capacity, NetSample};
@@ -65,10 +66,13 @@ impl NetworkStats {
         let mut tx = 0_u64;
         for iface in &self.interfaces {
             let n = &iface.name;
-            if n.starts_with("eth")
-                || n.starts_with("enp")
-                || n.starts_with("eno")
-                || n.starts_with("ens")
+            // Exclude VLAN sub-interfaces (e.g. `eth0.100`, `enp1s0.200`):
+            // their traffic is already counted on the parent NIC.
+            if !n.contains('.')
+                && (n.starts_with("eth")
+                    || n.starts_with("enp")
+                    || n.starts_with("eno")
+                    || n.starts_with("ens"))
             {
                 rx = rx.saturating_add(iface.rx_bytes.unwrap_or(0));
                 tx = tx.saturating_add(iface.tx_bytes.unwrap_or(0));
@@ -126,104 +130,126 @@ pub(super) fn encode_path_segment(s: &str) -> String {
     out
 }
 
-/// Node network counters across the cluster. Disk totals come from
-/// [`node_disks`] through `HostFigures::cluster_disk`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ClusterTotals {
-    pub(super) rx_bytes: u64,
-    pub(super) tx_bytes: u64,
+/// A node's kubelet summary paired with the requested Kubernetes node name
+/// and the timestamp when that node answered.
+#[derive(Debug)]
+pub(super) struct FetchedNodeStats {
+    pub(super) node_name: String,
+    pub(super) fetched_at: Instant,
+    pub(super) summary: StatsSummary,
 }
 
-pub(super) fn cluster_totals(summaries: &[StatsSummary]) -> ClusterTotals {
-    let mut totals = ClusterTotals {
-        rx_bytes: 0,
-        tx_bytes: 0,
-    };
-
-    for summary in summaries {
-        if let Some(net) = &summary.node.network {
-            let (rx, tx) = net.effective_bytes();
-            totals.rx_bytes = totals.rx_bytes.saturating_add(rx);
-            totals.tx_bytes = totals.tx_bytes.saturating_add(tx);
-        }
-    }
-
-    totals
+/// Cumulative pod network and PVC totals extracted for one watched namespace.
+#[derive(Debug, Default)]
+pub(super) struct WatchedPodStats {
+    pub(super) pod_net: HashMap<String, NetSample>,
+    pub(super) pod_pvc: HashMap<String, Capacity>,
 }
 
-/// Each node's root filesystem, keyed by node name. A summary without a
-/// name or a filesystem is left out.
-pub(super) fn node_disks(summaries: &[StatsSummary]) -> HashMap<String, Capacity> {
+/// Per-node cumulative network counters, keyed by node name and stamped with
+/// the instant each node answered. Computing rates per node prevents a single
+/// timed-out or newly added node from causing a phantom cluster-wide spike.
+pub(super) fn extract_node_network(summaries: &[FetchedNodeStats]) -> HashMap<String, NetSample> {
     summaries
         .iter()
-        .filter_map(|summary| {
-            let name = summary.node.node_name.clone()?;
-            let fs = summary.node.fs.as_ref()?;
-            let disk = Capacity {
-                used_bytes: fs.used_bytes.unwrap_or(0),
-                capacity_bytes: fs.capacity_bytes.unwrap_or(0),
-            };
-            Some((name, disk))
+        .filter_map(|fetched| {
+            let net = fetched.summary.node.network.as_ref()?;
+            let name = fetched
+                .summary
+                .node
+                .node_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&fetched.node_name);
+            let (rx_bytes, tx_bytes) = net.effective_bytes();
+            Some((
+                name.to_string(),
+                NetSample {
+                    rx_bytes,
+                    tx_bytes,
+                    at: fetched.fetched_at,
+                },
+            ))
         })
         .collect()
 }
 
-/// PVC used/capacity bytes per pod in `namespace`, summed over the pod's
-/// volumes that have a `pvcRef`. Pods without one are absent.
-pub(super) fn extract_pod_pvc(
-    summaries: &[StatsSummary],
-    namespace: &str,
-) -> HashMap<String, Capacity> {
-    let mut result: HashMap<String, Capacity> = HashMap::new();
+/// Each node's root filesystem, keyed by node name. Requires both `usedBytes`
+/// and a positive `capacityBytes` so a partial summary cannot skew the cluster
+/// disk percentage, and falls back to the requested node name when kubelet
+/// omits `node.nodeName`.
+pub(super) fn node_disks(summaries: &[FetchedNodeStats]) -> HashMap<String, Capacity> {
+    summaries
+        .iter()
+        .filter_map(|fetched| {
+            let name = fetched
+                .summary
+                .node
+                .node_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&fetched.node_name);
+            if name.is_empty() {
+                return None;
+            }
+            let fs = fetched.summary.node.fs.as_ref()?;
+            let used_bytes = fs.used_bytes?;
+            let capacity_bytes = fs.capacity_bytes.filter(|&c| c > 0)?;
+            Some((
+                name.to_string(),
+                Capacity {
+                    used_bytes,
+                    capacity_bytes,
+                },
+            ))
+        })
+        .collect()
+}
 
-    for pod in pods_in(summaries, namespace) {
-        for vol in pod.volume.iter().filter(|v| v.pvc_ref.is_some()) {
-            let entry = result.entry(pod.pod_ref.name.clone()).or_default();
-            entry.used_bytes = entry.used_bytes.saturating_add(vol.used_bytes.unwrap_or(0));
-            entry.capacity_bytes = entry
-                .capacity_bytes
-                .saturating_add(vol.capacity_bytes.unwrap_or(0));
+/// Extract pod network counters and PVC usage for every namespace in `watched`
+/// in a single O(pods) pass over all node summaries.
+pub(super) fn extract_watched_pod_figures(
+    summaries: &[FetchedNodeStats],
+    watched: &HashSet<&str>,
+) -> HashMap<String, WatchedPodStats> {
+    let mut by_ns: HashMap<String, WatchedPodStats> = HashMap::with_capacity(watched.len());
+
+    for fetched in summaries {
+        for pod in &fetched.summary.pods {
+            let ns = pod.pod_ref.namespace.as_str();
+            if !watched.contains(ns) {
+                continue;
+            }
+            let ns_stats = by_ns.entry(ns.to_string()).or_default();
+
+            if let Some(net) = &pod.network {
+                let (rx, tx) = net.effective_bytes();
+                let entry = ns_stats
+                    .pod_net
+                    .entry(pod.pod_ref.name.clone())
+                    .or_insert(NetSample {
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                        at: fetched.fetched_at,
+                    });
+                entry.rx_bytes = entry.rx_bytes.saturating_add(rx);
+                entry.tx_bytes = entry.tx_bytes.saturating_add(tx);
+            }
+
+            for vol in pod.volume.iter().filter(|v| v.pvc_ref.is_some()) {
+                let entry = ns_stats
+                    .pod_pvc
+                    .entry(pod.pod_ref.name.clone())
+                    .or_default();
+                entry.used_bytes = entry.used_bytes.saturating_add(vol.used_bytes.unwrap_or(0));
+                entry.capacity_bytes = entry
+                    .capacity_bytes
+                    .saturating_add(vol.capacity_bytes.unwrap_or(0));
+            }
         }
     }
 
-    result
-}
-
-/// Cumulative network counters per pod in `namespace`, stamped `at`.
-/// Host-networked pods lack top-level `rxBytes`/`txBytes`;
-/// `effective_bytes()` falls back to summing physical interfaces.
-pub(super) fn extract_pod_network(
-    summaries: &[StatsSummary],
-    namespace: &str,
-    at: Instant,
-) -> HashMap<String, NetSample> {
-    let mut result: HashMap<String, NetSample> = HashMap::new();
-
-    for pod in pods_in(summaries, namespace) {
-        let Some(net) = &pod.network else {
-            continue;
-        };
-        let (rx, tx) = net.effective_bytes();
-        let entry = result.entry(pod.pod_ref.name.clone()).or_insert(NetSample {
-            rx_bytes: 0,
-            tx_bytes: 0,
-            at,
-        });
-        entry.rx_bytes = entry.rx_bytes.saturating_add(rx);
-        entry.tx_bytes = entry.tx_bytes.saturating_add(tx);
-    }
-
-    result
-}
-
-fn pods_in<'a>(
-    summaries: &'a [StatsSummary],
-    namespace: &'a str,
-) -> impl Iterator<Item = &'a PodStatsSummary> {
-    summaries
-        .iter()
-        .flat_map(|summary| &summary.pods)
-        .filter(move |pod| pod.pod_ref.namespace == namespace)
+    by_ns
 }
 
 /// Fetch the kubelet stats summary for a single node via the
@@ -256,38 +282,49 @@ pub(super) async fn fetch_node_stats(
 pub(super) enum StatsList {
     /// The nodes that answered. One that refused is left out silently,
     /// one that failed otherwise is logged and left out.
-    Summaries(Vec<StatsSummary>),
+    Summaries(Vec<FetchedNodeStats>),
     /// Every node refused (no `nodes/proxy` permission); nothing logged.
     Forbidden,
 }
 
 /// Fetch kubelet stats summaries from the given cluster nodes.
 ///
-/// Nodes are fetched concurrently. Individual node failures are logged and
-/// skipped rather than aborting the entire operation, except refusals: when
-/// every node refused, the result is [`StatsList::Forbidden`] for the
-/// caller to report once. Refusals mixed with other failures (nodes that
-/// are down) are not a verdict, so the next poll tries again.
-pub(super) async fn fetch_all_node_stats(client: &Client, nodes: &[Node]) -> StatsList {
+/// Nodes are fetched concurrently within `limit` so large clusters do not
+/// open unbounded HTTP/1.1 TLS connections. Individual node failures are
+/// logged and skipped rather than aborting the entire operation, except
+/// refusals: when every node refused, the result is [`StatsList::Forbidden`]
+/// for the caller to report once. Refusals mixed with other failures (nodes
+/// that are down) are not a verdict, so the next poll tries again.
+pub(super) async fn fetch_all_node_stats(
+    client: &Client,
+    node_names: &[String],
+    limit: &Arc<Semaphore>,
+) -> StatsList {
     let mut tasks = JoinSet::new();
 
-    for node in nodes {
-        let name = node.metadata.name.as_deref().unwrap_or("");
+    for name in node_names {
         if name.is_empty() {
             continue;
         }
         let client = client.clone();
-        let name = name.to_string();
+        let name = name.clone();
+        let limit = Arc::clone(limit);
         tasks.spawn(async move {
+            let _permit = limit.acquire_owned().await.ok();
             match tokio::time::timeout(NODE_STATS_TIMEOUT, fetch_node_stats(&client, &name)).await {
-                Ok(result) => result,
+                Ok(Ok(summary)) => Ok(FetchedNodeStats {
+                    node_name: name,
+                    fetched_at: Instant::now(),
+                    summary,
+                }),
+                Ok(Err(e)) => Err(e),
                 Err(_) => Err(super::error::K8sError::NodeStatsTimeout { node: name }),
             }
         });
     }
 
     let tasks_spawned = tasks.len();
-    let mut summaries = Vec::with_capacity(nodes.len());
+    let mut summaries = Vec::with_capacity(node_names.len());
     let mut refused = 0_usize;
     while let Some(result) = tasks.join_next().await {
         match result {
@@ -323,47 +360,81 @@ mod tests {
         samples.get(pod).map(|s| (s.rx_bytes, s.tx_bytes))
     }
 
-    fn summary_json(json: &str) -> StatsSummary {
-        serde_json::from_str(json).expect("parse stats")
+    fn fetched_json(node_name: &str, json: &str) -> FetchedNodeStats {
+        FetchedNodeStats {
+            node_name: node_name.to_string(),
+            fetched_at: Instant::now(),
+            summary: serde_json::from_str(json).expect("parse stats"),
+        }
     }
 
     #[test]
-    fn cluster_totals_sum_node_networks() {
-        let a = summary_json(r#"{"node": {"network": {"rxBytes": 1, "txBytes": 2}}}"#);
-        let b = summary_json(r#"{"node": {"network": {"rxBytes": 10, "txBytes": 20}}}"#);
-        let no_network = summary_json(r#"{"node": {}}"#);
+    fn extract_node_network_keys_per_node_and_falls_back_to_requested_name() {
+        let a = fetched_json(
+            "n1",
+            r#"{"node": {"nodeName": "n1", "network": {"rxBytes": 1, "txBytes": 2}}}"#,
+        );
+        let b = fetched_json(
+            "n2",
+            r#"{"node": {"network": {"rxBytes": 10, "txBytes": 20}}}"#,
+        );
+        let no_network = fetched_json("n3", r#"{"node": {}}"#);
 
-        let totals = cluster_totals(&[a, b, no_network]);
+        let samples = extract_node_network(&[a, b, no_network]);
 
-        assert_eq!((totals.rx_bytes, totals.tx_bytes), (11, 22));
+        assert_eq!(bytes(&samples, "n1"), Some((1, 2)));
+        assert_eq!(bytes(&samples, "n2"), Some((10, 20)));
+        assert!(!samples.contains_key("n3"));
     }
 
     #[test]
-    fn node_disks_are_keyed_by_node_name() {
-        let named = summary_json(
+    fn node_disks_are_keyed_by_node_name_and_skip_partial_fs() {
+        let named = fetched_json(
+            "n1",
             r#"{"node": {"nodeName": "n1", "fs": {"usedBytes": 10, "capacityBytes": 100}}}"#,
         );
-        let unnamed = summary_json(r#"{"node": {"fs": {"usedBytes": 1, "capacityBytes": 2}}}"#);
-        let no_fs = summary_json(r#"{"node": {"nodeName": "n2"}}"#);
-        let summaries = [named, unnamed, no_fs];
+        let fallback_name = fetched_json(
+            "n-fallback",
+            r#"{"node": {"fs": {"usedBytes": 1, "capacityBytes": 2}}}"#,
+        );
+        let partial_fs = fetched_json(
+            "n-partial",
+            r#"{"node": {"nodeName": "n-partial", "fs": {"usedBytes": 50}}}"#,
+        );
+        let zero_cap = fetched_json(
+            "n-zero",
+            r#"{"node": {"nodeName": "n-zero", "fs": {"usedBytes": 0, "capacityBytes": 0}}}"#,
+        );
+        let no_fs = fetched_json("n2", r#"{"node": {"nodeName": "n2"}}"#);
+        let summaries = [named, fallback_name, partial_fs, zero_cap, no_fs];
 
         let disks = node_disks(&summaries);
 
         assert_eq!(
             disks,
-            HashMap::from([(
-                "n1".to_string(),
-                Capacity {
-                    used_bytes: 10,
-                    capacity_bytes: 100
-                }
-            )])
+            HashMap::from([
+                (
+                    "n1".to_string(),
+                    Capacity {
+                        used_bytes: 10,
+                        capacity_bytes: 100
+                    }
+                ),
+                (
+                    "n-fallback".to_string(),
+                    Capacity {
+                        used_bytes: 1,
+                        capacity_bytes: 2
+                    }
+                ),
+            ])
         );
     }
 
     #[test]
     fn extract_pod_pvc_sums_only_pvc_volumes_in_namespace() {
-        let summary = summary_json(
+        let summary = fetched_json(
+            "n1",
             r#"{"node": {}, "pods": [
                 {"podRef": {"name": "db-0", "namespace": "prod"}, "volume": [
                     {"usedBytes": 5, "capacityBytes": 10, "pvcRef": {"name": "a"}},
@@ -376,7 +447,8 @@ mod tests {
             ]}"#,
         );
 
-        let pvc = extract_pod_pvc(&[summary], "prod");
+        let by_ns = extract_watched_pod_figures(&[summary], &HashSet::from(["prod"]));
+        let pvc = &by_ns["prod"].pod_pvc;
 
         assert_eq!(
             pvc.get("db-0"),
@@ -627,11 +699,12 @@ mod tests {
                 }
             ]
         }"#;
-        let summary: StatsSummary = serde_json::from_str(json).expect("parse");
-        let result = extract_pod_network(&[summary], "prod", Instant::now());
+        let summary = fetched_json("n1", json);
+        let by_ns = extract_watched_pod_figures(&[summary], &HashSet::from(["prod"]));
+        let result = &by_ns["prod"].pod_net;
 
         assert_eq!(result.len(), 1);
-        assert_eq!(bytes(&result, "app-0"), Some((100, 200)));
+        assert_eq!(bytes(result, "app-0"), Some((100, 200)));
         assert!(!result.contains_key("app-1"));
     }
 
@@ -661,6 +734,16 @@ mod tests {
                                 "txBytes": 300000
                             },
                             {
+                                "name": "enp97s0f0np0.100",
+                                "rxBytes": 4444444,
+                                "txBytes": 4444444
+                            },
+                            {
+                                "name": "eth0.200",
+                                "rxBytes": 3333333,
+                                "txBytes": 3333333
+                            },
+                            {
                                 "name": "bond0",
                                 "rxBytes": 9999999,
                                 "txBytes": 9999999
@@ -680,12 +763,13 @@ mod tests {
                 }
             ]
         }"#;
-        let summary: StatsSummary = serde_json::from_str(json).expect("parse");
-        let result = extract_pod_network(&[summary], "default", Instant::now());
+        let summary = fetched_json("n1", json);
+        let by_ns = extract_watched_pod_figures(&[summary], &HashSet::from(["default"]));
+        let result = &by_ns["default"].pod_net;
 
         assert_eq!(result.len(), 1);
-        // Only enp* interfaces are summed (physical NICs)
-        assert_eq!(bytes(&result, "gateway-0"), Some((1_500_000, 2_300_000)));
+        // Only physical NICs (no VLAN sub-interfaces, bonds, or CNI veths) are summed.
+        assert_eq!(bytes(result, "gateway-0"), Some((1_500_000, 2_300_000)));
     }
 
     #[test]
@@ -702,9 +786,10 @@ mod tests {
                 }
             ]
         }"#;
-        let summary: StatsSummary = serde_json::from_str(json).expect("parse");
-        let result = extract_pod_network(&[summary], "default", Instant::now());
+        let summary = fetched_json("n1", json);
+        let by_ns = extract_watched_pod_figures(&[summary], &HashSet::from(["default"]));
+        let result = by_ns.get("default").map(|s| &s.pod_net);
 
-        assert!(result.is_empty());
+        assert!(result.is_none_or(HashMap::is_empty));
     }
 }

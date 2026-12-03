@@ -1,4 +1,4 @@
-//! Launch kubectl/ssh in Warp or Terminal.app.
+//! Launch kubectl/ssh in the configured macOS terminal app.
 //!
 //! Commands are built only from saved server config plus a pod name, and
 //! every interpolated value is checked by [`validate_shell_safe`] before
@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::config::{K8sTarget, SshTarget, expand_tilde};
+use crate::config::{K8sTarget, SshTarget, TerminalApp, expand_tilde};
 
-/// How long the temp script handed to Warp is kept before deletion. Warp
-/// reads it on launch, which can take a while when it is not running yet.
-const WARP_SCRIPT_TTL: Duration = Duration::from_mins(1);
+/// How long a temp script handed to a script-launched terminal (Warp, Ghostty,
+/// `WezTerm`) is kept before deletion. Cold-starting a terminal can take a moment.
+const TEMP_SCRIPT_TTL: Duration = Duration::from_mins(1);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TerminalError {
@@ -102,18 +102,24 @@ pub(crate) fn ssh_command(target: &SshTarget) -> Result<String, TerminalError> {
     Ok(cmd)
 }
 
-/// `kubectl logs -f` invocation for `pod` in `namespace` of a saved cluster.
+/// `kubectl logs` invocation for `pod` in `namespace` of a saved cluster.
+/// Uses `--all-containers=true --prefix=true` so multi-container pods (with
+/// sidecars) work without failing on a missing `-c`. When `previous` is true,
+/// fetches the terminated container's logs with `--previous` instead of `-f`
+/// (kubectl rejects `-f --previous`).
 pub(crate) fn pod_logs_command(
     target: &K8sTarget,
     namespace: &str,
     pod: &str,
+    previous: bool,
 ) -> Result<String, TerminalError> {
     validate_pod_name(pod)?;
     validate_shell_safe(namespace, "namespace")?;
     validate_shell_safe(&target.context, "context")?;
 
+    let mode = if previous { "--previous" } else { "-f" };
     let mut cmd = format!(
-        "kubectl logs -f '{pod}' -n '{namespace}' --context '{}'",
+        "kubectl logs {mode} --all-containers=true --prefix=true --ignore-errors=true '{pod}' -n '{namespace}' --context '{}'",
         target.context
     );
     if let Some(kubeconfig) = &target.kubeconfig {
@@ -126,11 +132,13 @@ pub(crate) fn pod_logs_command(
     Ok(cmd)
 }
 
-pub(crate) fn run_in_terminal(cmd: &str) -> Result<(), TerminalError> {
-    if Path::new("/Applications/Warp.app").exists() {
-        run_in_warp(cmd)
-    } else {
-        run_in_terminal_app(cmd)
+pub(crate) fn run_in_terminal(app: TerminalApp, cmd: &str) -> Result<(), TerminalError> {
+    match app {
+        TerminalApp::Terminal => run_in_terminal_app(cmd),
+        TerminalApp::ITerm2 => run_in_iterm2(cmd),
+        TerminalApp::Warp => run_script_in_app("Warp", false, &[], cmd),
+        TerminalApp::Ghostty => run_script_in_app("Ghostty", true, &["--args", "-e"], cmd),
+        TerminalApp::WezTerm => run_in_wezterm(cmd),
     }
 }
 
@@ -139,7 +147,12 @@ pub(crate) fn run_in_terminal(cmd: &str) -> Result<(), TerminalError> {
 /// failing when two terminal launches land in the same millisecond.
 static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
+/// Create a mode-0700 executable temp script that runs `cmd` in a login shell
+/// (so Homebrew `kubectl` is on `PATH` even when launched from Finder/launchd)
+/// and drops into an interactive login shell afterwards so non-streaming
+/// commands like `kubectl logs --previous` stay readable instead of slamming
+/// the terminal window shut.
+fn write_temp_script(cmd: &str) -> Result<std::path::PathBuf, TerminalError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -164,24 +177,19 @@ fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
             action: "create temp script",
             source,
         })?;
-    file.write_all(format!("#!/bin/bash\n{cmd}\n").as_bytes())
+    let script = format!("#!/bin/zsh -l\n{cmd}\nexec \"${{SHELL:-/bin/zsh}}\" -l\n");
+    file.write_all(script.as_bytes())
         .map_err(|source| TerminalError::Io {
             action: "write temp script",
             source,
         })?;
     drop(file);
+    Ok(tmp)
+}
 
-    std::process::Command::new("open")
-        .args(["-a", "Warp"])
-        .arg(&tmp)
-        .spawn()
-        .map_err(|source| TerminalError::Io {
-            action: "open Warp",
-            source,
-        })?;
-
+fn schedule_script_cleanup(tmp: std::path::PathBuf) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(WARP_SCRIPT_TTL).await;
+        tokio::time::sleep(TEMP_SCRIPT_TTL).await;
         if let Err(e) = tokio::task::spawn_blocking(move || {
             if let Err(err) = std::fs::remove_file(&tmp) {
                 tracing::debug!("failed to remove temp script {}: {err}", tmp.display());
@@ -192,11 +200,83 @@ fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
             tracing::debug!("temp script cleanup task failed: {e}");
         }
     });
+}
+
+fn run_script_in_app(
+    app_name: &'static str,
+    new_instance: bool,
+    extra_args: &[&str],
+    cmd: &str,
+) -> Result<(), TerminalError> {
+    let tmp = write_temp_script(cmd)?;
+    let mut open = std::process::Command::new("open");
+    if new_instance {
+        // macOS `open` drops `--args` when activating an already-running app
+        // unless `-n` is passed.
+        open.arg("-n");
+    }
+    open.args(["-a", app_name]);
+    if !extra_args.is_empty() {
+        open.args(extra_args);
+    }
+    open.arg(&tmp);
+    open.spawn().map_err(|source| TerminalError::Io {
+        action: "open terminal app",
+        source,
+    })?;
+    schedule_script_cleanup(tmp);
+    Ok(())
+}
+
+fn run_in_wezterm(cmd: &str) -> Result<(), TerminalError> {
+    let cli = Path::new("/Applications/WezTerm.app/Contents/MacOS/wezterm");
+    if cli.exists() {
+        let tmp = write_temp_script(cmd)?;
+        std::process::Command::new(cli)
+            .args(["start", "--"])
+            .arg(&tmp)
+            .spawn()
+            .map_err(|source| TerminalError::Io {
+                action: "open WezTerm",
+                source,
+            })?;
+        schedule_script_cleanup(tmp);
+        return Ok(());
+    }
+    run_script_in_app("WezTerm", true, &["--args", "start", "--"], cmd)
+}
+
+fn escape_applescript(cmd: &str) -> Result<String, TerminalError> {
+    if cmd.contains(['\r', '\n']) {
+        return Err(TerminalError::UnsafeCharacters { field: "command" });
+    }
+    Ok(cmd.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn run_in_iterm2(cmd: &str) -> Result<(), TerminalError> {
+    let escaped = escape_applescript(cmd)?;
+    // Use `write text` in a new default-profile session so the user's login
+    // shell PATH is loaded and output stays visible after `--previous` logs.
+    let script = format!(
+        "tell application \"iTerm\"\n\
+         activate\n\
+         set newWin to (create window with default profile)\n\
+         tell current session of newWin to write text \"{escaped}\"\n\
+         end tell"
+    );
+    std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(&script)
+        .spawn()
+        .map_err(|source| TerminalError::Io {
+            action: "open iTerm2",
+            source,
+        })?;
     Ok(())
 }
 
 fn run_in_terminal_app(cmd: &str) -> Result<(), TerminalError> {
-    let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_applescript(cmd)?;
     let script = format!(
         "tell application \"Terminal\"\n\
          activate\n\
@@ -227,6 +307,7 @@ mod tests {
     fn ssh_target(host: &str, user: &str) -> SshTarget {
         SshTarget {
             name: "box".into(),
+            display_name: None,
             host: host.to_string(),
             port: 2222,
             user: user.to_string(),
@@ -239,6 +320,7 @@ mod tests {
             prometheus: None,
             auto_discover: None,
             name: "prod".into(),
+            display_name: None,
             kubeconfig: kubeconfig.map(PathBuf::from),
             context: "prod-ctx".to_string(),
             namespaces: Vec::new(),
@@ -300,18 +382,27 @@ mod tests {
 
     #[test]
     fn pod_logs_command_with_and_without_kubeconfig() {
-        let cmd = pod_logs_command(&k8s_target(None), "s3", "web-1").expect("command");
-        assert_eq!(cmd, "kubectl logs -f 'web-1' -n 's3' --context 'prod-ctx'");
+        let cmd = pod_logs_command(&k8s_target(None), "s3", "web-1", false).expect("command");
+        assert_eq!(
+            cmd,
+            "kubectl logs -f --all-containers=true --prefix=true --ignore-errors=true 'web-1' -n 's3' --context 'prod-ctx'"
+        );
+
+        let prev = pod_logs_command(&k8s_target(None), "s3", "web-1", true).expect("previous");
+        assert_eq!(
+            prev,
+            "kubectl logs --previous --all-containers=true --prefix=true --ignore-errors=true 'web-1' -n 's3' --context 'prod-ctx'"
+        );
 
         let target = k8s_target(Some("/etc/kube/prod"));
-        let cmd = pod_logs_command(&target, "s3", "web-1").expect("command");
+        let cmd = pod_logs_command(&target, "s3", "web-1", false).expect("command");
         assert!(cmd.ends_with(" --kubeconfig '/etc/kube/prod'"), "{cmd}");
     }
 
     #[test]
     fn pod_logs_command_rejects_flag_shaped_pod_and_namespace_names() {
         let target = k8s_target(None);
-        assert!(pod_logs_command(&target, "s3", "--kubeconfig=/evil").is_err());
-        assert!(pod_logs_command(&target, "-n;rm", "web-1").is_err());
+        assert!(pod_logs_command(&target, "s3", "--kubeconfig=/evil", false).is_err());
+        assert!(pod_logs_command(&target, "-n;rm", "web-1", false).is_err());
     }
 }

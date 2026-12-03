@@ -1,17 +1,15 @@
 // App state and everything derived from it: per-card history, restart
 // tracking, health levels, and the "needs attention" list. No DOM here.
 
-import { level, worse } from "./format.js";
+import { level, setThresholds, worse } from "./format.js";
 
 const HISTORY_MAX = 20;
-const ANOMALY_MIN_SAMPLES = 10;
-const ANOMALY_SIGMA = 3;
 
 /** A restart this recent puts the pod on the attention list. */
 const RECENT_RESTART_MS = 60 * 60 * 1000;
 
 /** Pod statuses that mean the pod is not doing its job. */
-const FAILED_STATUSES = new Set([
+export const FAILED_STATUSES = new Set([
   "CrashLoopBackOff",
   "ImagePullBackOff",
   "ErrImagePull",
@@ -41,6 +39,7 @@ export const state = {
 export function setConfig(config) {
   state.servers = config.servers ?? [];
   state.grafanaEnabled = Boolean(config.grafana?.enabled && config.grafana?.url);
+  setThresholds(config.warn_threshold, config.crit_threshold);
   // Drop reports of servers no longer configured, and namespaces no
   // longer watched, right away rather than at the next poll.
   const reports = new Map();
@@ -55,6 +54,11 @@ export function setConfig(config) {
 
 export function serverConfig(name) {
   return state.servers.find((s) => s.name === name) ?? null;
+}
+
+/** A server's user-facing label from config: `display_name` when set, else `name`. */
+export function displayName(name) {
+  return serverConfig(name)?.display_name || name;
 }
 
 export function clusters() {
@@ -257,19 +261,13 @@ function push(series, value) {
 
 function trackRestarts(key, cluster, count, now) {
   const before = state.restarts.get(key);
-  const raisedAt = before && count > before.count ? now : before?.raisedAt ?? 0;
-  state.restarts.set(key, { cluster, count, raisedAt });
-}
-
-/** Whether the newest sample is more than 3σ from the window's mean. */
-export function isAnomaly(series) {
-  if (!series || series.length < ANOMALY_MIN_SAMPLES) {
-    return false;
+  let raisedAt = before?.raisedAt ?? 0;
+  if (before && count > before.count) {
+    raisedAt = now;
+  } else if (before && count < before.count) {
+    raisedAt = 0;
   }
-  const mean = series.reduce((a, b) => a + b, 0) / series.length;
-  const variance = series.reduce((a, v) => a + (v - mean) ** 2, 0) / (series.length - 1);
-  const latest = series[series.length - 1];
-  return Math.abs(latest - mean) > ANOMALY_SIGMA * Math.sqrt(variance);
+  state.restarts.set(key, { cluster, count, raisedAt });
 }
 
 // ── Health ──────────────────────────────────────
@@ -402,12 +400,13 @@ export function workloads(pods) {
 export function attention() {
   const items = [];
   for (const server of state.servers) {
+    const label = displayName(server.name);
     const error = errorOf(server.name);
     if (error) {
       items.push({
         level: "crit",
         icon: "!",
-        title: `${server.name} is offline`,
+        title: `${label} is offline`,
         detail: error,
         go: server.type === "k8s" ? { page: "cluster", cluster: server.name } : null,
       });
@@ -429,16 +428,17 @@ function clusterAttention(cluster) {
   if (!metrics) {
     return [];
   }
+  const label = displayName(cluster);
   const items = [];
   for (const node of metrics.nodes ?? []) {
     const go = { page: "cluster", cluster, tab: "nodes", open: node.name };
     if (!node.ready) {
-      items.push({ level: "crit", icon: "!", title: `${node.name} is not ready`, detail: cluster, go });
+      items.push({ level: "crit", icon: "!", title: `${node.name} is not ready`, detail: label, go });
     } else if (node.problems.length > 0) {
       const problems = node.problems.join(", ");
-      items.push({ level: "crit", icon: "!", title: `${node.name}: ${problems}`, detail: cluster, go });
+      items.push({ level: "crit", icon: "!", title: `${node.name}: ${problems}`, detail: label, go });
     } else if (usageLevel(node.usage) === "crit") {
-      items.push({ level: "crit", icon: "▲", title: `${node.name} is near capacity`, detail: `${cluster} · ${hottest(node.usage)}`, go });
+      items.push({ level: "crit", icon: "▲", title: `${node.name} is near capacity`, detail: `${label} · ${hottest(node.usage)}`, go });
     }
   }
   for (const ns of metrics.namespaces) {
@@ -459,7 +459,7 @@ function resourceAttention(cluster, ns) {
     return [];
   }
   const items = [];
-  const where = `${cluster} / ${ns.name}`;
+  const where = `${displayName(cluster)} / ${ns.name}`;
   const go = { page: "namespace", cluster, namespace: ns.name, tab: "resources" };
   for (const pvc of res.pvcs ?? []) {
     const lvl = pvcLevel(pvc);
@@ -489,7 +489,7 @@ function resourceAttention(cluster, ns) {
 
 function podAttention(cluster, namespace, pod) {
   const go = { page: "namespace", cluster, namespace, open: pod.name };
-  const where = `${cluster} / ${namespace}`;
+  const where = `${displayName(cluster)} / ${namespace}`;
   if (FAILED_STATUSES.has(pod.status)) {
     return { level: "crit", icon: "!", title: `${pod.name}: ${pod.status}`, detail: where, go };
   }
@@ -509,7 +509,7 @@ function hostAttention(name) {
   if (!metrics || usageLevel(metrics) !== "crit") {
     return [];
   }
-  return [{ level: "crit", icon: "▲", title: `${name} is near capacity`, detail: hottest(metrics), go: null }];
+  return [{ level: "crit", icon: "▲", title: `${displayName(name)} is near capacity`, detail: hottest(metrics), go: null }];
 }
 
 function alertAttention() {

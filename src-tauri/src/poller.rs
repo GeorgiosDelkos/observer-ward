@@ -11,13 +11,13 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 use tokio::task::{Id, JoinSet};
 
-use crate::config::{AppConfig, ConfigStore, ServerConfig, ServerName};
+use crate::config::{AppConfig, ConfigStore, ServerConfig, ServerName, Thresholds};
 use crate::error::error_chain;
 use crate::grafana::{AlertSource, TokenEpoch};
 use crate::k8s::K8sBackend;
 use crate::metrics::{
-    Alert, AlertsUpdate, Health, MetricLevel, MetricsUpdate, ServerReport, USAGE_METRICS,
-    has_restarts, newly_firing, online_usage, worst_alert_level, worst_level,
+    Alert, AlertsUpdate, Health, MetricLevel, MetricsUpdate, PodStatus, ServerReport,
+    USAGE_METRICS, newly_firing, online_usage, worst_alert_level, worst_level_with,
 };
 use crate::ssh::SshBackend;
 use crate::tray::{TrayIconKind, TrayState};
@@ -41,6 +41,10 @@ const BACKOFF_DURATION: Duration = Duration::from_mins(2);
 /// recovers by itself.
 const LOGIN_HOLD: Duration = Duration::from_mins(10);
 
+/// How long an observed pod restart keeps the tray in the restart state,
+/// matching `RECENT_RESTART_MS` in the frontend.
+const RECENT_RESTART_WINDOW: Duration = Duration::from_hours(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackoffDecision {
     Ready,
@@ -58,8 +62,8 @@ fn backoff_decision(count: u32, elapsed: Duration) -> BackoffDecision {
     BackoffDecision::Expired
 }
 
-/// Crit always wins over a restart badge so a hot cluster is not
-/// painted as "just a restart" because of a lifetime restartCount.
+/// Crit always wins over a restart badge so a critical outage or hot cluster
+/// is never downgraded to the restart badge.
 fn tray_icon_kind(level: MetricLevel, restarts: bool) -> TrayIconKind {
     match (level, restarts) {
         (MetricLevel::Crit, _) => TrayIconKind::Crit,
@@ -109,20 +113,34 @@ impl FailureState {
     }
 }
 
-/// Servers to contact on the next poll even when held in backoff, because
-/// a login just renewed their credentials. Shared by the login command,
-/// which adds, and the poller, which drains.
 #[derive(Debug, Default)]
-pub(crate) struct RetryNow(Mutex<HashSet<ServerName>>);
+struct RetryPending {
+    /// Servers whose backoff AND cached backend should be reset (e.g. after
+    /// `k8s_login` renews credentials).
+    reconnect: HashSet<ServerName>,
+    /// Manual refresh: clear non-login backoff across all servers without
+    /// dropping healthy connections or RBAC caches.
+    clear_all_backoff: bool,
+}
+
+/// Servers to contact on the next poll even when held in backoff. Shared by
+/// `k8s_login` / `refresh_now` (which add) and the poller (which drains).
+#[derive(Debug, Default)]
+pub(crate) struct RetryNow(Mutex<RetryPending>);
 
 impl RetryNow {
     pub(crate) fn request(&self, name: ServerName) {
-        // The set stays valid whatever panicked while it was held.
-        let mut names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        names.insert(name);
+        // The state stays valid whatever panicked while it was held.
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.reconnect.insert(name);
     }
 
-    fn take(&self) -> HashSet<ServerName> {
+    pub(crate) fn request_all(&self) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.clear_all_backoff = true;
+    }
+
+    fn take(&self) -> RetryPending {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -146,7 +164,9 @@ impl Backend {
     /// other edit means a fresh connection.
     fn adopt(&mut self, server: &ServerConfig) -> bool {
         match (self, server) {
-            (Backend::Ssh(backend), ServerConfig::Ssh(target)) => backend.target() == target,
+            (Backend::Ssh(backend), ServerConfig::Ssh(target)) => {
+                backend.target().same_connection(target)
+            }
             (Backend::K8s(backend), ServerConfig::K8s(target)) => {
                 let same = backend.target().same_connection(target);
                 if same {
@@ -303,11 +323,18 @@ impl ServerPool {
         report
     }
 
-    /// Contact every server `retry` names on this poll, past any backoff,
-    /// rebuilding its cached backend so freshly renewed credentials (e.g. from
-    /// `k8s_login`) take effect immediately and re-probe RBAC.
+    /// Contact servers named in `retry` on this poll past any backoff.
+    /// Login retries also drop the cached backend so freshly renewed
+    /// credentials take effect and re-probe RBAC; manual refreshes only clear
+    /// non-login backoff so healthy connections stay pooled and credential
+    /// plugins waiting for a login do not open unexpected browser windows.
     fn retry_now(&mut self, retry: &RetryNow) {
-        for name in retry.take() {
+        let pending = retry.take();
+        if pending.clear_all_backoff {
+            self.failures
+                .retain(|_, state| needs_login(&state.last_report));
+        }
+        for name in pending.reconnect {
             self.failures.remove(&name);
             self.backends.remove(&name);
         }
@@ -467,6 +494,98 @@ struct Notice {
     body: String,
 }
 
+#[derive(Debug, Clone)]
+struct RestartRecord {
+    cluster: ServerName,
+    count: u32,
+    raised_at: Option<Instant>,
+}
+
+/// Tracks pod restart-count increases over [`RECENT_RESTART_WINDOW`] so the
+/// tray icon and notifications react only to restarts observed while running,
+/// matching the UI's attention list rather than lifetime `restart_count > 0`.
+#[derive(Default)]
+struct RestartTracker {
+    pods: HashMap<String, RestartRecord>,
+}
+
+impl RestartTracker {
+    /// Fold in the current poll's reports and return `(pod_label, count)` for
+    /// every pod whose restart count rose since the last observation.
+    fn observe(&mut self, reports: &[ServerReport], now: Instant) -> Vec<(String, u32)> {
+        let mut seen = HashSet::new();
+        let mut preserved_clusters = HashSet::new();
+        let mut preserved_ns_prefixes = Vec::new();
+        let mut restarted = Vec::new();
+
+        for report in reports {
+            match report {
+                ServerReport::K8s {
+                    name,
+                    health: Health::Online { metrics },
+                } => {
+                    for ns in &metrics.namespaces {
+                        let Some(pods) = &ns.pods else {
+                            preserved_ns_prefixes.push(format!("{name}/{}/", ns.name));
+                            continue;
+                        };
+                        for pod in pods {
+                            let key = format!("{name}/{}/{}", ns.name, pod.name);
+                            seen.insert(key.clone());
+                            let entry = self.pods.entry(key.clone());
+                            match entry {
+                                std::collections::hash_map::Entry::Vacant(slot) => {
+                                    slot.insert(RestartRecord {
+                                        cluster: name.clone(),
+                                        count: pod.restart_count,
+                                        raised_at: None,
+                                    });
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                    let rec = slot.get_mut();
+                                    if pod.restart_count > rec.count {
+                                        rec.raised_at = Some(now);
+                                        restarted.push((key, pod.restart_count));
+                                    } else if pod.restart_count < rec.count {
+                                        // Pod was recreated cleanly under the same name (e.g.
+                                        // StatefulSet): clear any prior restart badge.
+                                        rec.raised_at = None;
+                                    }
+                                    rec.count = pod.restart_count;
+                                }
+                            }
+                        }
+                    }
+                }
+                ServerReport::K8s {
+                    name,
+                    health: Health::Offline { .. },
+                } => {
+                    preserved_clusters.insert(name.clone());
+                }
+                ServerReport::Ssh { .. } => {}
+            }
+        }
+
+        self.pods.retain(|key, rec| {
+            seen.contains(key)
+                || preserved_clusters.contains(&rec.cluster)
+                || preserved_ns_prefixes
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+        });
+
+        restarted
+    }
+
+    fn has_recent(&self, now: Instant) -> bool {
+        self.pods.values().any(|rec| {
+            rec.raised_at
+                .is_some_and(|at| now.saturating_duration_since(at) < RECENT_RESTART_WINDOW)
+        })
+    }
+}
+
 /// Decides which notifications a cycle raises. State is tracked even
 /// while notifications are off, so enabling them does not replay every
 /// warning and alert already showing.
@@ -475,23 +594,35 @@ struct Notifier {
     /// Last levels of each online card. A card that goes offline or
     /// disappears is dropped, so it notifies again when it returns.
     levels: HashMap<String, [MetricLevel; USAGE_METRICS.len()]>,
+    /// Servers currently offline, so an outage notifies once per transition.
+    offline_servers: HashSet<ServerName>,
+    /// Unhealthy nodes keyed by `(cluster, node_name)` -> last problem summary.
+    unhealthy_nodes: HashMap<(ServerName, String), String>,
+    /// Failing pods keyed by `(cluster, "namespace/pod")` -> last failing status.
+    failing_pods: HashMap<(ServerName, String), PodStatus>,
     /// Active alert fingerprints from the last successful Grafana fetch.
     alert_fingerprints: HashSet<String>,
 }
 
 impl Notifier {
     /// A notice for every metric whose level rose since the last cycle.
-    fn metric_notices(&mut self, reports: &[ServerReport]) -> Vec<Notice> {
+    fn metric_notices_with(
+        &mut self,
+        reports: &[ServerReport],
+        thresholds: Thresholds,
+        display_names: &HashMap<&str, &str>,
+    ) -> Vec<Notice> {
         let mut notices = Vec::new();
         let mut levels = HashMap::with_capacity(self.levels.len());
 
         for (label, usage) in online_usage(reports) {
-            let now = usage.levels();
+            let now = usage.levels_with(thresholds);
             let prev = self
                 .levels
                 .get(&label)
                 .copied()
                 .unwrap_or([MetricLevel::Ok; USAGE_METRICS.len()]);
+            let shown = format_display_label(&label, display_names);
             for (((metric, level), prev), value) in USAGE_METRICS
                 .iter()
                 .zip(now)
@@ -500,7 +631,7 @@ impl Notifier {
             {
                 if level > prev {
                     notices.push(Notice {
-                        title: format!("{label}: {metric} {}", level.label()),
+                        title: format!("{shown}: {metric} {}", level.label()),
                         body: format!("{metric} at {value:.0}%"),
                     });
                 }
@@ -533,6 +664,183 @@ impl Notifier {
         notices
     }
 
+    #[cfg(test)]
+    fn metric_notices(&mut self, reports: &[ServerReport]) -> Vec<Notice> {
+        self.metric_notices_with(reports, Thresholds::default(), &HashMap::new())
+    }
+
+    /// Notices for health transitions aligned with the UI's "Needs attention":
+    /// servers going offline, nodes becoming `NotReady` or pressured, pods
+    /// entering a failing status, and observed pod restarts.
+    fn health_notices(
+        &mut self,
+        reports: &[ServerReport],
+        restarted_pods: &[(String, u32)],
+        display_names: &HashMap<&str, &str>,
+    ) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        let mut next_offline = HashSet::new();
+        let mut offline_k8s = HashSet::new();
+        let mut next_nodes = HashMap::new();
+        let mut next_pods = HashMap::new();
+        let mut preserved_ns = Vec::new();
+
+        let shown_server = |name: &ServerName| -> String {
+            display_names
+                .get(name.as_str())
+                .copied()
+                .unwrap_or(name.as_str())
+                .to_string()
+        };
+
+        for report in reports {
+            match report {
+                ServerReport::Ssh {
+                    name,
+                    health: Health::Offline { error, .. },
+                } => {
+                    next_offline.insert(name.clone());
+                    if !self.offline_servers.contains(name) {
+                        notices.push(Notice {
+                            title: format!("{} is offline", shown_server(name)),
+                            body: error.clone(),
+                        });
+                    }
+                }
+                ServerReport::K8s {
+                    name,
+                    health: Health::Offline { error, .. },
+                } => {
+                    next_offline.insert(name.clone());
+                    offline_k8s.insert(name.clone());
+                    if !self.offline_servers.contains(name) {
+                        notices.push(Notice {
+                            title: format!("{name} is offline"),
+                            body: error.clone(),
+                        });
+                    }
+                }
+                ServerReport::K8s {
+                    name,
+                    health: Health::Online { metrics },
+                } => {
+                    let display = shown_server(name);
+                    self.collect_cluster_health_notices(
+                        name,
+                        &display,
+                        metrics,
+                        &mut next_nodes,
+                        &mut next_pods,
+                        &mut preserved_ns,
+                        &mut notices,
+                    );
+                }
+                ServerReport::Ssh {
+                    health: Health::Online { .. },
+                    ..
+                } => {}
+            }
+        }
+
+        // Preserve node/pod failure state across transient cluster outages and
+        // failed pod listings so reconnecting does not replay existing alerts.
+        for ((cluster, node), summary) in &self.unhealthy_nodes {
+            if offline_k8s.contains(cluster) {
+                next_nodes.insert((cluster.clone(), node.clone()), summary.clone());
+            }
+        }
+        for ((cluster, pod_path), &status) in &self.failing_pods {
+            let preserve_ns = preserved_ns
+                .iter()
+                .any(|(c, prefix)| c == cluster && pod_path.starts_with(prefix));
+            if offline_k8s.contains(cluster) || preserve_ns {
+                next_pods.insert((cluster.clone(), pod_path.clone()), status);
+            }
+        }
+
+        // Suppress repeated "restarted" notices while a pod is already tracked
+        // as failing (e.g. CrashLoopBackOff backoff retries).
+        let failing_labels: HashSet<String> = next_pods
+            .keys()
+            .map(|(cluster, pod_path)| format!("{cluster}/{pod_path}"))
+            .collect();
+        for (label, count) in restarted_pods {
+            if failing_labels.contains(label) {
+                continue;
+            }
+            let shown = format_display_label(label, display_names);
+            notices.push(Notice {
+                title: format!("{shown} restarted"),
+                body: if *count == 1 {
+                    "1 restart".to_string()
+                } else {
+                    format!("{count} restarts")
+                },
+            });
+        }
+
+        self.offline_servers = next_offline;
+        self.unhealthy_nodes = next_nodes;
+        self.failing_pods = next_pods;
+        notices
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper splitting K8s node/pod notice loops out of health_notices"
+    )]
+    fn collect_cluster_health_notices(
+        &self,
+        name: &ServerName,
+        display: &str,
+        metrics: &crate::metrics::ClusterMetrics,
+        next_nodes: &mut HashMap<(ServerName, String), String>,
+        next_pods: &mut HashMap<(ServerName, String), PodStatus>,
+        preserved_ns: &mut Vec<(ServerName, String)>,
+        notices: &mut Vec<Notice>,
+    ) {
+        for node in metrics
+            .capacity
+            .iter()
+            .flat_map(|capacity| capacity.nodes.iter())
+        {
+            let Some(summary) = node_issue(node) else {
+                continue;
+            };
+            let key = (name.clone(), node.name.clone());
+            if self.unhealthy_nodes.get(&key) != Some(&summary) {
+                notices.push(Notice {
+                    title: format!("{display} node {}: {summary}", node.name),
+                    body: format!("Node {} requires attention", node.name),
+                });
+            }
+            next_nodes.insert(key, summary);
+        }
+        for ns in &metrics.namespaces {
+            let Some(pods) = &ns.pods else {
+                preserved_ns.push((name.clone(), format!("{}/", ns.name)));
+                continue;
+            };
+            for pod in pods {
+                let Some(status) = pod.status.filter(|s| s.is_failing()) else {
+                    continue;
+                };
+                let pod_path = format!("{}/{}", ns.name, pod.name);
+                let key = (name.clone(), pod_path);
+                if self.failing_pods.get(&key) != Some(&status) {
+                    notices.push(Notice {
+                        title: format!("{display}/{}/{}: {}", ns.name, pod.name, status.as_str()),
+                        body: pod
+                            .last_event
+                            .clone()
+                            .unwrap_or_else(|| status.as_str().to_string()),
+                    });
+                }
+                next_pods.insert(key, status);
+            }
+        }
+    }
+
     /// A notice for every active alert not seen in the last fetch.
     fn alert_notices(&mut self, alerts: &[Alert]) -> Vec<Notice> {
         let notices = newly_firing(&self.alert_fingerprints, alerts)
@@ -557,6 +865,55 @@ impl Notifier {
     fn forget_alerts(&mut self) {
         self.alert_fingerprints.clear();
     }
+}
+
+fn node_issue(node: &crate::metrics::NodeMetrics) -> Option<String> {
+    if !node.ready {
+        Some("Not ready".to_string())
+    } else if !node.problems.is_empty() {
+        Some(
+            node.problems
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    } else {
+        None
+    }
+}
+
+/// Replace the leading server name in a notification label (`server`,
+/// `server node <n>`, or `server/ns/pod`) with its configured `display_name`.
+/// Uses longest-prefix matching against `display_names` so legacy cluster names
+/// containing `/` or `" node "` still resolve unambiguously.
+fn format_display_label(label: &str, display_names: &HashMap<&str, &str>) -> String {
+    if let Some(&display) = display_names.get(label) {
+        return display.to_string();
+    }
+    let mut best: Option<(usize, &str, &str)> = None;
+    for (&server, &display) in display_names {
+        let matched = label
+            .strip_prefix(server)
+            .filter(|rest| rest.starts_with('/') || rest.starts_with(" node "));
+        if let Some(rest) = matched
+            && best.is_none_or(|(len, _, _)| server.len() > len)
+        {
+            best = Some((server.len(), display, rest));
+        }
+    }
+    if let Some((_, display, rest)) = best {
+        return format!("{display}{rest}");
+    }
+    label.to_string()
+}
+
+fn display_name_map(config: &AppConfig) -> HashMap<&str, &str> {
+    config
+        .servers
+        .iter()
+        .map(|s| (s.name().as_str(), s.display_name()))
+        .collect()
 }
 
 /// Inputs the poll loop needs from Tauri setup. Bundled so `Poller::new`
@@ -590,6 +947,7 @@ struct Publisher {
     /// Most recent report per configured server, used to publish partial
     /// snapshots when one slow server is still timing out.
     last_reports: HashMap<ServerName, ServerReport>,
+    restarts: RestartTracker,
     notifier: Notifier,
     last_good_alerts: Option<Arc<AlertsUpdate>>,
     last_alert_level: MetricLevel,
@@ -610,6 +968,7 @@ impl Poller {
                 app: handles.app_handle,
                 config: handles.config,
                 last_reports: HashMap::new(),
+                restarts: RestartTracker::default(),
                 notifier: Notifier::default(),
                 last_good_alerts: None,
                 last_alert_level: MetricLevel::Ok,
@@ -640,6 +999,9 @@ impl Poller {
         let config = self.publisher.config.snapshot().await;
         self.servers.retain(&config.servers);
         let removed_any = self.publisher.retain_reports(&config.servers);
+        // Re-evaluate the tray immediately against cached reports so threshold
+        // edits in Settings update the menu-bar icon before network polls finish.
+        self.publisher.refresh_tray_for_config(&config);
         self.servers.retry_now(&self.retry);
         self.publisher.emit("poll-start", ());
 
@@ -756,17 +1118,28 @@ impl Publisher {
         // workload hidden mid-poll must not notify or reach the tray. This
         // only removes pods; one shown mid-poll returns with the next poll,
         // which `show_workload` wakes at once.
-        hide_workloads(&mut reports, &self.config.snapshot().await);
+        let live_config = self.config.snapshot().await;
+        hide_workloads(&mut reports, &live_config);
 
-        let metric_notices = self.notifier.metric_notices(&reports);
+        let now = Instant::now();
+        let thresholds = live_config.thresholds();
+        let display_names = display_name_map(&live_config);
+        let restarted = self.restarts.observe(&reports, now);
+        let mut notices = self
+            .notifier
+            .metric_notices_with(&reports, thresholds, &display_names);
+        notices.extend(
+            self.notifier
+                .health_notices(&reports, &restarted, &display_names),
+        );
         let update = Arc::new(MetricsUpdate { servers: reports });
         self.publish(&self.latest_metrics, "metrics-update", &update);
         if notifications_enabled {
-            for notice in &metric_notices {
+            for notice in &notices {
                 self.notify(notice);
             }
         }
-        self.update_tray(&update.servers, self.last_alert_level);
+        self.update_tray(&update.servers, self.last_alert_level, thresholds);
     }
 
     async fn publish_alerts(
@@ -788,9 +1161,10 @@ impl Publisher {
             .map_or(&[][..], |good| good.alerts.as_slice());
         let tray_alerts = tray_alerts_after_grafana(alerts.as_deref(), last_good);
         self.last_alert_level = worst_alert_level(tray_alerts);
+        let live_config = self.config.snapshot().await;
         let mut snapshot = self.ordered_reports(servers);
-        hide_workloads(&mut snapshot, &self.config.snapshot().await);
-        self.update_tray(&snapshot, self.last_alert_level);
+        hide_workloads(&mut snapshot, &live_config);
+        self.update_tray(&snapshot, self.last_alert_level, live_config.thresholds());
     }
 
     /// Publish the Grafana result and return the notices it raises. A
@@ -815,7 +1189,18 @@ impl Publisher {
         }
     }
 
-    fn update_tray(&mut self, reports: &[ServerReport], alert_level: MetricLevel) {
+    fn refresh_tray_for_config(&mut self, config: &AppConfig) {
+        let mut snapshot = self.ordered_reports(&config.servers);
+        hide_workloads(&mut snapshot, config);
+        self.update_tray(&snapshot, self.last_alert_level, config.thresholds());
+    }
+
+    fn update_tray(
+        &mut self,
+        reports: &[ServerReport],
+        alert_level: MetricLevel,
+        thresholds: Thresholds,
+    ) {
         let Some(tray) = self.app.try_state::<TrayState>() else {
             return;
         };
@@ -823,8 +1208,8 @@ impl Publisher {
             self.prev_tray = None;
         }
 
-        let level = worst_level(reports).max(alert_level);
-        let kind = tray_icon_kind(level, has_restarts(reports));
+        let level = worst_level_with(reports, thresholds).max(alert_level);
+        let kind = tray_icon_kind(level, self.restarts.has_recent(Instant::now()));
         if self.prev_tray != Some(kind) {
             tray.show_kind(kind);
             self.prev_tray = Some(kind);
@@ -868,7 +1253,7 @@ mod tests {
     use super::*;
     use crate::config::{K8sTarget, SshTarget, WatchedNamespace, WorkloadRef};
     use crate::metrics::tests::{cluster, host, make_alert, metrics_mut, offline, pod, usage};
-    use crate::metrics::{AlertSeverity, AlertState, NamespaceMetrics, PodMetrics};
+    use crate::metrics::{AlertSeverity, AlertState, NamespaceMetrics, PodMetrics, Usage};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
@@ -1027,6 +1412,7 @@ mod tests {
     fn ssh_server(name: &str, host: &str) -> ServerConfig {
         ServerConfig::Ssh(SshTarget {
             name: name.into(),
+            display_name: None,
             host: host.to_string(),
             port: 22,
             user: "ops".to_string(),
@@ -1072,6 +1458,7 @@ mod tests {
             prometheus: None,
             auto_discover: None,
             name: name.into(),
+            display_name: None,
             kubeconfig: None,
             context: "ctx".to_string(),
             namespaces: vec![WatchedNamespace {
@@ -1160,7 +1547,6 @@ mod tests {
                 pod("db-0", 0, Some(usage(1.0, 1.0, 0.0))),
             ]),
         )];
-        assert!(has_restarts(&reports));
         let config = AppConfig {
             servers: vec![k8s_server("prod", [pod_workload("api-1")])],
             ..AppConfig::default()
@@ -1168,10 +1554,147 @@ mod tests {
 
         hide_workloads(&mut reports, &config);
 
-        assert!(!has_restarts(&reports));
-        assert_eq!(worst_level(&reports), MetricLevel::Ok);
+        assert_eq!(
+            worst_level_with(&reports, Thresholds::default()),
+            MetricLevel::Ok
+        );
         let labels: Vec<String> = online_usage(&reports).map(|(label, _)| label).collect();
         assert_eq!(labels, ["prod", "prod/default/db-0"]);
+    }
+
+    #[test]
+    fn restart_tracker_flags_only_recent_deltas_and_expires() {
+        let mut tracker = RestartTracker::default();
+        let t0 = Instant::now();
+        let at = |count| {
+            [cluster(
+                "prod",
+                Usage::default(),
+                Some(vec![pod("gw", count, None)]),
+            )]
+        };
+
+        // First sight with historical restarts is baseline, not a fresh restart.
+        assert_eq!(tracker.observe(&at(5), t0), []);
+        assert!(!tracker.has_recent(t0));
+
+        // Restart count rises: flagged immediately.
+        let t1 = t0 + Duration::from_secs(10);
+        let delta = tracker.observe(&at(6), t1);
+        assert_eq!(delta, [("prod/default/gw".to_string(), 6)]);
+        assert!(tracker.has_recent(t1));
+
+        // Still flagged inside the window, cleared once window elapses.
+        assert!(tracker.has_recent(t1 + Duration::from_secs(3_599)));
+        assert!(!tracker.has_recent(t1 + RECENT_RESTART_WINDOW));
+
+        // Recreated cleanly under the same name (count drops to 0): badge clears immediately.
+        let t2 = t1 + Duration::from_secs(30);
+        assert_eq!(tracker.observe(&at(0), t2), []);
+        assert!(!tracker.has_recent(t2));
+    }
+
+    #[test]
+    fn health_notices_fire_once_per_offline_node_or_pod_transition() {
+        let mut notifier = Notifier::default();
+        let names = HashMap::from([("prod", "Production")]);
+        let down = [offline("prod")];
+        let first = notifier.health_notices(&down, &[], &names);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].title, "Production is offline");
+        assert_eq!(notifier.health_notices(&down, &[], &names), []);
+
+        let mut crashing = pod("api-1", 2, None);
+        crashing.status = Some(PodStatus::CrashLoopBackOff);
+        let healthy_restarted = pod("worker-0", 1, None);
+        let bad = [cluster(
+            "prod",
+            Usage::default(),
+            Some(vec![crashing, healthy_restarted]),
+        )];
+        // CrashLoopBackOff suppresses redundant "restarted" spam for the same pod,
+        // while a running pod that restarted still notifies.
+        let pod_notices = notifier.health_notices(
+            &bad,
+            &[
+                ("prod/default/api-1".to_string(), 2),
+                ("prod/default/worker-0".to_string(), 1),
+            ],
+            &names,
+        );
+        let titles: Vec<&str> = pod_notices.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Production/default/api-1: CrashLoopBackOff",
+                "Production/default/worker-0 restarted"
+            ]
+        );
+        assert_eq!(notifier.health_notices(&bad, &[], &names), []);
+
+        // A transient offline cluster blip must not replay existing failing pods on reconnect.
+        let k8s_down = [ServerReport::K8s {
+            name: "prod".into(),
+            health: Health::Offline {
+                error: "timeout".to_string(),
+                needs_login: false,
+            },
+        }];
+        let _ = notifier.health_notices(&k8s_down, &[], &names);
+        assert_eq!(notifier.health_notices(&bad, &[], &names), []);
+    }
+
+    #[test]
+    fn format_display_label_handles_legacy_slashes_and_spaces() {
+        let names = HashMap::from([
+            ("eu", "Short"),
+            ("eu/prod", "EU Prod"),
+            ("my node 1", "Primary"),
+        ]);
+        assert_eq!(
+            format_display_label("eu/prod/default/api-1", &names),
+            "EU Prod/default/api-1"
+        );
+        assert_eq!(
+            format_display_label("my node 1 node worker-0", &names),
+            "Primary node worker-0"
+        );
+        assert_eq!(format_display_label("eu/prod", &names), "EU Prod");
+    }
+
+    #[test]
+    fn manual_refresh_clears_normal_backoff_but_keeps_login_hold() {
+        let mut pool = ServerPool::default();
+        let ssh = ssh_server("bastion", "10.0.0.1");
+        for _ in 0..BACKOFF_THRESHOLD {
+            pool.record(&ssh, &offline("bastion"));
+        }
+        let k8s = k8s_server("prod", []);
+        pool.record(
+            &k8s,
+            &ServerReport::K8s {
+                name: "prod".into(),
+                health: Health::Offline {
+                    error: "expired".to_string(),
+                    needs_login: true,
+                },
+            },
+        );
+        assert!(pool.backoff_report(&ssh).is_some());
+        assert!(pool.backoff_report(&k8s).is_some());
+
+        let retry = RetryNow::default();
+        retry.request_all();
+        pool.retry_now(&retry);
+
+        assert!(
+            pool.backoff_report(&ssh).is_none(),
+            "normal backoff cleared"
+        );
+        assert!(
+            pool.backoff_report(&k8s).is_some(),
+            "login hold preserved until explicit login"
+        );
     }
 
     #[test]

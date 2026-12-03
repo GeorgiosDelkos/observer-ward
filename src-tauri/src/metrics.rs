@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::config::{K8sTarget, ServerName, WorkloadRef};
+use crate::config::{K8sTarget, ServerName, Thresholds, WorkloadRef};
 
 /// Event payload sent to the frontend as `metrics-update`.
 #[derive(Debug, Clone, Serialize)]
@@ -316,6 +316,18 @@ pub(crate) enum NodeProblem {
     NetworkUnavailable,
 }
 
+impl NodeProblem {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryPressure => "MemoryPressure",
+            Self::DiskPressure => "DiskPressure",
+            Self::PidPressure => "PIDPressure",
+            Self::NetworkUnavailable => "NetworkUnavailable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct NamespaceMetrics {
     pub(crate) name: String,
@@ -518,6 +530,37 @@ pub(crate) enum PodStatus {
     OomKilled,
 }
 
+impl PodStatus {
+    /// Statuses that mean the pod is broken (matches `FAILED_STATUSES` in the UI).
+    #[must_use]
+    pub(crate) const fn is_failing(self) -> bool {
+        matches!(
+            self,
+            Self::CrashLoopBackOff
+                | Self::ImagePullBackOff
+                | Self::ErrImagePull
+                | Self::OomKilled
+                | Self::Failed
+                | Self::Unknown
+        )
+    }
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Unknown => "Unknown",
+            Self::CrashLoopBackOff => "CrashLoopBackOff",
+            Self::ImagePullBackOff => "ImagePullBackOff",
+            Self::ErrImagePull => "ErrImagePull",
+            Self::OomKilled => "OOMKilled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum MetricLevel {
     Ok,
@@ -536,19 +579,26 @@ impl MetricLevel {
     }
 }
 
-/// Thresholds shared with the frontend bars: green < 60, amber < 85.
+/// Classify a percentage against configurable `thresholds` (default: 60 / 85).
 #[must_use]
-pub(crate) fn classify_level(percent: f64) -> MetricLevel {
-    if percent >= 85.0 {
+pub(crate) fn classify_level_with(percent: f64, thresholds: Thresholds) -> MetricLevel {
+    if percent >= thresholds.crit {
         MetricLevel::Crit
-    } else if percent >= 60.0 {
+    } else if percent >= thresholds.warn {
         MetricLevel::Warn
     } else {
         MetricLevel::Ok
     }
 }
 
-/// The metric names, in the order of [`Usage::levels`].
+/// Thresholds shared with the frontend bars: default green < 60, amber < 85.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn classify_level(percent: f64) -> MetricLevel {
+    classify_level_with(percent, Thresholds::default())
+}
+
+/// The metric names, in the order of [`Usage::levels_with`].
 pub(crate) const USAGE_METRICS: [&str; 3] = ["CPU", "MEM", "DISK"];
 
 impl Usage {
@@ -558,8 +608,15 @@ impl Usage {
     }
 
     #[must_use]
+    pub(crate) fn levels_with(&self, thresholds: Thresholds) -> [MetricLevel; USAGE_METRICS.len()] {
+        self.percents()
+            .map(|value| classify_level_with(value, thresholds))
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub(crate) fn levels(&self) -> [MetricLevel; USAGE_METRICS.len()] {
-        self.percents().map(classify_level)
+        self.levels_with(Thresholds::default())
     }
 }
 
@@ -613,36 +670,50 @@ pub(crate) fn online_usage(reports: &[ServerReport]) -> impl Iterator<Item = (St
     })
 }
 
-fn max_usage_level(worst: MetricLevel, usage: Usage) -> MetricLevel {
-    usage.levels().into_iter().fold(worst, Ord::max)
+fn max_usage_level(worst: MetricLevel, usage: Usage, thresholds: Thresholds) -> MetricLevel {
+    usage
+        .levels_with(thresholds)
+        .into_iter()
+        .fold(worst, Ord::max)
 }
 
 #[must_use]
-pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
+pub(crate) fn worst_level_with(reports: &[ServerReport], thresholds: Thresholds) -> MetricLevel {
     let mut worst = MetricLevel::Ok;
     for report in reports {
         match report {
             ServerReport::Ssh {
                 health: Health::Online { metrics },
                 ..
-            } => worst = max_usage_level(worst, metrics.usage),
+            } => worst = max_usage_level(worst, metrics.usage, thresholds),
             ServerReport::K8s {
                 health: Health::Online { metrics },
                 ..
             } => {
                 if let Some(capacity) = &metrics.capacity {
-                    worst = max_usage_level(worst, capacity.usage.usage);
-                    if capacity.nodes.len() > 1 {
-                        for node in &capacity.nodes {
-                            if let Some(usage) = node.usage {
-                                worst = max_usage_level(worst, usage.usage);
-                            }
+                    worst = max_usage_level(worst, capacity.usage.usage, thresholds);
+                    for node in &capacity.nodes {
+                        if !node.ready || !node.problems.is_empty() {
+                            return MetricLevel::Crit;
+                        }
+                        if capacity.nodes.len() > 1
+                            && let Some(usage) = node.usage
+                        {
+                            worst = max_usage_level(worst, usage.usage, thresholds);
                         }
                     }
                 }
                 for (_, pod) in metrics.pods() {
+                    if let Some(status) = pod.status {
+                        if status.is_failing() {
+                            return MetricLevel::Crit;
+                        }
+                        if status == PodStatus::Pending {
+                            worst = worst.max(MetricLevel::Warn);
+                        }
+                    }
                     if let Some(usage) = pod.usage {
-                        worst = max_usage_level(worst, usage.usage);
+                        worst = max_usage_level(worst, usage.usage, thresholds);
                     }
                 }
                 for namespace in &metrics.namespaces {
@@ -675,7 +746,7 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
             | ServerReport::K8s {
                 health: Health::Offline { .. },
                 ..
-            } => {}
+            } => return MetricLevel::Crit,
         }
         if worst == MetricLevel::Crit {
             break;
@@ -684,20 +755,10 @@ pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
     worst
 }
 
-/// Whether any pod of an online cluster has restarted.
+#[cfg(test)]
 #[must_use]
-pub(crate) fn has_restarts(reports: &[ServerReport]) -> bool {
-    reports.iter().any(|report| match report {
-        ServerReport::K8s {
-            health: Health::Online { metrics },
-            ..
-        } => metrics.pods().any(|(_, pod)| pod.restart_count > 0),
-        ServerReport::K8s {
-            health: Health::Offline { .. },
-            ..
-        }
-        | ServerReport::Ssh { .. } => false,
-    })
+pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
+    worst_level_with(reports, Thresholds::default())
 }
 
 /// Severity of a Grafana alert, derived from the conventional
@@ -961,6 +1022,7 @@ pub(crate) mod tests {
             prometheus: None,
             auto_discover: None,
             name: "prod".into(),
+            display_name: None,
             kubeconfig: None,
             context: "ctx".to_string(),
             namespaces: vec![
@@ -1098,11 +1160,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn worst_level_covers_hosts_clusters_and_pods_but_not_offline() {
+    fn worst_level_covers_hosts_clusters_pods_and_offline() {
         assert_eq!(worst_level(&[]), MetricLevel::Ok);
         assert_eq!(
-            worst_level(&[host("a", usage(10.0, 70.0, 0.0)), offline("b")]),
+            worst_level(&[host("a", usage(10.0, 70.0, 0.0))]),
             MetricLevel::Warn
+        );
+        assert_eq!(
+            worst_level(&[host("a", usage(10.0, 70.0, 0.0)), offline("b")]),
+            MetricLevel::Crit
         );
 
         let hot_pod = pod("web", 0, Some(usage(95.0, 0.0, 0.0)));
@@ -1149,19 +1215,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn has_restarts_only_counts_online_cluster_pods() {
-        assert!(!has_restarts(&[]));
-        assert!(!has_restarts(&[cluster(
-            "p",
-            Usage::default(),
-            Some(vec![pod("a", 0, None)])
-        )]));
-        assert!(has_restarts(&[cluster(
-            "p",
-            Usage::default(),
-            Some(vec![pod("a", 3, None)])
-        )]));
-        assert!(!has_restarts(&[cluster("p", Usage::default(), None)]));
+    fn worst_level_counts_offline_unhealthy_nodes_and_failing_pods() {
+        assert_eq!(worst_level(&[offline("down")]), MetricLevel::Crit);
+
+        let mut not_ready_cluster = cluster("prod", Usage::default(), Some(vec![]));
+        let mut bad_node = node("n1", Usage::default());
+        bad_node.ready = false;
+        nodes_mut(&mut not_ready_cluster).push(bad_node);
+        assert_eq!(worst_level(&[not_ready_cluster]), MetricLevel::Crit);
+
+        let mut pressured = cluster("prod", Usage::default(), Some(vec![]));
+        let mut p_node = node("n1", Usage::default());
+        p_node.problems = vec![NodeProblem::DiskPressure];
+        nodes_mut(&mut pressured).push(p_node);
+        assert_eq!(worst_level(&[pressured]), MetricLevel::Crit);
+
+        let mut crashing = pod("api-1", 0, None);
+        crashing.status = Some(PodStatus::CrashLoopBackOff);
+        assert_eq!(
+            worst_level(&[cluster("prod", Usage::default(), Some(vec![crashing]))]),
+            MetricLevel::Crit
+        );
+
+        let mut pending = pod("api-2", 0, None);
+        pending.status = Some(PodStatus::Pending);
+        assert_eq!(
+            worst_level(&[cluster("prod", Usage::default(), Some(vec![pending]))]),
+            MetricLevel::Warn
+        );
     }
 
     #[test]
@@ -1314,9 +1395,8 @@ pub(crate) mod tests {
         // NaN usage must stay Ok on both paths.
         let nan_host = host("nan", usage(f64::NAN, 10.0, 10.0));
 
-        let cases: [Vec<ServerReport>; 6] = [
+        let cases: [Vec<ServerReport>; 5] = [
             vec![],
-            vec![offline("down")],
             vec![single_node],
             vec![multi_node],
             vec![ns_only],

@@ -14,12 +14,79 @@ const FOREGROUND_POLL_SECS: std::ops::RangeInclusive<u64> = 5..=120;
 /// Accepted background poll interval, matching the settings form.
 const BACKGROUND_POLL_SECS: std::ops::RangeInclusive<u64> = 30..=600;
 
+/// Accepted threshold percentages (`warn` must be strictly less than `crit`).
+const WARN_THRESHOLD_RANGE: std::ops::RangeInclusive<u8> = 1..=98;
+const CRIT_THRESHOLD_RANGE: std::ops::RangeInclusive<u8> = 2..=99;
+
+/// Warning and critical usage thresholds, in percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Thresholds {
+    pub(crate) warn: f64,
+    pub(crate) crit: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            warn: f64::from(default_warn_threshold()),
+            crit: f64::from(default_crit_threshold()),
+        }
+    }
+}
+
+/// Terminal emulator used for `ssh` and `kubectl logs` commands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TerminalApp {
+    #[default]
+    Terminal,
+    Warp,
+    ITerm2,
+    Ghostty,
+    WezTerm,
+}
+
+impl<'de> Deserialize<'de> for TerminalApp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "terminal" | "terminal.app" => Ok(Self::Terminal),
+            "warp" => Ok(Self::Warp),
+            "iterm2" | "iterm" => Ok(Self::ITerm2),
+            "ghostty" => Ok(Self::Ghostty),
+            "wezterm" => Ok(Self::WezTerm),
+            other => {
+                tracing::warn!("unknown terminal '{other}' in config; falling back to Terminal");
+                Ok(Self::default())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AppConfig {
     #[serde(default = "default_foreground_poll")]
     pub(crate) foreground_poll_secs: u64,
     #[serde(default = "default_background_poll")]
     pub(crate) background_poll_secs: u64,
+    #[serde(default = "default_warn_threshold")]
+    pub(crate) warn_threshold: u8,
+    #[serde(default = "default_crit_threshold")]
+    pub(crate) crit_threshold: u8,
+    #[serde(default)]
+    pub(crate) terminal: TerminalApp,
+    /// Optional global shortcut (e.g. `CmdOrCtrl+Shift+O`) that toggles the
+    /// popover from anywhere. Unset by default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_trimmed_option"
+    )]
+    pub(crate) global_shortcut: Option<String>,
     #[serde(default)]
     pub(crate) servers: Vec<ServerConfig>,
     #[serde(default)]
@@ -36,11 +103,23 @@ fn default_background_poll() -> u64 {
     300
 }
 
+fn default_warn_threshold() -> u8 {
+    60
+}
+
+fn default_crit_threshold() -> u8 {
+    85
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             foreground_poll_secs: default_foreground_poll(),
             background_poll_secs: default_background_poll(),
+            warn_threshold: default_warn_threshold(),
+            crit_threshold: default_crit_threshold(),
+            terminal: TerminalApp::default(),
+            global_shortcut: None,
             servers: Vec::new(),
             notifications_enabled: false,
             grafana: None,
@@ -49,6 +128,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Effective usage thresholds, clamped so a hand-edited config stays
+    /// ordered (`warn < crit`) and in range.
+    #[must_use]
+    pub(crate) fn thresholds(&self) -> Thresholds {
+        let crit = self
+            .crit_threshold
+            .clamp(*CRIT_THRESHOLD_RANGE.start(), *CRIT_THRESHOLD_RANGE.end());
+        let warn = self
+            .warn_threshold
+            .clamp(*WARN_THRESHOLD_RANGE.start(), crit.saturating_sub(1));
+        Thresholds {
+            warn: f64::from(warn),
+            crit: f64::from(crit),
+        }
+    }
     /// Poll interval while the popover is open. Clamped, since a file
     /// edited by hand may hold any value.
     #[must_use]
@@ -173,6 +267,11 @@ impl AppConfig {
         if intervals_changed {
             check_intervals(self)?;
         }
+        let thresholds_changed = self.warn_threshold != previous.warn_threshold
+            || self.crit_threshold != previous.crit_threshold;
+        if thresholds_changed {
+            check_thresholds(self)?;
+        }
 
         for server in &self.servers {
             // Only the name is checked, so a server already there under the
@@ -231,6 +330,29 @@ fn check_intervals(config: &AppConfig) -> Result<(), ConfigError> {
             BACKGROUND_POLL_SECS.start(),
             BACKGROUND_POLL_SECS.end()
         )));
+    }
+    Ok(())
+}
+
+fn check_thresholds(config: &AppConfig) -> Result<(), ConfigError> {
+    if !WARN_THRESHOLD_RANGE.contains(&config.warn_threshold) {
+        return Err(invalid(format!(
+            "warn threshold must be {}-{}%",
+            WARN_THRESHOLD_RANGE.start(),
+            WARN_THRESHOLD_RANGE.end()
+        )));
+    }
+    if !CRIT_THRESHOLD_RANGE.contains(&config.crit_threshold) {
+        return Err(invalid(format!(
+            "critical threshold must be {}-{}%",
+            CRIT_THRESHOLD_RANGE.start(),
+            CRIT_THRESHOLD_RANGE.end()
+        )));
+    }
+    if config.warn_threshold >= config.crit_threshold {
+        return Err(invalid(
+            "warn threshold must be lower than critical threshold".to_string(),
+        ));
     }
     Ok(())
 }
@@ -330,6 +452,9 @@ pub(crate) enum ServerConfig {
 #[serde(from = "K8sTargetFile")]
 pub(crate) struct K8sTarget {
     pub(crate) name: ServerName,
+    /// Optional user-facing label shown in the UI and notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display_name: Option<String>,
     /// `None` uses `$KUBECONFIG` / `~/.kube/config`. May start with `~/`.
     pub(crate) kubeconfig: Option<PathBuf>,
     pub(crate) context: String,
@@ -423,6 +548,7 @@ impl K8sTarget {
         // Destructured so a new field must be classified here.
         let K8sTarget {
             name,
+            display_name: _,
             kubeconfig: _,
             context: _,
             namespaces: _,
@@ -437,7 +563,7 @@ impl K8sTarget {
     /// either entry is named. Paths are compared with `~` expanded; a
     /// missing kubeconfig only matches another missing one, since what it
     /// falls back to depends on `$KUBECONFIG`.
-    fn same_cluster(&self, other: &K8sTarget) -> bool {
+    pub(crate) fn same_cluster(&self, other: &K8sTarget) -> bool {
         let path = |t: &K8sTarget| t.kubeconfig.as_deref().map(expand_tilde);
         self.context == other.context && path(self) == path(other)
     }
@@ -510,6 +636,8 @@ pub(crate) struct WatchedNamespace {
 #[derive(Deserialize)]
 struct K8sTargetFile {
     name: ServerName,
+    #[serde(default)]
+    display_name: Option<String>,
     kubeconfig: Option<PathBuf>,
     context: String,
     #[serde(default)]
@@ -536,8 +664,11 @@ impl From<K8sTargetFile> for K8sTarget {
                 })
                 .ok()
         });
+        let display_name = clean_display_name(file.display_name)
+            .filter(|label| label.as_str() != file.name.as_str());
         let mut target = Self {
             name: file.name,
+            display_name,
             kubeconfig: file.kubeconfig,
             context: file.context,
             namespaces: Vec::new(),
@@ -568,24 +699,98 @@ pub(crate) struct WorkloadRef {
     pub(crate) name: String,
 }
 
+/// Maximum characters allowed for a user-facing `display_name`.
+pub(crate) const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+/// Trim whitespace, drop ASCII/Unicode control characters, and cap length.
+pub(crate) fn clean_display_name(raw: Option<String>) -> Option<String> {
+    raw.map(|s| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(MAX_DISPLAY_NAME_CHARS)
+            .collect::<String>()
+    })
+    .filter(|s| !s.is_empty())
+}
+
 /// An SSH host reached with key or `ssh-agent` authentication.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "SshTargetFile")]
 pub(crate) struct SshTarget {
     pub(crate) name: ServerName,
+    /// Optional user-facing label shown in the UI and notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display_name: Option<String>,
     pub(crate) host: String,
     #[serde(default = "default_ssh_port")]
     pub(crate) port: u16,
     pub(crate) user: String,
     /// Private key file. May start with `~/`. When omitted or blank,
     /// authentication uses `ssh-agent` (`$SSH_AUTH_SOCK`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_path"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key_path: Option<PathBuf>,
 }
 
+#[derive(Deserialize)]
+struct SshTargetFile {
+    name: ServerName,
+    #[serde(default)]
+    display_name: Option<String>,
+    host: String,
+    #[serde(default = "default_ssh_port")]
+    port: u16,
+    user: String,
+    #[serde(default, deserialize_with = "deserialize_optional_path")]
+    key_path: Option<PathBuf>,
+}
+
+impl From<SshTargetFile> for SshTarget {
+    fn from(file: SshTargetFile) -> Self {
+        let display_name = clean_display_name(file.display_name)
+            .filter(|label| label.as_str() != file.name.as_str());
+        Self {
+            name: file.name,
+            display_name,
+            host: file.host,
+            port: file.port,
+            user: file.user,
+            key_path: file.key_path,
+        }
+    }
+}
+
+impl SshTarget {
+    /// Whether `other` connects to the same host/user/key, ignoring visual
+    /// metadata like `display_name`.
+    #[must_use]
+    pub(crate) fn same_connection(&self, other: &SshTarget) -> bool {
+        let SshTarget {
+            name,
+            display_name: _,
+            host,
+            port,
+            user,
+            key_path,
+        } = self;
+        *name == other.name
+            && *host == other.host
+            && *port == other.port
+            && *user == other.user
+            && *key_path == other.key_path
+    }
+}
+
+fn deserialize_trimmed_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
 fn deserialize_optional_path<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -610,13 +815,34 @@ impl ServerConfig {
         }
     }
 
+    /// User-facing label: `display_name` when set, otherwise `name`.
+    #[must_use]
+    pub(crate) fn display_name(&self) -> &str {
+        let custom = match self {
+            ServerConfig::K8s(target) => target.display_name.as_deref(),
+            ServerConfig::Ssh(target) => target.display_name.as_deref(),
+        };
+        custom
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.name().as_str())
+    }
+
+    pub(crate) fn set_display_name(&mut self, display_name: Option<String>) {
+        let cleaned =
+            clean_display_name(display_name).filter(|label| label.as_str() != self.name().as_str());
+        match self {
+            ServerConfig::K8s(target) => target.display_name = cleaned,
+            ServerConfig::Ssh(target) => target.display_name = cleaned,
+        }
+    }
+
     /// Whether `other` connects to the same place; see
-    /// [`K8sTarget::same_connection`].
+    /// [`K8sTarget::same_connection`] and [`SshTarget::same_connection`].
     #[must_use]
     pub(crate) fn same_connection(&self, other: &ServerConfig) -> bool {
         match (self, other) {
             (ServerConfig::K8s(a), ServerConfig::K8s(b)) => a.same_connection(b),
-            (ServerConfig::Ssh(a), ServerConfig::Ssh(b)) => a == b,
+            (ServerConfig::Ssh(a), ServerConfig::Ssh(b)) => a.same_connection(b),
             (ServerConfig::K8s(_), ServerConfig::Ssh(_))
             | (ServerConfig::Ssh(_), ServerConfig::K8s(_)) => false,
         }
@@ -681,6 +907,14 @@ pub(crate) enum ConfigError {
 pub(crate) struct Settings {
     pub(crate) foreground_poll_secs: u64,
     pub(crate) background_poll_secs: u64,
+    #[serde(default = "default_warn_threshold")]
+    pub(crate) warn_threshold: u8,
+    #[serde(default = "default_crit_threshold")]
+    pub(crate) crit_threshold: u8,
+    #[serde(default)]
+    pub(crate) terminal: TerminalApp,
+    #[serde(default, deserialize_with = "deserialize_trimmed_option")]
+    pub(crate) global_shortcut: Option<String>,
     pub(crate) notifications_enabled: bool,
     pub(crate) grafana: Option<GrafanaConfig>,
 }
@@ -689,6 +923,10 @@ impl Settings {
     pub(crate) fn apply_to(self, config: &mut AppConfig) {
         config.foreground_poll_secs = self.foreground_poll_secs;
         config.background_poll_secs = self.background_poll_secs;
+        config.warn_threshold = self.warn_threshold;
+        config.crit_threshold = self.crit_threshold;
+        config.terminal = self.terminal;
+        config.global_shortcut = self.global_shortcut;
         config.notifications_enabled = self.notifications_enabled;
         config.grafana = self.grafana;
     }
@@ -901,6 +1139,7 @@ mod tests {
     fn ssh(name: &str) -> ServerConfig {
         ServerConfig::Ssh(SshTarget {
             name: name.into(),
+            display_name: None,
             host: "10.0.0.5".to_string(),
             port: 22,
             user: "deploy".to_string(),
@@ -913,6 +1152,7 @@ mod tests {
             prometheus: None,
             auto_discover: None,
             name: name.into(),
+            display_name: None,
             kubeconfig: None,
             context: "ctx".to_string(),
             namespaces: vec![watched("default")],
@@ -1547,6 +1787,10 @@ mod tests {
         let settings = Settings {
             foreground_poll_secs: 20,
             background_poll_secs: 120,
+            warn_threshold: 70,
+            crit_threshold: 90,
+            terminal: TerminalApp::ITerm2,
+            global_shortcut: Some("CmdOrCtrl+Shift+O".to_string()),
             notifications_enabled: true,
             grafana: None,
         };
@@ -1554,8 +1798,69 @@ mod tests {
         settings.apply_to(&mut config);
 
         assert_eq!(config.foreground_poll_secs, 20);
+        assert_eq!(config.warn_threshold, 70);
+        assert_eq!(config.crit_threshold, 90);
+        assert_eq!(config.terminal, TerminalApp::ITerm2);
         assert!(config.notifications_enabled);
         assert_eq!(config.servers.len(), 1);
+    }
+
+    #[test]
+    fn thresholds_validate_and_clamp_safely() {
+        let base = AppConfig::default();
+        let mut inverted = base.clone();
+        inverted.warn_threshold = 85;
+        inverted.crit_threshold = 85;
+        assert!(inverted.validate_change_from(&base).is_err());
+
+        let mut ok = base.clone();
+        ok.warn_threshold = 70;
+        ok.crit_threshold = 90;
+        ok.validate_change_from(&base).expect("valid thresholds");
+        let t = ok.thresholds();
+        assert!((t.warn - 70.0).abs() < f64::EPSILON);
+        assert!((t.crit - 90.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn display_name_falls_back_to_name_and_keeps_connection() {
+        let mut server = ssh("bastion");
+        assert_eq!(server.display_name(), "bastion");
+        let original = server.clone();
+        server.set_display_name(Some("  Prod Bastion  ".to_string()));
+        assert_eq!(server.display_name(), "Prod Bastion");
+        assert!(server.same_connection(&original));
+
+        // Setting display_name equal to name clears it.
+        server.set_display_name(Some("bastion".to_string()));
+        assert_eq!(server.display_name(), "bastion");
+
+        // Control chars are stripped, length is capped, and deserialization normalizes == name.
+        server.set_display_name(Some(format!("Prod\n\r{}", "x".repeat(100))));
+        assert!(!server.display_name().contains('\n'));
+        assert_eq!(
+            server.display_name().chars().count(),
+            MAX_DISPLAY_NAME_CHARS
+        );
+
+        let same_name: ServerConfig = serde_json::from_str(
+            r#"{"type":"ssh","name":"box","display_name":"box","host":"h","user":"u"}"#,
+        )
+        .expect("deserialize");
+        assert!(
+            serde_json::to_value(&same_name)
+                .expect("json")
+                .get("display_name")
+                .is_none()
+        );
+
+        // Unknown terminal in a hand-edited config falls back to Terminal instead of failing load.
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"terminal":"iTerm2"}"#).expect("case-insensitive terminal");
+        assert_eq!(cfg.terminal, TerminalApp::ITerm2);
+        let fallback: AppConfig =
+            serde_json::from_str(r#"{"terminal":"Alacritty"}"#).expect("unknown falls back");
+        assert_eq!(fallback.terminal, TerminalApp::Terminal);
     }
 
     #[test]

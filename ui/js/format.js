@@ -4,12 +4,23 @@ const KIB = 1024;
 const GIB = KIB ** 3;
 const TIB = KIB ** 4;
 
-/** Thresholds shared with the backend (`classify_level`): green < 60, amber < 85. */
+let warnThreshold = 60;
+let critThreshold = 85;
+
+/** Update usage thresholds from config (validated and clamped defensively). */
+export function setThresholds(warn, crit) {
+  const c = Number.isFinite(crit) ? Math.min(99, Math.max(2, Math.round(crit))) : 85;
+  const w = Math.min(c - 1, Number.isFinite(warn) ? Math.max(1, Math.round(warn)) : 60);
+  warnThreshold = w;
+  critThreshold = c;
+}
+
+/** Thresholds shared with the backend (`classify_level_with`): default green < 60, amber < 85. */
 export function level(percent) {
-  if (percent >= 85) {
+  if (percent >= critThreshold) {
     return "crit";
   }
-  if (percent >= 60) {
+  if (percent >= warnThreshold) {
     return "warn";
   }
   return "ok";

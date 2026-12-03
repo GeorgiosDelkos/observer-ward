@@ -10,19 +10,37 @@ import {
   middle,
   ofCeiling,
   percentText,
+  setThresholds,
   worse,
 } from "../../ui/js/format.js";
 
 const GiB = 1024 ** 3;
 const TiB = 1024 ** 4;
 
-test("levels follow the backend thresholds", () => {
-  assert.equal(level(59.9), "ok");
-  assert.equal(level(60), "warn");
-  assert.equal(level(84.9), "warn");
-  assert.equal(level(85), "crit");
-  assert.equal(worse("ok", "warn"), "warn");
-  assert.equal(worse("crit", "warn"), "crit");
+test("levels follow the backend thresholds and update via setThresholds", () => {
+  try {
+    setThresholds(60, 85);
+    assert.equal(level(59.9), "ok");
+    assert.equal(level(60), "warn");
+    assert.equal(level(84.9), "warn");
+    assert.equal(level(85), "crit");
+    assert.equal(worse("ok", "warn"), "warn");
+    assert.equal(worse("crit", "warn"), "crit");
+
+    setThresholds(75, 92);
+    assert.equal(level(74), "ok");
+    assert.equal(level(75), "warn");
+    assert.equal(level(91), "warn");
+    assert.equal(level(92), "crit");
+
+    // Non-finite warn clamps below crit instead of inverting thresholds.
+    setThresholds(undefined, 50);
+    assert.equal(level(48), "ok");
+    assert.equal(level(49), "warn");
+    assert.equal(level(50), "crit");
+  } finally {
+    setThresholds(60, 85);
+  }
 });
 
 test("capacity shares a unit when it can, and names both when not", () => {

@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use super::error::K8sError;
 
-/// Lean deserialization view of `core/v1 Event`: skips `message`, `source`,
+/// Lean deserialization view of `core/v1 Event`: skips `source`,
 /// `reportingComponent`, and extra `involvedObject` fields that are never read.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +28,8 @@ struct PodEvent {
     type_: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
     #[serde(default)]
     last_timestamp: Option<Time>,
     #[serde(default)]
@@ -106,7 +108,7 @@ struct EventPage {
 }
 
 /// Fetch recent events for pods in `namespace`, keyed by pod name, each
-/// formatted as `"{type}: {reason}"`.
+/// formatted as `"{type}: {reason}"` or `"{type}: {reason} — {message}"`.
 ///
 /// The list comes back in name order, not time order, so every page is
 /// read (within [`MAX_EVENT_PAGES`] and [`EVENT_BUDGET`]) before the
@@ -240,10 +242,57 @@ impl LatestEvents {
     }
 }
 
+/// Maximum characters kept from a Kubernetes event message so verbose
+/// multi-line errors stay legible inside a 400px popover.
+const EVENT_MESSAGE_LIMIT: usize = 140;
+
 fn describe(event: &PodEvent) -> String {
     let event_type = event.type_.as_deref().unwrap_or("Normal");
     let reason = event.reason.as_deref().unwrap_or("Unknown");
-    format!("{event_type}: {reason}")
+    let Some(message) = event.message.as_deref().map(collapse_and_truncate) else {
+        return format!("{event_type}: {reason}");
+    };
+    if message.is_empty() || message.eq_ignore_ascii_case(reason) {
+        format!("{event_type}: {reason}")
+    } else {
+        format!("{event_type}: {reason} — {message}")
+    }
+}
+
+/// Collapse runs of whitespace into single spaces and truncate to
+/// [`EVENT_MESSAGE_LIMIT`] characters with a trailing ellipsis.
+fn collapse_and_truncate(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    let mut truncated = false;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            if chars + 1 >= EVENT_MESSAGE_LIMIT {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars >= EVENT_MESSAGE_LIMIT {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -457,19 +506,45 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_real_k8s_event_json_skipping_message_and_source() {
+    fn deserializes_real_k8s_event_json_with_message_and_skips_source() {
         let json = r#"{
             "metadata": {"name": "web.17a", "creationTimestamp": "2026-01-01T00:00:00Z"},
             "involvedObject": {"kind": "Pod", "name": "web", "namespace": "default", "uid": "abc"},
             "type": "Warning",
             "reason": "BackOff",
-            "message": "Back-off restarting failed container",
+            "message": "Back-off restarting\n  failed container",
             "source": {"component": "kubelet", "host": "node-1"},
             "series": {"count": 4, "lastObservedTime": "2026-01-01T00:05:00.123456Z"},
             "lastTimestamp": null
         }"#;
         let ev: PodEvent = serde_json::from_str(json).expect("deserialize event");
         let map = latest_event_per_pod(&[ev]);
-        assert_eq!(map.get("web").map(String::as_str), Some("Warning: BackOff"));
+        assert_eq!(
+            map.get("web").map(String::as_str),
+            Some("Warning: BackOff — Back-off restarting failed container")
+        );
+
+        let long = "x".repeat(300);
+        let mut verbose = pod_event("web", "FailedScheduling");
+        verbose.message = Some(long);
+        let described = describe(&verbose);
+        assert!(described.ends_with('…'), "{described}");
+        assert_eq!(
+            described
+                .strip_prefix("Warning: FailedScheduling — ")
+                .expect("prefix")
+                .chars()
+                .count(),
+            EVENT_MESSAGE_LIMIT + 1
+        );
+
+        // No trailing space before ellipsis when truncation falls on a word boundary.
+        let boundary = format!("{} extra", "a".repeat(EVENT_MESSAGE_LIMIT - 1));
+        assert!(!collapse_and_truncate(&boundary).ends_with(" …"));
+
+        // Message identical to reason is not duplicated.
+        let mut dup = pod_event("web", "BackOff");
+        dup.message = Some("backoff".to_string());
+        assert_eq!(describe(&dup), "Warning: BackOff");
     }
 }

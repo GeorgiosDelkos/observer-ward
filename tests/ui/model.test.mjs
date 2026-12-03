@@ -4,6 +4,7 @@ import { beforeEach, test } from "node:test";
 import {
   attention,
   clusterLevel,
+  displayName,
   hasResources,
   ingestMetrics,
   isAutoDiscover,
@@ -307,4 +308,28 @@ test("zero configmaps do not show an empty resources tab, and explicit auto_disc
   ingestMetrics({ servers: [report] });
   assert.equal(isAutoDiscover("prod"), false);
   assert.deepEqual(metricsOf("prod").namespaces.map((n) => n.name), ["default"]);
+});
+
+test("config display_name and custom thresholds flow into health and attention", () => {
+  setConfig({
+    warn_threshold: 70,
+    crit_threshold: 90,
+    servers: [
+      { type: "ssh", name: "bastion", display_name: "Prod Bastion", host: "h", port: 22, user: "u" },
+      { type: "k8s", name: "prod", display_name: "Production", context: "prod", kubeconfig: null, namespaces: [{ name: "default" }] },
+    ],
+    grafana: null,
+  });
+  assert.equal(displayName("bastion"), "Prod Bastion");
+  assert.equal(displayName("unknown"), "unknown");
+
+  // 85% is below custom crit_threshold (90%) -> warn, not crit.
+  ingestMetrics({
+    servers: [
+      { kind: "ssh", name: "bastion", status: "offline", error: "timeout" },
+      cluster({ totals: 85, namespaces: [] }),
+    ],
+  });
+  assert.equal(clusterLevel("prod"), "warn");
+  assert.equal(attention()[0].title, "Prod Bastion is offline");
 });

@@ -2,7 +2,7 @@
 // while open: a metrics update must not re-render a half-filled form.
 
 import { escapeHtml } from "./format.js";
-import { clusters } from "./model.js";
+import { clusters, isAutoDiscover, serverConfig } from "./model.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -426,6 +426,326 @@ function addHtml(fixed) {
   </form>`;
 }
 
+// ── Edit ────────────────────────────────────────
+
+/**
+ * Render the edit form for an existing cluster or SSH host into `root`.
+ * Preserves hidden workloads, `display_name`, and `prometheus` on the backend.
+ */
+export function mountEdit(root, { name, onSaved, onResize }) {
+  const existing = serverConfig(name);
+  if (!existing) {
+    root.innerHTML = '<div class="card"><p class="err">Source not found.</p></div>';
+    return;
+  }
+  const isK8s = existing.type === "k8s";
+  const initialAuto = isK8s && isAutoDiscover(existing.name);
+  root.innerHTML = editHtml(existing, initialAuto);
+  const formEl = root.querySelector("form");
+  const $ = (id) => formEl.querySelector(`#${id}`);
+  const error = $("e-error");
+
+  function showError(message) {
+    error.textContent = message;
+    error.hidden = !message;
+    onResize();
+  }
+
+  async function browse(command, input) {
+    showError("");
+    const buttons = formEl.querySelectorAll("[data-browse]");
+    for (const b of buttons) {
+      b.disabled = true;
+    }
+    try {
+      const path = await invoke(command, { current: input.value.trim() || null });
+      if (path) {
+        input.value = path;
+      }
+      return path;
+    } catch (err) {
+      showError(String(err));
+      return null;
+    } finally {
+      for (const b of buttons) {
+        b.disabled = false;
+      }
+    }
+  }
+
+  if (isK8s) {
+    const kubeconfig = $("e-kubeconfig");
+    const context = $("e-context");
+    const autoDiscover = $("e-auto-discover");
+    const filter = $("e-ns-filter");
+    const form = {
+      available: [],
+      // In auto-discover mode `existing.namespaces` holds hidden-workload slots,
+      // not manually watched namespaces, so don't pre-select them if toggling off.
+      selected: new Set(initialAuto ? [] : (existing.namespaces ?? []).map((ns) => ns.name)),
+      ctxSeq: 0,
+      nsSeq: 0,
+    };
+
+    function syncAuto() {
+      const enabled = autoDiscover.checked;
+      $("e-ns-field").hidden = enabled;
+      if (formEl.isConnected) {
+        onResize();
+      }
+    }
+
+    function renderChips() {
+      const term = filter.value.trim().toLowerCase();
+      const names = new Set([...form.available, ...form.selected]);
+      const chips = [...names]
+        .filter((n) => !term || n.toLowerCase().includes(term))
+        .sort()
+        .map((n) => {
+          const on = form.selected.has(n);
+          return `<button type="button" class="ns-chip" data-ns="${escapeHtml(n)}" aria-pressed="${on}">${escapeHtml(n)}</button>`;
+        });
+      $("e-ns-chips").innerHTML = chips.length > 0
+        ? chips.join("")
+        : '<span class="hint">Type a namespace and press Enter.</span>';
+      $("e-ns-count").textContent = form.selected.size > 0 ? `${form.selected.size} selected` : "";
+      if (formEl.isConnected) {
+        onResize();
+      }
+    }
+
+    async function loadNamespaces() {
+      form.nsSeq += 1;
+      const seq = form.nsSeq;
+      const ctx = context.value.trim();
+      form.available = [];
+      if (!ctx || autoDiscover.checked) {
+        $("e-ns-state").textContent = "";
+        renderChips();
+        return;
+      }
+      $("e-ns-state").textContent = "Loading namespaces…";
+      try {
+        const names = await invoke("list_namespaces", {
+          kubeconfig: kubeconfig.value.trim() || null,
+          context: ctx,
+        });
+        if (seq !== form.nsSeq) {
+          return;
+        }
+        form.available = names;
+        $("e-ns-state").textContent = "";
+      } catch {
+        if (seq !== form.nsSeq) {
+          return;
+        }
+        $("e-ns-state").textContent = "Could not list namespaces; type them instead.";
+      }
+      renderChips();
+    }
+
+    async function loadContexts(path) {
+      form.ctxSeq += 1;
+      const seq = form.ctxSeq;
+      try {
+        const summary = await invoke("inspect_kubeconfig", { path });
+        if (seq !== form.ctxSeq) {
+          return;
+        }
+        $("e-contexts").innerHTML = summary.contexts
+          .map((c) => `<option value="${escapeHtml(c)}"></option>`)
+          .join("");
+      } catch (err) {
+        if (seq === form.ctxSeq && path) {
+          showError(String(err));
+        }
+      }
+    }
+
+    function addTyped() {
+      const n = filter.value.trim();
+      if (!n) {
+        return true;
+      }
+      if (n.includes("/")) {
+        showError("A namespace name cannot contain '/'.");
+        return false;
+      }
+      form.selected.add(n);
+      filter.value = "";
+      renderChips();
+      return true;
+    }
+
+    formEl.addEventListener("click", async (e) => {
+      const chip = e.target.closest(".ns-chip");
+      if (chip) {
+        const n = chip.dataset.ns;
+        if (form.selected.has(n)) {
+          form.selected.delete(n);
+        } else {
+          form.selected.add(n);
+        }
+        renderChips();
+        return;
+      }
+      if (e.target.closest('[data-browse="kubeconfig"]')) {
+        const path = await browse("pick_kubeconfig", kubeconfig);
+        if (path) {
+          await loadContexts(path);
+          await loadNamespaces();
+        }
+      }
+    });
+
+    kubeconfig.addEventListener("change", () => {
+      const path = kubeconfig.value.trim() || null;
+      loadContexts(path);
+      loadNamespaces();
+    });
+    context.addEventListener("change", () => loadNamespaces());
+    autoDiscover.addEventListener("change", () => {
+      syncAuto();
+      if (!autoDiscover.checked && form.available.length === 0) {
+        loadNamespaces();
+      }
+    });
+    filter.addEventListener("input", renderChips);
+    filter.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addTyped();
+      }
+    });
+
+    formEl.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showError("");
+      if (!autoDiscover.checked && filter.value.trim() && !addTyped()) {
+        return;
+      }
+      const ctx = context.value.trim();
+      if (!ctx) {
+        showError("Pick a context.");
+        return;
+      }
+      const auto = autoDiscover.checked;
+      if (!auto && form.selected.size === 0) {
+        showError("Pick at least one namespace to watch.");
+        return;
+      }
+      const submit = $("e-submit");
+      submit.disabled = true;
+      try {
+        const config = await invoke("update_server", {
+          originalName: existing.name,
+          server: {
+            type: "k8s",
+            name: existing.name,
+            kubeconfig: kubeconfig.value.trim() || null,
+            context: ctx,
+            auto_discover: auto,
+            namespaces: auto ? [] : [...form.selected].map((ns) => ({ name: ns })),
+          },
+        });
+        onSaved(config);
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+
+    syncAuto();
+    renderChips();
+    loadContexts(existing.kubeconfig ?? null);
+    if (!autoDiscover.checked) {
+      loadNamespaces();
+    }
+    context.focus();
+  } else {
+    formEl.addEventListener("click", async (e) => {
+      if (e.target.closest('[data-browse="key"]')) {
+        await browse("pick_ssh_key", $("e-key"));
+      }
+    });
+
+    formEl.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showError("");
+      const val = (id) => $(id).value.trim();
+      const port = Number.parseInt(val("e-port"), 10);
+      if (!val("e-host") || !val("e-user")) {
+        showError("Fill in host and user.");
+        return;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        showError("The port must be between 1 and 65535.");
+        return;
+      }
+      const submit = $("e-submit");
+      submit.disabled = true;
+      try {
+        const config = await invoke("update_server", {
+          originalName: existing.name,
+          server: {
+            type: "ssh",
+            name: existing.name,
+            host: val("e-host"),
+            port,
+            user: val("e-user"),
+            key_path: val("e-key") || null,
+          },
+        });
+        onSaved(config);
+      } catch (err) {
+        showError(String(err));
+      } finally {
+        submit.disabled = false;
+      }
+    });
+
+    $("e-host").focus();
+  }
+}
+
+function editHtml(server, initialAuto = false) {
+  if (server.type === "k8s") {
+    const checked = initialAuto ? " checked" : "";
+    return `<form class="form" novalidate autocomplete="off">
+      <div class="card fields">
+        <div class="field"><label for="e-kubeconfig">Kubeconfig</label>
+          <div class="with-button"><input id="e-kubeconfig" type="text" placeholder="~/.kube/config" value="${escapeHtml(server.kubeconfig ?? "")}" spellcheck="false">
+          <button type="button" class="pill" data-browse="kubeconfig">Browse</button></div></div>
+        <div class="field"><label for="e-context">Context</label>
+          <input id="e-context" type="text" list="e-contexts" value="${escapeHtml(server.context ?? "")}" spellcheck="false"><datalist id="e-contexts"></datalist></div>
+        <div class="srow"><label for="e-auto-discover">Auto-discover allowed namespaces</label>
+          <label class="toggle"><input type="checkbox" id="e-auto-discover"${checked}><span></span></label></div>
+        <div class="field" id="e-ns-field"><label for="e-ns-filter">Namespaces <span class="hint" id="e-ns-count"></span></label>
+          <input id="e-ns-filter" type="text" placeholder="Filter, or type one and press Enter" spellcheck="false">
+          <div class="ns-chips" id="e-ns-chips"></div>
+          <span class="hint" id="e-ns-state"></span></div>
+      </div>
+      <p class="form-error" id="e-error" role="alert" hidden></p>
+      <button type="submit" class="pill primary wide" id="e-submit">Save changes</button>
+    </form>`;
+  }
+  return `<form class="form" novalidate autocomplete="off">
+    <div class="card fields">
+      <div class="field split">
+        <div><label for="e-host">Host</label><input id="e-host" type="text" value="${escapeHtml(server.host ?? "")}" spellcheck="false"></div>
+        <div class="port"><label for="e-port">Port</label><input id="e-port" type="number" value="${escapeHtml(String(server.port ?? 22))}" min="1" max="65535"></div>
+      </div>
+      <div class="field"><label for="e-user">User</label><input id="e-user" type="text" value="${escapeHtml(server.user ?? "")}" spellcheck="false"></div>
+      <div class="field"><label for="e-key">Private key</label>
+        <div class="with-button"><input id="e-key" type="text" placeholder="~/.ssh/id_ed25519 (optional; uses ssh-agent)" value="${escapeHtml(server.key_path ?? "")}" spellcheck="false">
+        <button type="button" class="pill" data-browse="key">Browse</button></div></div>
+    </div>
+    <p class="form-error" id="e-error" role="alert" hidden></p>
+    <button type="submit" class="pill primary wide" id="e-submit">Save changes</button>
+  </form>`;
+}
+
 // ── Settings ────────────────────────────────────
 
 /** Render the settings page into `root`; `onSaved()` runs after a save. */
@@ -436,17 +756,102 @@ export function mountSettings(root, { onSaved, onResize }) {
   const formEl = root.querySelector("form");
   const $ = (id) => formEl.querySelector(`#${id}`);
   const error = $("s-error");
+  const grafanaStatus = $("s-grafana-status");
+  let tokenStored = false;
+  let clearPending = false;
+
+  function setStatus(text, isError = false) {
+    grafanaStatus.textContent = text;
+    grafanaStatus.className = isError ? "form-error inline" : "hint inline";
+    grafanaStatus.hidden = !text;
+    if (formEl.isConnected) {
+      onResize();
+    }
+  }
+
+  function syncTokenControls() {
+    const activeToken = tokenStored && !clearPending;
+    $("s-token").placeholder = activeToken ? "Stored · leave blank to keep" : "Service account token";
+    $("s-clear-token").hidden = !activeToken;
+    if (formEl.isConnected) {
+      onResize();
+    }
+  }
+
+  function parseWholeNumber(id) {
+    const raw = $(id).value.trim();
+    return /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN;
+  }
+
+  formEl.addEventListener("click", async (e) => {
+    const testBtn = e.target.closest("#s-test-grafana");
+    if (testBtn) {
+      const url = $("s-url").value.trim();
+      if (!url) {
+        setStatus("Enter a Grafana URL first.", true);
+        return;
+      }
+      const typedToken = $("s-token").value.trim();
+      if (clearPending && !typedToken) {
+        setStatus("Token is marked for removal; enter a new token to test.", true);
+        return;
+      }
+      testBtn.disabled = true;
+      setStatus("Testing connection…");
+      try {
+        const count = await invoke("test_grafana_connection", {
+          grafana: {
+            name: GRAFANA_CONN_NAME,
+            url,
+            verify_tls: $("s-tls").checked,
+            enabled: true,
+          },
+          token: typedToken || null,
+        });
+        setStatus(`Connected · ${count} active ${count === 1 ? "alert" : "alerts"}`);
+      } catch (err) {
+        setStatus(String(err), true);
+      } finally {
+        testBtn.disabled = false;
+      }
+      return;
+    }
+
+    const clearBtn = e.target.closest("#s-clear-token");
+    if (clearBtn) {
+      // Defer Keychain deletion until Save so cancelling out of Settings never
+      // breaks live Grafana alert polling.
+      clearPending = true;
+      syncTokenControls();
+      setStatus("Stored token will be removed when you Save.");
+    }
+  });
 
   // Bound before the slow loads below, so Enter never submits natively.
   formEl.addEventListener("submit", async (e) => {
     e.preventDefault();
     error.hidden = true;
-    const fg = Number.parseInt($("s-fg").value, 10);
-    const bg = Number.parseInt($("s-bg").value, 10);
-    $("s-fg").classList.toggle("invalid", !(fg >= 5 && fg <= 120));
-    $("s-bg").classList.toggle("invalid", !(bg >= 30 && bg <= 600));
-    if (!(fg >= 5 && fg <= 120) || !(bg >= 30 && bg <= 600)) {
+    const fg = parseWholeNumber("s-fg");
+    const bg = parseWholeNumber("s-bg");
+    const warn = parseWholeNumber("s-warn");
+    const crit = parseWholeNumber("s-crit");
+    const fgOk = fg >= 5 && fg <= 120;
+    const bgOk = bg >= 30 && bg <= 600;
+    const warnOk = warn >= 1 && warn <= 98;
+    const critOk = crit >= 2 && crit <= 99;
+    const orderOk = !warnOk || !critOk || warn < crit;
+    $("s-fg").classList.toggle("invalid", !fgOk);
+    $("s-bg").classList.toggle("invalid", !bgOk);
+    $("s-warn").classList.toggle("invalid", !warnOk || !orderOk);
+    $("s-crit").classList.toggle("invalid", !critOk || !orderOk);
+    if (!fgOk || !bgOk) {
       error.textContent = "Open refreshes every 5–120 s; hidden every 30–600 s.";
+      error.hidden = false;
+      onResize();
+      return;
+    }
+    if (!warnOk || !critOk || !orderOk) {
+      error.textContent = "Warn threshold (1–98%) must be lower than critical (2–99%).";
       error.hidden = false;
       onResize();
       return;
@@ -455,6 +860,10 @@ export function mountSettings(root, { onSaved, onResize }) {
     const settings = {
       foreground_poll_secs: fg,
       background_poll_secs: bg,
+      warn_threshold: warn,
+      crit_threshold: crit,
+      terminal: $("s-terminal").value || "terminal",
+      global_shortcut: $("s-shortcut").value.trim() || null,
       notifications_enabled: $("s-notify").checked,
       grafana: url
         ? { name: GRAFANA_CONN_NAME, url, verify_tls: $("s-tls").checked, enabled: $("s-grafana").checked }
@@ -464,39 +873,57 @@ export function mountSettings(root, { onSaved, onResize }) {
       // The token first: if the Keychain refuses it, nothing is saved,
       // rather than a URL that then polls without a token.
       const token = $("s-token").value.trim();
-      if (token) {
+      if (url && token) {
         await invoke("set_grafana_token", { name: GRAFANA_CONN_NAME, token });
+        tokenStored = true;
+        clearPending = false;
       }
       const config = await invoke("save_settings", { settings });
+      if (((!url && tokenStored) || (clearPending && !token)) && tokenStored) {
+        // Clearing Grafana or confirming Clear token removes the Keychain entry.
+        await invoke("delete_grafana_token", { name: GRAFANA_CONN_NAME }).catch((err) => {
+          console.warn("delete_grafana_token failed:", err);
+        });
+        tokenStored = false;
+        clearPending = false;
+      }
       await invoke($("s-login").checked ? "plugin:autostart|enable" : "plugin:autostart|disable");
       onSaved(config);
     } catch (err) {
       error.textContent = String(err);
       error.hidden = false;
-      onResize();
+      if (formEl.isConnected) {
+        syncTokenControls();
+        onResize();
+      }
     }
   });
 
-  loadSettings($, error).then(() => {
+  loadSettings($, error).then((hasToken) => {
+    tokenStored = hasToken;
     if (formEl.isConnected) {
-      onResize();
+      syncTokenControls();
     }
   });
 }
 
 /** Fill the settings form from the config, the Keychain and autostart. */
 async function loadSettings($, error) {
+  let hasToken = false;
   try {
     const config = await invoke("get_config");
     $("s-fg").value = config.foreground_poll_secs ?? 10;
     $("s-bg").value = config.background_poll_secs ?? 300;
+    $("s-warn").value = config.warn_threshold ?? 60;
+    $("s-crit").value = config.crit_threshold ?? 85;
+    $("s-terminal").value = config.terminal ?? "terminal";
+    $("s-shortcut").value = config.global_shortcut ?? "";
     $("s-notify").checked = config.notifications_enabled ?? false;
     const grafana = config.grafana ?? null;
     $("s-grafana").checked = Boolean(grafana?.enabled);
     $("s-url").value = grafana?.url ?? "";
     $("s-tls").checked = grafana ? grafana.verify_tls !== false : true;
-    const hasToken = await invoke("has_grafana_token", { name: GRAFANA_CONN_NAME });
-    $("s-token").placeholder = hasToken ? "Stored · leave blank to keep" : "Service account token";
+    hasToken = await invoke("has_grafana_token", { name: GRAFANA_CONN_NAME });
   } catch (err) {
     error.textContent = `Could not load settings: ${err}`;
     error.hidden = false;
@@ -506,6 +933,7 @@ async function loadSettings($, error) {
   } catch (err) {
     console.warn("autostart status unavailable:", err);
   }
+  return hasToken;
 }
 
 function settingsHtml() {
@@ -517,10 +945,26 @@ function settingsHtml() {
       <label class="srow" for="s-fg"><span>While open</span><span class="unit"><input id="s-fg" type="number" min="5" max="120"> s</span></label>
       <label class="srow" for="s-bg"><span>While hidden</span><span class="unit"><input id="s-bg" type="number" min="30" max="600"> s</span></label>
     </div>
+    <div class="sec"><span class="label">Thresholds</span></div>
+    <div class="card rows">
+      <label class="srow" for="s-warn"><span>Warning</span><span class="unit"><input id="s-warn" type="number" min="1" max="98"> %</span></label>
+      <label class="srow" for="s-crit"><span>Critical</span><span class="unit"><input id="s-crit" type="number" min="2" max="99"> %</span></label>
+    </div>
     <div class="sec"><span class="label">General</span></div>
     <div class="card rows">
       <div class="srow"><label for="s-login">Open at login</label>${toggle("s-login")}</div>
       <div class="srow"><label for="s-notify">Notify at thresholds</label>${toggle("s-notify")}</div>
+      <label class="srow" for="s-terminal"><span>Terminal app</span>
+        <select id="s-terminal" class="select">
+          <option value="terminal">Terminal.app</option>
+          <option value="iterm2">iTerm2</option>
+          <option value="warp">Warp</option>
+          <option value="ghostty">Ghostty</option>
+          <option value="wezterm">WezTerm</option>
+        </select>
+      </label>
+      <div class="field"><label for="s-shortcut">Global shortcut</label>
+        <input id="s-shortcut" type="text" placeholder="CmdOrCtrl+Shift+O (blank to disable)" spellcheck="false"></div>
     </div>
     <div class="sec"><span class="label">Grafana alerts</span></div>
     <div class="card rows">
@@ -528,6 +972,11 @@ function settingsHtml() {
       <div class="field"><label for="s-url">URL</label><input id="s-url" type="text" placeholder="https://grafana.internal" spellcheck="false"></div>
       <div class="field"><label for="s-token">API token</label><input id="s-token" type="password" autocomplete="off"></div>
       <div class="srow"><label for="s-tls">Verify TLS certificate</label>${toggle("s-tls")}</div>
+      <div class="srow srow-actions">
+        <button type="button" class="pill" id="s-test-grafana">Test connection</button>
+        <button type="button" class="pill danger" id="s-clear-token" hidden>Clear token</button>
+      </div>
+      <p class="hint inline" id="s-grafana-status" hidden></p>
     </div>
     <p class="form-error" id="s-error" role="alert" hidden></p>
     <button type="submit" class="pill primary wide">Save</button>

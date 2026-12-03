@@ -12,6 +12,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{
     App, AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow,
 };
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt as _, Shortcut};
 use tokio::sync::Notify;
 
 /// Skip hide-on-blur for this long after a tray click shows the window.
@@ -185,21 +186,118 @@ fn tray_icon_rect(rect: &Rect) -> Option<TrayIconRect> {
     Some(TrayIconRect { x, y, width })
 }
 
-/// Top-left of a popover centered on a menu-bar icon.
+/// Physical-pixel bounds and scale factor of the monitor holding the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MonitorBounds {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+    scale_factor: f64,
+}
+
+/// Logical screen-edge margin (pt) when clamping the popover horizontally.
+const EDGE_MARGIN_LOGICAL: f64 = 8.0;
+
+/// Top-left of a popover centered on a menu-bar icon, clamped horizontally
+/// inside `bounds` (with a small inset) so a status icon near the right edge
+/// of the menu bar never clips the popover off-screen.
 ///
 /// The rect is already global physical pixels, so no monitor origin is added.
-/// When `icon.y - popover.height` would be negative or overflow, the top is
-/// pinned to the icon so the popover hangs downward.
-fn popover_origin(icon: TrayIconRect, popover: PopoverSize) -> (i32, i32) {
-    let x = icon
+/// When `icon.y - popover.height` would sit above `bounds.top` (or overflow),
+/// the top is pinned to the icon so the popover hangs downward.
+fn popover_origin(
+    icon: TrayIconRect,
+    popover: PopoverSize,
+    bounds: Option<MonitorBounds>,
+) -> (i32, i32) {
+    let centered = icon
         .x
         .saturating_add(icon.width / 2)
         .saturating_sub(popover.width / 2);
+    let x = match bounds {
+        Some(b) => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "small positive logical margin scaled by display DPI fits easily in i32"
+            )]
+            let margin = (EDGE_MARGIN_LOGICAL * b.scale_factor.max(1.0)).round() as i32;
+            let min_x = b.left.saturating_add(margin);
+            let max_x = b.right.saturating_sub(popover.width).saturating_sub(margin);
+            if max_x <= min_x {
+                let raw_max = b.right.saturating_sub(popover.width);
+                if raw_max <= b.left {
+                    b.left
+                } else {
+                    centered.clamp(b.left, raw_max)
+                }
+            } else {
+                centered.clamp(min_x, max_x)
+            }
+        }
+        None => centered,
+    };
+    let top_edge = bounds.map_or(0, |b| b.top);
     let y = match icon.y.checked_sub(popover.height) {
-        Some(y) if y >= 0 => y,
+        Some(y) if y >= top_edge => y,
         Some(_) | None => icon.y,
     };
     (x, y)
+}
+
+fn monitor_bounds_for_icon(window: &WebviewWindow, icon: TrayIconRect) -> Option<MonitorBounds> {
+    let icon_center_x = icon.x.saturating_add(icon.width / 2);
+    let to_bounds = |monitor: &tauri::Monitor| -> Option<MonitorBounds> {
+        let left = monitor.position().x;
+        let top = monitor.position().y;
+        let width = i32::try_from(monitor.size().width).ok()?;
+        let height = i32::try_from(monitor.size().height).ok()?;
+        Some(MonitorBounds {
+            left,
+            right: left.saturating_add(width),
+            top,
+            bottom: top.saturating_add(height),
+            scale_factor: monitor.scale_factor(),
+        })
+    };
+    if let Ok(monitors) = window.available_monitors() {
+        // Match both X and Y so vertically stacked displays of different widths
+        // resolve to the monitor that actually contains the tray icon.
+        for monitor in &monitors {
+            if let Some(bounds) = to_bounds(monitor)
+                && icon_center_x >= bounds.left
+                && icon_center_x < bounds.right
+                && icon.y >= bounds.top
+                && icon.y < bounds.bottom
+            {
+                return Some(bounds);
+            }
+        }
+    }
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| to_bounds(&m))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "positive popover pixel dimensions rescaled by display DPI remain positive and fit u32"
+)]
+fn scale_popover_for_target(
+    outer: tauri::PhysicalSize<u32>,
+    current_scale: f64,
+    target_scale: f64,
+) -> Option<PopoverSize> {
+    if current_scale <= 0.0 || target_scale <= 0.0 || (current_scale - target_scale).abs() < 1e-6 {
+        return popover_size(outer.width, outer.height);
+    }
+    let ratio = target_scale / current_scale;
+    let w = (f64::from(outer.width) * ratio).round() as u32;
+    let h = (f64::from(outer.height) * ratio).round() as u32;
+    popover_size(w, h)
 }
 
 fn popover_size(outer_width: u32, outer_height: u32) -> Option<PopoverSize> {
@@ -219,11 +317,14 @@ fn place_popover(window: &WebviewWindow, icon: TrayIconRect) {
             return;
         }
     };
-    let Some(popover) = popover_size(outer.width, outer.height) else {
+    let bounds = monitor_bounds_for_icon(window, icon);
+    let current_scale = window.scale_factor().unwrap_or(1.0);
+    let target_scale = bounds.map_or(current_scale, |b| b.scale_factor);
+    let Some(popover) = scale_popover_for_target(outer, current_scale, target_scale) else {
         tracing::warn!("popover size does not fit in a screen coordinate");
         return;
     };
-    let (x, y) = popover_origin(icon, popover);
+    let (x, y) = popover_origin(icon, popover, bounds);
     if let Err(e) = window.set_position(PhysicalPosition::new(x, y)) {
         tracing::warn!("failed to position window: {e}");
     }
@@ -257,6 +358,10 @@ pub(crate) struct TrayState {
     /// Last tray-icon rectangle clicked, so `resize_window` can re-anchor a
     /// visible popover if its height changes (e.g. on a bottom menu bar).
     last_icon: Mutex<Option<TrayIconRect>>,
+    /// Shared visibility flag and poller wake handle so global shortcuts can
+    /// toggle the popover with the exact same semantics as a tray click.
+    is_visible: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 impl TrayState {
@@ -394,6 +499,8 @@ pub(crate) fn setup_tray_and_window(
         last_blur_hide_ms: AtomicU64::new(NEVER),
         native_dialogs_open: AtomicUsize::new(0),
         last_icon: Mutex::new(None),
+        is_visible: Arc::clone(is_visible),
+        wake: Arc::clone(wake),
     });
 
     let blur_handle = app.handle().clone();
@@ -408,6 +515,140 @@ pub(crate) fn setup_tray_and_window(
         });
     }
 
+    Ok(())
+}
+
+/// Toggle the popover from a global keyboard shortcut. Reuses the last clicked
+/// tray-icon anchor when known, or anchors near the top-right of the primary
+/// monitor before the tray icon has ever been clicked.
+pub(crate) fn toggle_popover(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(state) = app.try_state::<TrayState>() else {
+        return;
+    };
+    if window.is_visible().unwrap_or(false) {
+        hide_tray_window(&window, &state.is_visible, &state.wake);
+        return;
+    }
+    let last_icon = *state
+        .last_icon
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (anchor, remember) = match last_icon {
+        Some(icon) => (Some(icon), true),
+        None => (fallback_top_right_anchor(&window), false),
+    };
+    show_tray_window(
+        &state,
+        &window,
+        &state.is_visible,
+        &state.wake,
+        anchor,
+        remember,
+    );
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "small logical pixel offsets scaled by display DPI fit easily in i32"
+)]
+fn fallback_top_right_anchor(window: &WebviewWindow) -> Option<TrayIconRect> {
+    let monitor = window.primary_monitor().ok().flatten()?;
+    let work = monitor.work_area();
+    let scale = monitor.scale_factor().max(1.0);
+    let width = i32::try_from(work.size.width).ok()?;
+    let right = work.position.x.saturating_add(width);
+    let inset_x = (48.0 * scale).round() as i32;
+    let icon_w = (32.0 * scale).round() as i32;
+    Some(TrayIconRect {
+        x: right.saturating_sub(inset_x),
+        y: work.position.y,
+        width: icon_w,
+    })
+}
+
+fn is_function_key(code: Code) -> bool {
+    matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+            | Code::F13
+            | Code::F14
+            | Code::F15
+            | Code::F16
+            | Code::F17
+            | Code::F18
+            | Code::F19
+            | Code::F20
+            | Code::F21
+            | Code::F22
+            | Code::F23
+            | Code::F24
+    )
+}
+
+/// Parse `raw` as a global shortcut, rejecting bare non-function keys (such as
+/// `"O"` or `"Space"`) that would hijack typing system-wide.
+pub(crate) fn parse_safe_global_shortcut(
+    raw: &str,
+) -> Result<Shortcut, tauri_plugin_global_shortcut::Error> {
+    let parsed = raw
+        .parse::<Shortcut>()
+        .map_err(|e| tauri_plugin_global_shortcut::Error::GlobalHotkey(e.to_string()))?;
+    if parsed.mods.is_empty() && !is_function_key(parsed.key) {
+        return Err(tauri_plugin_global_shortcut::Error::GlobalHotkey(
+            "shortcut must include a modifier key (e.g. CmdOrCtrl+Shift+O) or use a function key"
+                .to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Replace any active global shortcut with `shortcut` (or unregister all when
+/// `None`). Parses and validates `shortcut` first; if registering the new
+/// shortcut fails (e.g. already taken by another app), restores `previous` so
+/// an existing working hotkey is never left dead.
+///
+/// # Errors
+///
+/// Returns a [`tauri_plugin_global_shortcut::Error`] if `shortcut` cannot be
+/// parsed, lacks a modifier key, or the OS refuses registration.
+pub(crate) fn apply_global_shortcut(
+    app: &AppHandle,
+    shortcut: Option<&str>,
+    previous: Option<&str>,
+) -> Result<(), tauri_plugin_global_shortcut::Error> {
+    let parsed = shortcut
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_safe_global_shortcut)
+        .transpose()?;
+    let manager = app.global_shortcut();
+    manager.unregister_all()?;
+    if let Some(hotkey) = parsed
+        && let Err(err) = manager.register(hotkey)
+    {
+        if let Some(prev) = previous
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| parse_safe_global_shortcut(s).ok())
+        {
+            let _ = manager.register(prev);
+        }
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -429,7 +670,7 @@ fn handle_tray_left_click(
     match tray_left_click_action(window_visible, state.now_ms(), last_blur) {
         TrayLeftClickAction::Hide => hide_tray_window(&window, visible, wake),
         TrayLeftClickAction::AlreadyClosed => {}
-        TrayLeftClickAction::Show => show_tray_window(&state, &window, visible, wake, icon),
+        TrayLeftClickAction::Show => show_tray_window(&state, &window, visible, wake, icon, true),
     }
 }
 
@@ -452,6 +693,7 @@ fn show_tray_window(
     visible: &AtomicBool,
     wake: &Notify,
     icon: Option<TrayIconRect>,
+    remember_anchor: bool,
 ) {
     state.show_kind(TrayIconKind::Default);
     state.icon_reset.store(true, Ordering::Release);
@@ -461,10 +703,12 @@ fn show_tray_window(
 
     match icon {
         Some(icon) => {
-            *state
-                .last_icon
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(icon);
+            if remember_anchor {
+                *state
+                    .last_icon
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(icon);
+            }
             place_popover(window, icon);
         }
         None => {
@@ -511,9 +755,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::disable_automatic_termination;
     use super::{
-        NEVER, PopoverSize, TRAY_CLICK_CLOSE_GRACE_MS, TRAY_SHOW_BLUR_GRACE_MS, TrayIconKind,
-        TrayIconRect, TrayIcons, TrayLeftClickAction, decode_png, popover_origin, popover_size,
-        should_skip_blur_hide, tray_icon_rect, tray_left_click_action,
+        MonitorBounds, NEVER, PopoverSize, TRAY_CLICK_CLOSE_GRACE_MS, TRAY_SHOW_BLUR_GRACE_MS,
+        TrayIconKind, TrayIconRect, TrayIcons, TrayLeftClickAction, decode_png, popover_origin,
+        popover_size, should_skip_blur_hide, tray_icon_rect, tray_left_click_action,
     };
     use tauri::{PhysicalPosition, PhysicalSize, Position, Rect, Size};
 
@@ -686,9 +930,93 @@ mod tests {
                 width: 380,
                 height: 120,
             },
+            None,
         );
         assert_eq!(x, 999 + 35 / 2 - 380 / 2);
         assert_eq!(y, 4);
+    }
+
+    #[test]
+    fn popover_clamps_horizontally_and_respects_monitor_top() {
+        let screen = MonitorBounds {
+            left: 0,
+            right: 2560,
+            top: 0,
+            bottom: 1440,
+            scale_factor: 2.0,
+        };
+        let popover = PopoverSize {
+            width: 800,
+            height: 400,
+        };
+        // Icon near the right edge of a 2x Retina menu bar: clamped with 16px (8pt) margin.
+        let (x, _) = popover_origin(
+            TrayIconRect {
+                x: 2450,
+                y: 4,
+                width: 40,
+            },
+            popover,
+            Some(screen),
+        );
+        assert_eq!(x, 2560 - 800 - 16);
+
+        // Icon near the left edge of a 1x secondary display with negative origin.
+        let left_display = MonitorBounds {
+            left: -1920,
+            right: 0,
+            top: 0,
+            bottom: 1080,
+            scale_factor: 1.0,
+        };
+        let (x, _) = popover_origin(
+            TrayIconRect {
+                x: -1900,
+                y: 4,
+                width: 40,
+            },
+            popover,
+            Some(left_display),
+        );
+        assert_eq!(x, -1920 + 8);
+
+        // Lower stacked display (top = 1080): popover hangs down below its menu bar
+        // instead of overflowing upward into the upper display.
+        let lower_display = MonitorBounds {
+            left: 0,
+            right: 1920,
+            top: 1080,
+            bottom: 2160,
+            scale_factor: 1.0,
+        };
+        let (_, y) = popover_origin(
+            TrayIconRect {
+                x: 900,
+                y: 1084,
+                width: 30,
+            },
+            popover,
+            Some(lower_display),
+        );
+        assert_eq!(y, 1084);
+
+        // Narrower monitor than popover falls back to the monitor's left edge.
+        let (x, _) = popover_origin(
+            TrayIconRect {
+                x: 100,
+                y: 4,
+                width: 20,
+            },
+            popover,
+            Some(MonitorBounds {
+                left: 50,
+                right: 400,
+                top: 0,
+                bottom: 900,
+                scale_factor: 1.0,
+            }),
+        );
+        assert_eq!(x, 50);
     }
 
     #[test]
@@ -703,6 +1031,7 @@ mod tests {
                 width: 380,
                 height: 120,
             },
+            None,
         );
         assert_eq!(x, 1_000 + 36 / 2 - 380 / 2);
         assert_eq!(y, 800 - 120);
@@ -720,6 +1049,7 @@ mod tests {
                 width: 10,
                 height: 120,
             },
+            None,
         );
         assert_eq!(y, 0);
     }
@@ -736,6 +1066,7 @@ mod tests {
                 width: i32::MAX,
                 height: 1,
             },
+            None,
         );
         assert_eq!(y, i32::MIN);
     }
@@ -772,6 +1103,14 @@ mod tests {
             size: Size::Physical(PhysicalSize::new(u32::MAX, 1)),
         };
         assert_eq!(tray_icon_rect(&rect), None);
+    }
+
+    #[test]
+    fn global_shortcut_requires_modifier_or_function_key() {
+        assert!(super::parse_safe_global_shortcut("CmdOrCtrl+Shift+O").is_ok());
+        assert!(super::parse_safe_global_shortcut("F12").is_ok());
+        assert!(super::parse_safe_global_shortcut("O").is_err());
+        assert!(super::parse_safe_global_shortcut("Space").is_err());
     }
 
     #[test]

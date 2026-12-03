@@ -1030,7 +1030,7 @@ mod tests {
             host: host.to_string(),
             port: 22,
             user: "ops".to_string(),
-            key_path: PathBuf::from("/k"),
+            key_path: Some(PathBuf::from("/k")),
         })
     }
 

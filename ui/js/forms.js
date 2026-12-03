@@ -343,7 +343,7 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
   function buildHost() {
     const value = (id) => $(id).value.trim();
     const port = Number.parseInt(value("f-port"), 10);
-    const missing = [["f-host-name", "a name"], ["f-host", "a host"], ["f-user", "a user"], ["f-key", "a key path"]]
+    const missing = [["f-host-name", "a name"], ["f-host", "a host"], ["f-user", "a user"]]
       .find(([id]) => !value(id));
     if (missing) {
       return { error: `Fill in ${missing[1]}.` };
@@ -361,7 +361,7 @@ export function mountAdd(root, { cluster = null, onAdded, onResize }) {
         host: value("f-host"),
         port,
         user: value("f-user"),
-        key_path: value("f-key"),
+        key_path: value("f-key") || null,
       },
     };
   }
@@ -418,7 +418,7 @@ function addHtml(fixed) {
       </div>
       <div class="field"><label for="f-user">User</label><input id="f-user" type="text" placeholder="deploy" spellcheck="false"></div>
       <div class="field"><label for="f-key">Private key</label>
-        <div class="with-button"><input id="f-key" type="text" placeholder="~/.ssh/id_ed25519" spellcheck="false">
+        <div class="with-button"><input id="f-key" type="text" placeholder="~/.ssh/id_ed25519 (optional; uses ssh-agent)" spellcheck="false">
         <button type="button" class="pill" data-browse="key">Browse</button></div></div>
     </div>
     <p class="form-error" id="f-error" role="alert" hidden></p>

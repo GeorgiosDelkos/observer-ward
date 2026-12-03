@@ -15,6 +15,12 @@ pub(crate) enum SshError {
     },
     #[error("SSH key loading task failed")]
     KeyLoadTask(#[source] tokio::task::JoinError),
+    #[error("failed to connect to ssh-agent ($SSH_AUTH_SOCK)")]
+    AgentConnect(#[source] russh::keys::Error),
+    #[error("failed to list identities from ssh-agent")]
+    AgentIdentities(#[source] russh::keys::Error),
+    #[error("ssh-agent has no identities loaded")]
+    NoAgentIdentities,
     #[error("SSH connection to {addr} failed")]
     Connect {
         addr: String,
@@ -23,6 +29,8 @@ pub(crate) enum SshError {
     },
     #[error("SSH authentication failed")]
     Auth(#[source] russh::Error),
+    #[error("SSH agent authentication failed")]
+    AgentAuth(#[source] russh::AgentAuthError),
     #[error("SSH authentication rejected for user {user}")]
     AuthRejected { user: String },
     #[error("SSH session is not connected")]
@@ -48,23 +56,29 @@ pub(crate) enum SshError {
 pub(crate) enum MetricsParseError {
     #[error("expected {expected} sections in metrics output, got {got}")]
     SectionCount { expected: usize, got: usize },
-    #[error("no Cpu line found in top output")]
+    #[error("no aggregate cpu line found in /proc/stat output")]
     NoCpuLine,
-    #[error("Cpu line found but no idle value")]
-    NoCpuIdle,
-    #[error("failed to parse CPU idle value")]
-    CpuIdle(#[source] std::num::ParseFloatError),
-    #[error("no Mem line found in free output")]
-    NoMemLine,
-    #[error("Mem line has too few columns")]
-    MemColumns,
-    #[error("failed to parse memory {what} value")]
-    MemValue {
+    #[error("/proc/stat cpu line has too few columns")]
+    CpuColumns,
+    #[error("failed to parse /proc/stat cpu {what} counter")]
+    CpuValue {
         what: &'static str,
         #[source]
-        source: std::num::ParseFloatError,
+        source: std::num::ParseIntError,
     },
-    #[error("memory total is zero or negative")]
+    #[error("/proc/stat cpu total is zero")]
+    CpuTotalZero,
+    #[error("no MemTotal line found in /proc/meminfo output")]
+    NoMemTotal,
+    #[error("no MemAvailable or MemFree line found in /proc/meminfo output")]
+    NoMemAvailable,
+    #[error("failed to parse /proc/meminfo {field} value")]
+    MemValue {
+        field: &'static str,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("memory total is zero")]
     MemTotalZero,
     #[error("df output has fewer than 2 lines")]
     DiskLines,

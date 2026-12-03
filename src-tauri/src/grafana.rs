@@ -38,7 +38,7 @@ pub(crate) enum GrafanaError {
     #[error("no Grafana API token stored for connection '{name}'")]
     MissingToken { name: String },
     #[error("keychain access failed")]
-    Keychain(#[source] keyring::Error),
+    Keychain(#[source] keyring_core::Error),
     #[error("keychain task failed")]
     KeychainTask(#[source] tokio::task::JoinError),
     #[error("invalid Grafana URL {url}")]
@@ -65,8 +65,32 @@ pub(crate) enum GrafanaError {
 
 // -- Keychain --------------------------------------------------------------
 
-fn keychain_entry(name: &str) -> Result<keyring::Entry, GrafanaError> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, name).map_err(GrafanaError::Keychain)
+#[cfg(target_os = "macos")]
+fn keychain_store() -> Result<&'static apple_native_keyring_store::keychain::Store, GrafanaError> {
+    use std::sync::LazyLock;
+
+    use apple_native_keyring_store::keychain::Store;
+
+    static STORE: LazyLock<Result<Arc<Store>, keyring_core::Error>> = LazyLock::new(Store::new);
+
+    match STORE.as_ref() {
+        Ok(store) => Ok(store.as_ref()),
+        Err(_) => Err(GrafanaError::Keychain(keyring_core::Error::NoDefaultStore)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_entry(name: &str) -> Result<keyring_core::Entry, GrafanaError> {
+    use keyring_core::api::CredentialStoreApi as _;
+
+    keychain_store()?
+        .build(KEYCHAIN_SERVICE, name, None)
+        .map_err(GrafanaError::Keychain)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_entry(_name: &str) -> Result<keyring_core::Entry, GrafanaError> {
+    Err(GrafanaError::Keychain(keyring_core::Error::NoDefaultStore))
 }
 
 /// Read the stored API token for the connection named `name`.
@@ -81,7 +105,7 @@ fn keychain_entry(name: &str) -> Result<keyring::Entry, GrafanaError> {
 pub(crate) fn read_token(name: &str) -> Result<String, GrafanaError> {
     match keychain_entry(name)?.get_password() {
         Ok(token) => Ok(token),
-        Err(keyring::Error::NoEntry) => Err(GrafanaError::MissingToken {
+        Err(keyring_core::Error::NoEntry) => Err(GrafanaError::MissingToken {
             name: name.to_string(),
         }),
         Err(source) => Err(GrafanaError::Keychain(source)),
@@ -107,7 +131,7 @@ pub(crate) fn store_token(name: &str, token: &str) -> Result<(), GrafanaError> {
 /// [`GrafanaError::Keychain`] if the keychain cannot be written.
 pub(crate) fn delete_token(name: &str) -> Result<(), GrafanaError> {
     match keychain_entry(name)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
         Err(source) => Err(GrafanaError::Keychain(source)),
     }
 }

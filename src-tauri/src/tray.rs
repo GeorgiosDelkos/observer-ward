@@ -9,7 +9,9 @@ use std::time::Instant;
 use objc2_foundation::{NSProcessInfo, NSString};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow};
+use tauri::{
+    App, AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow,
+};
 use tokio::sync::Notify;
 
 /// Skip hide-on-blur for this long after a tray click shows the window.
@@ -42,12 +44,12 @@ struct TrayIcons {
 }
 
 impl TrayIcons {
-    fn decode() -> tauri::Result<Self> {
+    fn decode() -> Result<Self, png::DecodingError> {
         Ok(Self {
-            default: Image::from_bytes(include_bytes!("../icons/tray-default.png"))?,
-            warn: Image::from_bytes(include_bytes!("../icons/tray-warn.png"))?,
-            crit: Image::from_bytes(include_bytes!("../icons/tray-crit.png"))?,
-            restart: Image::from_bytes(include_bytes!("../icons/tray-restart.png"))?,
+            default: decode_png(include_bytes!("../icons/tray-default.png"))?,
+            warn: decode_png(include_bytes!("../icons/tray-warn.png"))?,
+            crit: decode_png(include_bytes!("../icons/tray-crit.png"))?,
+            restart: decode_png(include_bytes!("../icons/tray-restart.png"))?,
         })
     }
 
@@ -61,6 +63,21 @@ impl TrayIcons {
             TrayIconKind::Restart => (&self.restart, false),
         }
     }
+}
+
+/// Decode an embedded PNG into an owned RGBA [`Image`] using `png` directly
+/// (already linked by `tray-icon` and `muda`) so the build does not pull in
+/// the full `image` crate and its color-management stack.
+fn decode_png(bytes: &[u8]) -> Result<Image<'static>, png::DecodingError> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader.next_frame(&mut buf)?;
+    buf.truncate(info.buffer_size());
+    Ok(Image::new_owned(buf, info.width, info.height))
 }
 
 fn tooltip(kind: TrayIconKind) -> &'static str {
@@ -369,6 +386,9 @@ fn hide_tray_window(window: &WebviewWindow, visible: &AtomicBool, wake: &Notify)
     if let Err(e) = window.hide() {
         tracing::warn!("failed to hide window: {e}");
     }
+    if let Err(e) = window.emit("popover-visibility", false) {
+        tracing::warn!("failed to emit popover-visibility(false): {e}");
+    }
     visible.store(false, Ordering::Release);
     wake.notify_one();
 }
@@ -395,6 +415,9 @@ fn show_tray_window(
         }
     }
 
+    if let Err(e) = window.emit("popover-visibility", true) {
+        tracing::warn!("failed to emit popover-visibility(true): {e}");
+    }
     if let Err(e) = window.show() {
         tracing::warn!("failed to show window: {e}");
     }

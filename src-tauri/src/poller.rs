@@ -66,11 +66,14 @@ fn tray_icon_kind(level: MetricLevel, restarts: bool) -> TrayIconKind {
 
 /// Tray input after a Grafana poll. A fetch error is unknown, not
 /// all-clear: keep the last successful list across consecutive failures.
-fn tray_alerts_after_grafana(fetch: Option<&AlertsUpdate>, last_good: &[Alert]) -> Vec<Alert> {
+fn tray_alerts_after_grafana<'a>(
+    fetch: Option<&'a AlertsUpdate>,
+    last_good: &'a [Alert],
+) -> &'a [Alert] {
     match fetch {
-        None => Vec::new(),
-        Some(update) if update.source_error.is_none() => update.alerts.clone(),
-        Some(_) => last_good.to_vec(),
+        None => &[],
+        Some(update) if update.source_error.is_none() => &update.alerts,
+        Some(_) => last_good,
     }
 }
 
@@ -249,7 +252,7 @@ impl ServerPool {
     async fn poll(&mut self, servers: &[ServerConfig]) -> Vec<ServerReport> {
         let mut reports = Vec::with_capacity(servers.len());
         let mut tasks: JoinSet<TaskOutput> = JoinSet::new();
-        let mut task_servers: HashMap<Id, &ServerConfig> = HashMap::new();
+        let mut task_servers: HashMap<Id, &ServerConfig> = HashMap::with_capacity(servers.len());
 
         for server in servers {
             if let Some(last_report) = self.backoff_report(server) {
@@ -454,7 +457,7 @@ impl Notifier {
     /// A notice for every metric whose level rose since the last cycle.
     fn metric_notices(&mut self, reports: &[ServerReport]) -> Vec<Notice> {
         let mut notices = Vec::new();
-        let mut levels = HashMap::new();
+        let mut levels = HashMap::with_capacity(self.levels.len());
 
         for (label, usage) in online_usage(reports) {
             let now = usage.levels();
@@ -539,8 +542,8 @@ pub(crate) struct PollerHandles {
     pub(crate) wake: Arc<Notify>,
     pub(crate) token_epoch: Arc<TokenEpoch>,
     pub(crate) retry: Arc<RetryNow>,
-    pub(crate) latest_metrics: Arc<Mutex<Option<MetricsUpdate>>>,
-    pub(crate) latest_alerts: Arc<Mutex<Option<AlertsUpdate>>>,
+    pub(crate) latest_metrics: Arc<Mutex<Option<Arc<MetricsUpdate>>>>,
+    pub(crate) latest_alerts: Arc<Mutex<Option<Arc<AlertsUpdate>>>>,
 }
 
 pub(crate) struct Poller {
@@ -554,8 +557,8 @@ pub(crate) struct Poller {
     notifier: Notifier,
     last_good_alerts: Vec<Alert>,
     prev_tray: Option<TrayIconKind>,
-    latest_metrics: Arc<Mutex<Option<MetricsUpdate>>>,
-    latest_alerts: Arc<Mutex<Option<AlertsUpdate>>>,
+    latest_metrics: Arc<Mutex<Option<Arc<MetricsUpdate>>>>,
+    latest_alerts: Arc<Mutex<Option<Arc<AlertsUpdate>>>>,
 }
 
 impl Poller {
@@ -604,9 +607,10 @@ impl Poller {
         hide_workloads(&mut reports, &self.config.snapshot().await);
 
         let metric_notices = self.notifier.metric_notices(&reports);
-        let update = MetricsUpdate { servers: reports };
+        let update = Arc::new(MetricsUpdate { servers: reports });
         self.publish(&self.latest_metrics, "metrics-update", &update);
 
+        let alerts = alerts.map(Arc::new);
         let alert_notices = self.handle_alerts(alerts.as_ref());
         if config.notifications_enabled {
             for notice in metric_notices.iter().chain(&alert_notices) {
@@ -614,8 +618,9 @@ impl Poller {
             }
         }
 
-        let tray_alerts = tray_alerts_after_grafana(alerts.as_ref(), &self.last_good_alerts);
-        self.update_tray(&update.servers, &tray_alerts);
+        let tray_alerts = tray_alerts_after_grafana(alerts.as_deref(), &self.last_good_alerts);
+        let alert_level = worst_alert_level(tray_alerts);
+        self.update_tray(&update.servers, alert_level);
 
         if self.is_visible.load(Ordering::Acquire) {
             config.foreground_interval()
@@ -627,7 +632,7 @@ impl Poller {
     /// Publish the Grafana result and return the notices it raises. A
     /// failed fetch is unknown, not "all clear", so it leaves the dedup
     /// state alone: recovery must not replay still-firing alerts as new.
-    fn handle_alerts(&mut self, alerts: Option<&AlertsUpdate>) -> Vec<Notice> {
+    fn handle_alerts(&mut self, alerts: Option<&Arc<AlertsUpdate>>) -> Vec<Notice> {
         match alerts {
             None => {
                 store(&self.latest_alerts, None);
@@ -646,7 +651,7 @@ impl Poller {
         }
     }
 
-    fn update_tray(&mut self, reports: &[ServerReport], alerts: &[Alert]) {
+    fn update_tray(&mut self, reports: &[ServerReport], alert_level: MetricLevel) {
         let Some(tray) = self.app.try_state::<TrayState>() else {
             return;
         };
@@ -654,7 +659,7 @@ impl Poller {
             self.prev_tray = None;
         }
 
-        let level = worst_level(reports).max(worst_alert_level(alerts));
+        let level = worst_level(reports).max(alert_level);
         let kind = tray_icon_kind(level, has_restarts(reports));
         if self.prev_tray != Some(kind) {
             tray.show_kind(kind);
@@ -663,9 +668,9 @@ impl Poller {
     }
 
     /// Cache `value` for the frontend's initial fetch, then emit it.
-    fn publish<T: Serialize + Clone>(&self, slot: &Mutex<Option<T>>, event: &str, value: &T) {
-        store(slot, Some(value.clone()));
-        self.emit(event, value);
+    fn publish<T: Serialize>(&self, slot: &Mutex<Option<Arc<T>>>, event: &str, value: &Arc<T>) {
+        store(slot, Some(Arc::clone(value)));
+        self.emit(event, value.as_ref());
     }
 
     fn emit<T: Serialize + Clone>(&self, event: &str, payload: T) {

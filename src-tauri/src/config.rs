@@ -15,17 +15,17 @@ const FOREGROUND_POLL_SECS: std::ops::RangeInclusive<u64> = 5..=120;
 const BACKGROUND_POLL_SECS: std::ops::RangeInclusive<u64> = 30..=600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppConfig {
+pub(crate) struct AppConfig {
     #[serde(default = "default_foreground_poll")]
-    pub foreground_poll_secs: u64,
+    pub(crate) foreground_poll_secs: u64,
     #[serde(default = "default_background_poll")]
-    pub background_poll_secs: u64,
+    pub(crate) background_poll_secs: u64,
     #[serde(default)]
-    pub servers: Vec<ServerConfig>,
+    pub(crate) servers: Vec<ServerConfig>,
     #[serde(default)]
-    pub notifications_enabled: bool,
+    pub(crate) notifications_enabled: bool,
     #[serde(default)]
-    pub grafana: Option<GrafanaConfig>,
+    pub(crate) grafana: Option<GrafanaConfig>,
 }
 
 fn default_foreground_poll() -> u64 {
@@ -52,20 +52,20 @@ impl AppConfig {
     /// Poll interval while the popover is open. Clamped, since a file
     /// edited by hand may hold any value.
     #[must_use]
-    pub fn foreground_interval(&self) -> Duration {
+    pub(crate) fn foreground_interval(&self) -> Duration {
         Duration::from_secs(clamp_to(self.foreground_poll_secs, &FOREGROUND_POLL_SECS))
     }
 
     /// Poll interval while the popover is hidden. Clamped like
     /// [`Self::foreground_interval`].
     #[must_use]
-    pub fn background_interval(&self) -> Duration {
+    pub(crate) fn background_interval(&self) -> Duration {
         Duration::from_secs(clamp_to(self.background_poll_secs, &BACKGROUND_POLL_SECS))
     }
 
     /// The server named `name`, if any.
     #[must_use]
-    pub fn server(&self, name: &str) -> Option<&ServerConfig> {
+    pub(crate) fn server(&self, name: &str) -> Option<&ServerConfig> {
         self.servers.iter().find(|s| s.name().as_str() == name)
     }
 
@@ -78,7 +78,7 @@ impl AppConfig {
     /// [`ConfigError::Invalid`] for a Kubernetes entry with a bad namespace
     /// list, or [`ConfigError::AlreadyWatched`] when its cluster already
     /// watches every namespace of `server`; nothing changes then.
-    pub fn add_server(&mut self, server: ServerConfig) -> Result<(), ConfigError> {
+    pub(crate) fn add_server(&mut self, server: ServerConfig) -> Result<(), ConfigError> {
         if let ServerConfig::K8s(target) = &server {
             target.validate_namespaces()?;
         }
@@ -107,7 +107,7 @@ impl AppConfig {
     /// first of them, which keeps its name and position. Older files hold
     /// one entry per namespace, so each poll read the same nodes once per
     /// namespace and showed them as separate clusters.
-    pub fn merge_clusters(&mut self) {
+    pub(crate) fn merge_clusters(&mut self) {
         for server in std::mem::take(&mut self.servers) {
             self.insert(server);
         }
@@ -155,7 +155,7 @@ impl AppConfig {
     ///
     /// [`ConfigError::Invalid`] or [`ConfigError::DuplicateServer`] for the
     /// first new violation.
-    pub fn validate_change_from(&self, previous: &AppConfig) -> Result<(), ConfigError> {
+    pub(crate) fn validate_change_from(&self, previous: &AppConfig) -> Result<(), ConfigError> {
         let intervals_changed = self.foreground_poll_secs != previous.foreground_poll_secs
             || self.background_poll_secs != previous.background_poll_secs;
         if intervals_changed {
@@ -237,18 +237,18 @@ fn invalid(reason: String) -> ConfigError {
 /// rule existed still loads; every write validates.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ServerName(String);
+pub(crate) struct ServerName(String);
 
 impl ServerName {
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
     /// # Errors
     ///
     /// [`ConfigError::Invalid`] if the name is blank or contains `/`.
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         if self.0.trim().is_empty() {
             return Err(invalid("server name must not be empty".to_string()));
         }
@@ -284,17 +284,17 @@ impl From<&str> for ServerName {
 /// app displays. The API token is NOT stored here: it lives in the OS
 /// keychain, keyed by `name` (see `grafana::read_token`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GrafanaConfig {
+pub(crate) struct GrafanaConfig {
     /// Display label and keychain key for this connection.
-    pub name: String,
+    pub(crate) name: String,
     /// Base URL, e.g. `https://grafana.internal` (no trailing path).
-    pub url: String,
+    pub(crate) url: String,
     /// Verify TLS certificates. Defaults to true; set false only for a
     /// self-signed instance you trust.
     #[serde(default = "default_verify_tls")]
-    pub verify_tls: bool,
+    pub(crate) verify_tls: bool,
     #[serde(default)]
-    pub enabled: bool,
+    pub(crate) enabled: bool,
 }
 
 fn default_verify_tls() -> bool {
@@ -303,7 +303,7 @@ fn default_verify_tls() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum ServerConfig {
+pub(crate) enum ServerConfig {
     K8s(K8sTarget),
     Ssh(SshTarget),
 }
@@ -313,18 +313,18 @@ pub enum ServerConfig {
 /// however many namespaces are watched.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(from = "K8sTargetFile")]
-pub struct K8sTarget {
-    pub name: ServerName,
+pub(crate) struct K8sTarget {
+    pub(crate) name: ServerName,
     /// `None` uses `$KUBECONFIG` / `~/.kube/config`. May start with `~/`.
-    pub kubeconfig: Option<PathBuf>,
-    pub context: String,
+    pub(crate) kubeconfig: Option<PathBuf>,
+    pub(crate) context: String,
     /// In display order. A write keeps at least one, with unique names.
-    pub namespaces: Vec<WatchedNamespace>,
+    pub(crate) namespaces: Vec<WatchedNamespace>,
     /// Where node disk, network and PVC figures come from when set, in
     /// place of kubelet stats (which need `nodes/proxy`). Omitted from the
     /// file when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prometheus: Option<PrometheusService>,
+    pub(crate) prometheus: Option<PrometheusService>,
 }
 
 /// A Prometheus server inside the cluster, queried through the Kubernetes
@@ -334,11 +334,11 @@ pub struct K8sTarget {
 /// service's port name (`monitoring/prometheus-k8s:web`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(into = "String")]
-pub struct PrometheusService {
-    pub namespace: String,
-    pub service: String,
+pub(crate) struct PrometheusService {
+    pub(crate) namespace: String,
+    pub(crate) service: String,
     /// A number from 1 to 65535, or a port name.
-    pub port: String,
+    pub(crate) port: String,
 }
 
 impl std::str::FromStr for PrometheusService {
@@ -393,7 +393,7 @@ impl K8sTarget {
     /// so watching another namespace or hiding a workload must not drop
     /// the connection or reset a backoff.
     #[must_use]
-    pub fn same_connection(&self, other: &K8sTarget) -> bool {
+    pub(crate) fn same_connection(&self, other: &K8sTarget) -> bool {
         // Destructured so a new field must be classified here.
         let K8sTarget {
             name,
@@ -417,7 +417,7 @@ impl K8sTarget {
 
     /// The watched namespace named `name`.
     #[must_use]
-    pub fn namespace(&self, name: &str) -> Option<&WatchedNamespace> {
+    pub(crate) fn namespace(&self, name: &str) -> Option<&WatchedNamespace> {
         self.namespaces.iter().find(|ns| ns.name == name)
     }
 
@@ -438,7 +438,7 @@ impl K8sTarget {
     ///
     /// [`ConfigError::Invalid`] without a namespace, or with one that is
     /// blank, contains `/`, or is listed twice.
-    pub fn validate_namespaces(&self) -> Result<(), ConfigError> {
+    pub(crate) fn validate_namespaces(&self) -> Result<(), ConfigError> {
         if self.namespaces.is_empty() {
             return Err(invalid(format!(
                 "cluster '{}' must watch at least one namespace",
@@ -467,13 +467,13 @@ impl K8sTarget {
 
 /// One watched namespace and the workloads hidden in it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WatchedNamespace {
-    pub name: String,
+pub(crate) struct WatchedNamespace {
+    pub(crate) name: String,
     /// Workloads whose pods are not shown, counted in the tray, or raised
     /// as threshold notifications (Grafana alerts are not filtered).
     /// Omitted from the file when empty.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub hidden: BTreeSet<WorkloadRef>,
+    pub(crate) hidden: BTreeSet<WorkloadRef>,
 }
 
 /// A [`K8sTarget`] as stored on disk. Files written before clusters held
@@ -530,24 +530,24 @@ impl From<K8sTargetFile> for K8sTarget {
 /// job makes a new Job per run, so its pods resolve to the cron job when
 /// the Job can be read, and to that one run's Job when it cannot.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct WorkloadRef {
+pub(crate) struct WorkloadRef {
     /// The Kubernetes kind (`Deployment`, `StatefulSet`, `Job`, a custom
     /// resource), or `Pod` for a pod without a controller.
-    pub kind: String,
+    pub(crate) kind: String,
     /// Name of the owning object, or of the pod itself when `kind` is `Pod`.
-    pub name: String,
+    pub(crate) name: String,
 }
 
 /// An SSH host reached with key authentication.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SshTarget {
-    pub name: ServerName,
-    pub host: String,
+pub(crate) struct SshTarget {
+    pub(crate) name: ServerName,
+    pub(crate) host: String,
     #[serde(default = "default_ssh_port")]
-    pub port: u16,
-    pub user: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
     /// Private key file. May start with `~/`.
-    pub key_path: PathBuf,
+    pub(crate) key_path: PathBuf,
 }
 
 fn default_ssh_port() -> u16 {
@@ -556,7 +556,7 @@ fn default_ssh_port() -> u16 {
 
 impl ServerConfig {
     #[must_use]
-    pub fn name(&self) -> &ServerName {
+    pub(crate) fn name(&self) -> &ServerName {
         match self {
             ServerConfig::K8s(target) => &target.name,
             ServerConfig::Ssh(target) => &target.name,
@@ -566,7 +566,7 @@ impl ServerConfig {
     /// Whether `other` connects to the same place; see
     /// [`K8sTarget::same_connection`].
     #[must_use]
-    pub fn same_connection(&self, other: &ServerConfig) -> bool {
+    pub(crate) fn same_connection(&self, other: &ServerConfig) -> bool {
         match (self, other) {
             (ServerConfig::K8s(a), ServerConfig::K8s(b)) => a.same_connection(b),
             (ServerConfig::Ssh(a), ServerConfig::Ssh(b)) => a == b,
@@ -580,7 +580,7 @@ impl ServerConfig {
 /// serde variants keep their cause in the source chain so the command
 /// boundary can render the whole chain.
 #[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
+pub(crate) enum ConfigError {
     #[error("could not determine the user config directory")]
     NoConfigDir,
     #[error("failed to read config file {}", path.display())]
@@ -631,15 +631,15 @@ pub enum ConfigError {
 /// The settings-form fields, saved without touching the server list so
 /// a settings save can never overwrite a server added in the meantime.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Settings {
-    pub foreground_poll_secs: u64,
-    pub background_poll_secs: u64,
-    pub notifications_enabled: bool,
-    pub grafana: Option<GrafanaConfig>,
+pub(crate) struct Settings {
+    pub(crate) foreground_poll_secs: u64,
+    pub(crate) background_poll_secs: u64,
+    pub(crate) notifications_enabled: bool,
+    pub(crate) grafana: Option<GrafanaConfig>,
 }
 
 impl Settings {
-    pub fn apply_to(self, config: &mut AppConfig) {
+    pub(crate) fn apply_to(self, config: &mut AppConfig) {
         config.foreground_poll_secs = self.foreground_poll_secs;
         config.background_poll_secs = self.background_poll_secs;
         config.notifications_enabled = self.notifications_enabled;
@@ -653,21 +653,21 @@ impl Settings {
 /// An async mutex, held across the save, serializes writers: two
 /// concurrent edits cannot both start from the same snapshot and have
 /// the second silently drop the first.
-pub struct ConfigStore {
+pub(crate) struct ConfigStore {
     path: PathBuf,
     current: tokio::sync::Mutex<AppConfig>,
 }
 
 impl ConfigStore {
     #[must_use]
-    pub fn new(path: PathBuf, config: AppConfig) -> Self {
+    pub(crate) fn new(path: PathBuf, config: AppConfig) -> Self {
         Self {
             path,
             current: tokio::sync::Mutex::new(config),
         }
     }
 
-    pub async fn snapshot(&self) -> AppConfig {
+    pub(crate) async fn snapshot(&self) -> AppConfig {
         self.current.lock().await.clone()
     }
 
@@ -678,7 +678,7 @@ impl ConfigStore {
     ///
     /// Whatever `edit` returns, or a [`ConfigError`] from validation or
     /// the save; on error the current config is unchanged.
-    pub async fn update<E>(
+    pub(crate) async fn update<E>(
         &self,
         edit: impl FnOnce(&mut AppConfig) -> Result<(), E>,
     ) -> Result<AppConfig, E>
@@ -704,7 +704,7 @@ impl ConfigStore {
 /// Expand a leading `~/` (or a lone `~`) to the user's home directory.
 /// Other paths are returned unchanged.
 #[must_use]
-pub fn expand_tilde(path: &Path) -> PathBuf {
+pub(crate) fn expand_tilde(path: &Path) -> PathBuf {
     let Ok(rest) = path.strip_prefix("~") else {
         return path.to_path_buf();
     };
@@ -718,7 +718,7 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
 /// form when that folder exists, else `fallback` (e.g. `~/.kube`) when it
 /// exists, else `None` for the OS default.
 #[must_use]
-pub fn picker_start_dir(current: Option<&str>, fallback: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn picker_start_dir(current: Option<&str>, fallback: Option<&Path>) -> Option<PathBuf> {
     let from_current = current
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -739,7 +739,7 @@ pub fn picker_start_dir(current: Option<&str>, fallback: Option<&Path>) -> Optio
 /// # Errors
 ///
 /// [`ConfigError::NoConfigDir`] if the platform config dir is unknown.
-pub fn config_path() -> Result<PathBuf, ConfigError> {
+pub(crate) fn config_path() -> Result<PathBuf, ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
     Ok(config_dir.join("observer-ward").join("config.json"))
 }
@@ -750,7 +750,7 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 ///
 /// Returns [`ConfigError`] if the file cannot be read or its contents
 /// are not valid config JSON.
-pub fn load_config_from(path: &Path) -> Result<AppConfig, ConfigError> {
+pub(crate) fn load_config_from(path: &Path) -> Result<AppConfig, ConfigError> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AppConfig::default()),
@@ -776,7 +776,7 @@ pub fn load_config_from(path: &Path) -> Result<AppConfig, ConfigError> {
 /// `config.json.invalid`, so the next save cannot silently replace the
 /// user's servers with the empty default.
 #[must_use]
-pub fn load_config_or_default(path: &Path) -> AppConfig {
+pub(crate) fn load_config_or_default(path: &Path) -> AppConfig {
     match load_config_from(path) {
         Ok(config) => config,
         Err(e) => {
@@ -811,7 +811,7 @@ fn preserve_invalid(path: &Path) {
 ///
 /// Returns [`ConfigError`] if the directory cannot be created, the config
 /// cannot be serialized, or the temp file cannot be written or renamed.
-pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
+pub(crate) fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| ConfigError::CreateDir {
             path: parent.to_path_buf(),

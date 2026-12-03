@@ -28,8 +28,8 @@ use crate::tray::NativeDialogGuard;
 pub(crate) struct WakeState(pub(crate) Arc<Notify>);
 pub(crate) struct TokenEpochState(pub(crate) Arc<TokenEpoch>);
 pub(crate) struct RetryState(pub(crate) Arc<RetryNow>);
-pub(crate) struct LatestMetrics(pub(crate) Arc<Mutex<Option<MetricsUpdate>>>);
-pub(crate) struct LatestAlerts(pub(crate) Arc<Mutex<Option<AlertsUpdate>>>);
+pub(crate) struct LatestMetrics(pub(crate) Arc<Mutex<Option<Arc<MetricsUpdate>>>>);
+pub(crate) struct LatestAlerts(pub(crate) Arc<Mutex<Option<Arc<AlertsUpdate>>>>);
 
 /// Every way a command can fail. Typed up to the IPC boundary, where it
 /// serializes as its full cause chain, the string the frontend shows.
@@ -67,7 +67,7 @@ pub(crate) enum CommandError {
         source: tauri::Error,
     },
     #[error("clipboard write failed")]
-    Clipboard(#[source] tauri_plugin_clipboard_manager::Error),
+    Clipboard,
     #[error("url must be http(s)")]
     UrlScheme,
     #[error("failed to open url")]
@@ -464,14 +464,33 @@ fn wrong_kind(name: String, expected: &'static str) -> CommandError {
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "tauri::command macro requires owned AppHandle"
+    reason = "tauri::command macro deserializes owned String parameters"
 )]
-pub(crate) fn copy_to_clipboard(app: tauri::AppHandle, text: String) -> CommandResult<()> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
+pub(crate) fn copy_to_clipboard(text: String) -> CommandResult<()> {
+    write_clipboard_text(&text)
+}
 
-    app.clipboard()
-        .write_text(&text)
-        .map_err(CommandError::Clipboard)
+#[cfg(target_os = "macos")]
+fn write_clipboard_text(text: &str) -> CommandResult<()> {
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::NSString;
+
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // `NSPasteboardTypeString` has been `"public.utf8-plain-text"` since
+    // macOS 10.6; building the NSString avoids an unsafe extern static read.
+    let data_type = NSString::from_str("public.utf8-plain-text");
+    let value = NSString::from_str(text);
+    if pasteboard.setString_forType(&value, &data_type) {
+        Ok(())
+    } else {
+        Err(CommandError::Clipboard)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_clipboard_text(_text: &str) -> CommandResult<()> {
+    Err(CommandError::Clipboard)
 }
 
 #[tauri::command]
@@ -514,12 +533,13 @@ pub(crate) async fn delete_grafana_token(
     clippy::needless_pass_by_value,
     reason = "tauri::command macro requires owned State parameters"
 )]
-pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<MetricsUpdate> {
+pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<Arc<MetricsUpdate>> {
     state
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+        .as_ref()
+        .map(Arc::clone)
 }
 
 #[tauri::command]
@@ -527,12 +547,13 @@ pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<Metr
     clippy::needless_pass_by_value,
     reason = "tauri::command macro requires owned State parameters"
 )]
-pub(crate) fn get_latest_alerts(state: State<'_, LatestAlerts>) -> Option<AlertsUpdate> {
+pub(crate) fn get_latest_alerts(state: State<'_, LatestAlerts>) -> Option<Arc<AlertsUpdate>> {
     state
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+        .as_ref()
+        .map(Arc::clone)
 }
 
 #[tauri::command]
@@ -554,8 +575,13 @@ pub(crate) fn open_url(url: String) -> CommandResult<()> {
     // URL is passed to `open` as a single argv entry (no shell), so
     // query-string characters cannot be interpreted as shell syntax.
     // Scheme is case-insensitive per RFC 3986.
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    let is_http = url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    if !is_http {
         return Err(CommandError::UrlScheme);
     }
     std::process::Command::new("open")

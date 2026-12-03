@@ -176,6 +176,13 @@ input:focus-visible {
   @keyframes back { from { opacity: 0; transform: translateX(-14px); } }
 }
 
+/* Pause infinite animations while the popover is hidden so the background
+   WebView draws zero GPU frames when idle in the menu bar. */
+.win.window-hidden,
+.win.window-hidden * {
+  animation-play-state: paused !important;
+}
+
 /* ── Chrome ─────────────────────────────────── */
 
 .top {

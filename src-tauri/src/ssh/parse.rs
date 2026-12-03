@@ -52,18 +52,18 @@ pub(super) fn parse_memory(free_output: &str) -> Result<f64, MetricsParseError> 
             continue;
         }
 
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 3 {
+        let mut cols = trimmed.split_whitespace();
+        let (_, Some(total_col), Some(used_col)) = (cols.next(), cols.next(), cols.next()) else {
             return Err(MetricsParseError::MemColumns);
-        }
+        };
 
-        let total: f64 = cols[1]
+        let total: f64 = total_col
             .parse()
             .map_err(|source| MetricsParseError::MemValue {
                 what: "total",
                 source,
             })?;
-        let used: f64 = cols[2]
+        let used: f64 = used_col
             .parse()
             .map_err(|source| MetricsParseError::MemValue {
                 what: "used",
@@ -84,13 +84,9 @@ pub(super) fn parse_memory(free_output: &str) -> Result<f64, MetricsParseError> 
 ///
 /// Parses the second line and extracts the `Use%` column.
 pub(super) fn parse_disk(df_output: &str) -> Result<f64, MetricsParseError> {
-    let lines: Vec<&str> = df_output.lines().filter(|l| !l.trim().is_empty()).collect();
-
-    if lines.len() < 2 {
+    let Some(data_line) = df_output.lines().filter(|l| !l.trim().is_empty()).nth(1) else {
         return Err(MetricsParseError::DiskLines);
-    }
-
-    let data_line = lines[1];
+    };
     for part in data_line.split_whitespace() {
         if let Some(pct) = part.strip_suffix('%') {
             let pct: f64 = pct.parse().map_err(MetricsParseError::DiskPercent)?;
@@ -122,19 +118,21 @@ pub(super) fn parse_network(proc_net_dev: &str) -> Result<(u64, u64), MetricsPar
             continue;
         }
 
-        let cols: Vec<&str> = rest.split_whitespace().collect();
-        if cols.len() < 10 {
+        // /proc/net/dev columns after `<iface>:`: rx_bytes is col 0, tx_bytes
+        // is col 8, and a well-formed line has at least 10 numeric fields.
+        let mut cols = rest.split_whitespace();
+        let (Some(rx_col), Some(tx_col), Some(_)) = (cols.next(), cols.nth(7), cols.next()) else {
             continue;
-        }
+        };
 
-        let rx: u64 = cols[0]
+        let rx: u64 = rx_col
             .parse()
             .map_err(|source| MetricsParseError::NetValue {
                 what: "rx",
                 iface: iface.to_string(),
                 source,
             })?;
-        let tx: u64 = cols[8]
+        let tx: u64 = tx_col
             .parse()
             .map_err(|source| MetricsParseError::NetValue {
                 what: "tx",

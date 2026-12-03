@@ -38,7 +38,14 @@ use tray::setup_tray_and_window;
 /// Tauri runtime fails to start, or the tray icon cannot be created.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_target(cfg!(debug_assertions))
+        .with_max_level(if cfg!(debug_assertions) {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        })
+        .init();
 
     // Record the opt-out before AppKit enables automatic-termination
     // support for the hidden popover. See `disable_automatic_termination`.
@@ -60,7 +67,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             MacosLauncher::LaunchAgent,
             None,
         ))
-        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(Arc::clone(&config))

@@ -110,6 +110,15 @@ pub(super) struct PvcRef {}
 
 const NODE_STATS_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Overall deadline across all nodes in a cluster so large clusters with
+/// firewalled/hanging kubelets cannot exhaust `COLLECT_TIMEOUT` in sequential
+/// semaphore waves.
+const NODE_STATS_OVERALL_BUDGET: Duration = Duration::from_secs(10);
+
+/// Dedicated concurrency cap for optional kubelet `/stats/summary` calls so
+/// slow kubelets never starve critical cluster-wide API lists.
+const MAX_CONCURRENT_NODE_STATS: usize = 8;
+
 /// Percent-encode a URL path segment so a node name cannot alter the
 /// kubelet proxy path. Kubernetes node names are DNS-1123, but the
 /// proxy URL is still interpolated.
@@ -289,17 +298,17 @@ pub(super) enum StatsList {
 
 /// Fetch kubelet stats summaries from the given cluster nodes.
 ///
-/// Nodes are fetched concurrently within `limit` so large clusters do not
-/// open unbounded HTTP/1.1 TLS connections. Individual node failures are
-/// logged and skipped rather than aborting the entire operation, except
-/// refusals: when every node refused, the result is [`StatsList::Forbidden`]
-/// for the caller to report once. Refusals mixed with other failures (nodes
-/// that are down) are not a verdict, so the next poll tries again.
-pub(super) async fn fetch_all_node_stats(
-    client: &Client,
-    node_names: &[String],
-    limit: &Arc<Semaphore>,
-) -> StatsList {
+/// Nodes are fetched concurrently with a dedicated concurrency cap
+/// ([`MAX_CONCURRENT_NODE_STATS`]) and an overall deadline
+/// ([`NODE_STATS_OVERALL_BUDGET`]) so large clusters with firewalled or slow
+/// kubelets never starve cluster-wide API lists or push the poll past
+/// `COLLECT_TIMEOUT`. Individual node failures are logged and skipped rather
+/// than aborting the entire operation, except refusals: when every node
+/// refused, the result is [`StatsList::Forbidden`] for the caller to report
+/// once. Refusals mixed with other failures (or aborts) are not a verdict, so
+/// the next poll tries again.
+pub(super) async fn fetch_all_node_stats(client: &Client, node_names: &[String]) -> StatsList {
+    let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_NODE_STATS));
     let mut tasks = JoinSet::new();
 
     for name in node_names {
@@ -308,7 +317,7 @@ pub(super) async fn fetch_all_node_stats(
         }
         let client = client.clone();
         let name = name.clone();
-        let limit = Arc::clone(limit);
+        let limit = Arc::clone(&limit);
         tasks.spawn(async move {
             let _permit = limit.acquire_owned().await.ok();
             match tokio::time::timeout(NODE_STATS_TIMEOUT, fetch_node_stats(&client, &name)).await {
@@ -324,9 +333,23 @@ pub(super) async fn fetch_all_node_stats(
     }
 
     let tasks_spawned = tasks.len();
+    let deadline = tokio::time::Instant::now() + NODE_STATS_OVERALL_BUDGET;
     let mut summaries = Vec::with_capacity(node_names.len());
     let mut refused = 0_usize;
-    while let Some(result) = tasks.join_next().await {
+    loop {
+        let Ok(next) = tokio::time::timeout_at(deadline, tasks.join_next()).await else {
+            let pending = tasks.len();
+            tracing::warn!(
+                "kubelet node stats exceeded {NODE_STATS_OVERALL_BUDGET:?}; \
+                 keeping {}/{tasks_spawned} nodes and aborting {pending} remaining",
+                summaries.len()
+            );
+            tasks.abort_all();
+            break;
+        };
+        let Some(result) = next else {
+            break;
+        };
         match result {
             Ok(Ok(summary)) => summaries.push(summary),
             Ok(Err(K8sError::FetchNodeStats { source, .. })) if matches!(&*source, kube::Error::Api(status) if status.is_forbidden()) =>

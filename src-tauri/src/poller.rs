@@ -303,10 +303,13 @@ impl ServerPool {
         report
     }
 
-    /// Contact every server `retry` names on this poll, past any backoff.
+    /// Contact every server `retry` names on this poll, past any backoff,
+    /// rebuilding its cached backend so freshly renewed credentials (e.g. from
+    /// `k8s_login`) take effect immediately and re-probe RBAC.
     fn retry_now(&mut self, retry: &RetryNow) {
         for name in retry.take() {
             self.failures.remove(&name);
+            self.backends.remove(&name);
         }
     }
 
@@ -384,10 +387,12 @@ async fn collect_task(server: ServerConfig, mut backend: Backend) -> TaskOutput 
         let report = timeout_report(&server, &backend);
         // Unlike SSH (whose channel state is unknown after cancellation),
         // `kube::Client` handles cancelled HTTP futures cleanly; keeping the
-        // backend preserves learned RBAC refusals and discovered Prometheus.
+        // backend preserves learned RBAC refusals across an isolated timeout,
+        // while `record_timeout` clears network baselines and triggers a client
+        // rebuild on exec-plugin clusters or repeated timeouts.
         let kept = match backend {
             Backend::K8s(mut k8s) => {
-                k8s.clear_net_baselines();
+                k8s.record_timeout();
                 Some(Backend::K8s(k8s))
             }
             Backend::Ssh(_) => None,
@@ -634,18 +639,29 @@ impl Poller {
     async fn cycle(&mut self) -> Duration {
         let config = self.publisher.config.snapshot().await;
         self.servers.retain(&config.servers);
-        self.publisher.retain_reports(&config.servers);
+        let removed_any = self.publisher.retain_reports(&config.servers);
         self.servers.retry_now(&self.retry);
         self.publisher.emit("poll-start", ());
 
         let (backoff_reports, mut tasks, task_servers) = self.servers.spawn_poll(&config.servers);
-        let mut dirty = !backoff_reports.is_empty();
+        let mut dirty = removed_any || !backoff_reports.is_empty();
         for report in backoff_reports {
             self.publisher.record_report(report);
         }
 
         let mut alerts_fut = std::pin::pin!(self.alerts.poll(config.grafana.as_ref()));
         let mut alerts_done = false;
+
+        // If no server tasks were spawned (all servers held in backoff, or
+        // none configured), publish server state immediately rather than
+        // waiting on a potentially slow Grafana fetch.
+        if tasks.is_empty() && (dirty || config.servers.is_empty()) {
+            self.publisher
+                .publish_reports(&config.servers, config.notifications_enabled)
+                .await;
+            dirty = false;
+        }
+
         let flush = tokio::time::sleep(PARTIAL_PUBLISH_DELAY);
         tokio::pin!(flush);
         let mut flush_armed = !tasks.is_empty();
@@ -664,7 +680,15 @@ impl Poller {
                     let report = self.servers.finish_task(server, outcome);
                     self.publisher.record_report(report);
                     dirty = true;
-                    if !flush_armed && !tasks.is_empty() {
+                    if tasks.is_empty() {
+                        // All servers finished: publish immediately so a slow
+                        // or hanging Grafana fetch cannot delay server updates.
+                        self.publisher
+                            .publish_reports(&config.servers, config.notifications_enabled)
+                            .await;
+                        dirty = false;
+                        flush_armed = false;
+                    } else if !flush_armed {
                         flush
                             .as_mut()
                             .reset(tokio::time::Instant::now() + PARTIAL_PUBLISH_DELAY);
@@ -673,11 +697,9 @@ impl Poller {
                 }
                 alerts = &mut alerts_fut, if !alerts_done => {
                     alerts_done = true;
-                    self.publisher.publish_alerts(
-                        alerts,
-                        &config.servers,
-                        config.notifications_enabled,
-                    );
+                    self.publisher
+                        .publish_alerts(alerts, &config.servers, config.notifications_enabled)
+                        .await;
                 }
                 () = &mut flush, if flush_armed && !tasks.is_empty() => {
                     if dirty {
@@ -710,10 +732,12 @@ impl Poller {
 }
 
 impl Publisher {
-    fn retain_reports(&mut self, servers: &[ServerConfig]) {
+    fn retain_reports(&mut self, servers: &[ServerConfig]) -> bool {
+        let before = self.last_reports.len();
         let active: HashSet<&str> = servers.iter().map(|s| s.name().as_str()).collect();
         self.last_reports
             .retain(|name, _| active.contains(name.as_str()));
+        self.last_reports.len() != before
     }
 
     fn record_report(&mut self, report: ServerReport) {
@@ -745,7 +769,7 @@ impl Publisher {
         self.update_tray(&update.servers, self.last_alert_level);
     }
 
-    fn publish_alerts(
+    async fn publish_alerts(
         &mut self,
         alerts: Option<AlertsUpdate>,
         servers: &[ServerConfig],
@@ -764,7 +788,8 @@ impl Publisher {
             .map_or(&[][..], |good| good.alerts.as_slice());
         let tray_alerts = tray_alerts_after_grafana(alerts.as_deref(), last_good);
         self.last_alert_level = worst_alert_level(tray_alerts);
-        let snapshot = self.ordered_reports(servers);
+        let mut snapshot = self.ordered_reports(servers);
+        hide_workloads(&mut snapshot, &self.config.snapshot().await);
         self.update_tray(&snapshot, self.last_alert_level);
     }
 
@@ -981,9 +1006,14 @@ mod tests {
             "only the named server"
         );
 
+        pool.backends.insert("prod".into(), Backend::new(&server));
         retry.request("prod".into());
         pool.retry_now(&retry);
         assert!(pool.backoff_report(&server).is_none());
+        assert!(
+            !pool.backends.contains_key("prod"),
+            "explicit retry drops cached backend so fresh credentials take effect"
+        );
 
         // Without a login, the hold ends by itself.
         pool.record(&server, &expired);

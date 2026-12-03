@@ -321,6 +321,9 @@ struct NamespaceFetchOpts {
     prefetched_pods: Option<Vec<PodItem>>,
     prefetched_pod_metrics: Option<Vec<PodMetricsSample>>,
     metrics_api_absent: bool,
+    /// Skip per-namespace pod metrics on this poll only because cluster-wide
+    /// `metrics-server` already timed out or returned a transient error.
+    skip_pod_metrics_this_poll: bool,
 }
 
 /// Outcome of cluster-wide `Api::<PodMetricsSample>::all` listing.
@@ -328,7 +331,26 @@ enum ClusterPodMetrics {
     Listed(HashMap<String, Vec<PodMetricsSample>>),
     Forbidden,
     NotFound,
-    Unavailable,
+    /// Transient `metrics-server` error or timeout: suppress per-namespace
+    /// pod-metrics fan-out for this poll.
+    Transient,
+    /// Cluster-wide pod metrics were not attempted (single namespace or
+    /// previously refused).
+    NotRun,
+}
+
+/// Output of stage 1 cluster-wide fetches used to feed stage 2 per-namespace
+/// tasks and final report assembly.
+struct ClusterStage {
+    source: HostSource,
+    node_usage: HashMap<String, CpuMem>,
+    requests: RequestList,
+    prefetched_pods: Option<HashMap<String, Vec<PodItem>>>,
+    prefetched_pod_metrics: Option<HashMap<String, Vec<PodMetricsSample>>>,
+    cluster_res: Option<ClusterResources>,
+    prefetched_services: Option<Vec<ServiceItem>>,
+    skip_pod_metrics_this_poll: bool,
+    deferred_prom_discovery: bool,
 }
 
 /// Outcome of reading `metrics.k8s.io/nodes`.
@@ -397,6 +419,18 @@ impl K8sBackend {
         self.prev_node_net.clear();
         for state in self.namespaces.values_mut() {
             state.prev_pod_net.clear();
+        }
+    }
+
+    /// Record a poll-level `COLLECT_TIMEOUT` cancellation. Preserves learned
+    /// RBAC caches across an isolated timeout on non-plugin clusters, while
+    /// forcing a client rebuild after repeated timeouts or on exec-plugin
+    /// clusters (where the plugin or client cert may need refreshing).
+    pub(crate) fn record_timeout(&mut self) {
+        self.clear_net_baselines();
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        if self.credential_plugin || self.consecutive_errors >= CLIENT_REBUILD_ERRORS {
+            self.client = None;
         }
     }
 
@@ -481,7 +515,7 @@ impl K8sBackend {
         let (ns_discovery, nodes_result) = tokio::join!(
             async {
                 if need_ns_discovery {
-                    Some(discover::discover_namespaces(client).await)
+                    Some(discover::discover_namespaces(client, &limit).await)
                 } else {
                     None
                 }
@@ -510,7 +544,7 @@ impl K8sBackend {
     ) -> ClusterMetrics {
         let prom_needed = self.should_probe_prometheus(true);
         let existing_prom = self.active_prometheus().cloned();
-        let fetch_opts = self.namespace_fetch_opts(watched, auto_discover, None, None, None);
+        let fetch_opts = self.namespace_fetch_opts(watched, auto_discover, None, None, None, false);
         let (listings, (discovered, source)) = tokio::join!(
             fetch_namespaces(client, watched, fetch_opts, limit),
             fetch_host_with_discovery(
@@ -551,7 +585,7 @@ impl K8sBackend {
             .collect();
         let watched_set: HashSet<&str> = watched.iter().map(String::as_str).collect();
 
-        let (
+        let ClusterStage {
             mut source,
             node_usage,
             requests,
@@ -559,7 +593,9 @@ impl K8sBackend {
             prefetched_pod_metrics,
             cluster_res,
             prefetched_services,
-        ) = Box::pin(self.fetch_cluster_stage(
+            skip_pod_metrics_this_poll,
+            deferred_prom_discovery,
+        } = Box::pin(self.fetch_cluster_stage(
             client,
             &node_names,
             watched,
@@ -575,32 +611,27 @@ impl K8sBackend {
         if need_fallback_prom {
             self.refused.set(Refusals::STATS);
         }
-        let run_fallback_prom = need_fallback_prom && self.should_probe_prometheus(false);
+        let run_stage2_prom =
+            (need_fallback_prom || deferred_prom_discovery) && self.should_probe_prometheus(false);
         let fetch_opts = self.namespace_fetch_opts(
             watched,
             auto_discover,
             prefetched_pods,
             prefetched_pod_metrics,
             cluster_res,
+            skip_pod_metrics_this_poll,
         );
 
         let (listings, fallback_prom) = tokio::join!(
             fetch_namespaces(client, watched, fetch_opts, limit),
-            async {
-                if !run_fallback_prom {
-                    return None;
-                }
-                let found =
-                    discover::discover_prometheus(client, watched, prefetched_services.as_deref())
-                        .await;
-                let reading = match &found {
-                    Some(service) => {
-                        Some(prometheus::host_figures(client, service, &node_names, watched).await)
-                    }
-                    None => None,
-                };
-                Some((DiscoveryOutcome::from(found), reading))
-            }
+            discover_and_query_prometheus(
+                run_stage2_prom,
+                client,
+                &node_names,
+                watched,
+                prefetched_services.as_deref(),
+                limit,
+            ),
         );
 
         if let Some((found, reading)) = fallback_prom {
@@ -657,18 +688,7 @@ impl K8sBackend {
         watched_set: &HashSet<&str>,
         auto_discover: bool,
         limit: &Arc<Semaphore>,
-    ) -> Result<
-        (
-            HostSource,
-            HashMap<String, CpuMem>,
-            RequestList,
-            Option<HashMap<String, Vec<PodItem>>>,
-            Option<HashMap<String, Vec<PodMetricsSample>>>,
-            Option<ClusterResources>,
-            Option<Vec<ServiceItem>>,
-        ),
-        K8sError,
-    > {
+    ) -> Result<ClusterStage, K8sError> {
         let try_cluster_pods = !self.refused.has(Refusals::REQUESTS);
         let try_cluster_pod_metrics = watched.len() > 1
             && !self.refused.has(Refusals::POD_METRICS_ALL)
@@ -678,7 +698,11 @@ impl K8sBackend {
 
         let skip_node_metrics = self.refused.has(Refusals::NODE_METRICS)
             || self.refused.has(Refusals::METRICS_API_ABSENT);
-        let prom_needed_upfront = self.should_probe_prometheus(false);
+        let prom_needed = self.should_probe_prometheus(false);
+        // When cluster-wide resource listing will already fetch `/api/v1/services`,
+        // defer Prometheus discovery to stage 2 so services are not listed twice.
+        let deferred_prom_discovery = prom_needed && try_cluster_resources;
+        let prom_needed_upfront = prom_needed && !deferred_prom_discovery;
         let existing_prom = self.active_prometheus().cloned();
         let stats_refused = self.refused.has(Refusals::STATS);
         let cluster_res_refused = self.cluster_resources_refused;
@@ -706,7 +730,7 @@ impl K8sBackend {
                 if try_cluster_pod_metrics {
                     fetch_cluster_pod_metrics(client, watched_set, limit).await
                 } else {
-                    ClusterPodMetrics::Unavailable
+                    ClusterPodMetrics::NotRun
                 }
             },
             async {
@@ -727,6 +751,7 @@ impl K8sBackend {
         );
 
         self.record_prometheus_discovery(discovered);
+        let node_metrics_transient = matches!(node_usage, NodeMetricsList::Transient);
         let node_usage = self.resolve_node_usage(node_usage)?;
 
         let (requests, prefetched_pods) = match cluster_pods {
@@ -738,7 +763,38 @@ impl K8sBackend {
             ClusterPods::Failed => (RequestList::Failed, None),
         };
 
-        let prefetched_pod_metrics = match cluster_pod_metrics {
+        let mut skip_pod_metrics_this_poll = node_metrics_transient;
+        let prefetched_pod_metrics =
+            self.resolve_cluster_pod_metrics(cluster_pod_metrics, &mut skip_pod_metrics_this_poll);
+
+        let (cluster_res, prefetched_services) = match cluster_res {
+            Some(mut cr) => {
+                self.cluster_resources_refused = cr.cluster_refused;
+                let services = cr.services.take();
+                (Some(cr), services)
+            }
+            None => (None, None),
+        };
+
+        Ok(ClusterStage {
+            source,
+            node_usage,
+            requests,
+            prefetched_pods,
+            prefetched_pod_metrics,
+            cluster_res,
+            prefetched_services,
+            skip_pod_metrics_this_poll,
+            deferred_prom_discovery,
+        })
+    }
+
+    fn resolve_cluster_pod_metrics(
+        &mut self,
+        outcome: ClusterPodMetrics,
+        skip_this_poll: &mut bool,
+    ) -> Option<HashMap<String, Vec<PodMetricsSample>>> {
+        match outcome {
             ClusterPodMetrics::Listed(map) => Some(map),
             ClusterPodMetrics::Forbidden => {
                 self.refused.set(Refusals::POD_METRICS_ALL);
@@ -749,27 +805,12 @@ impl K8sBackend {
                 self.refused.set(Refusals::NODE_METRICS);
                 None
             }
-            ClusterPodMetrics::Unavailable => None,
-        };
-
-        let (cluster_res_data, prefetched_services) = match cluster_res {
-            Some(mut cr) => {
-                self.cluster_resources_refused = cr.cluster_refused;
-                let services = cr.services.take();
-                (Some(cr), services)
+            ClusterPodMetrics::Transient => {
+                *skip_this_poll = true;
+                None
             }
-            None => (None, None),
-        };
-
-        Ok((
-            source,
-            node_usage,
-            requests,
-            prefetched_pods,
-            prefetched_pod_metrics,
-            cluster_res_data,
-            prefetched_services,
-        ))
+            ClusterPodMetrics::NotRun => None,
+        }
     }
 
     fn resolve_nodes(
@@ -895,6 +936,7 @@ impl K8sBackend {
         mut prefetched_pods: Option<HashMap<String, Vec<PodItem>>>,
         mut prefetched_pod_metrics: Option<HashMap<String, Vec<PodMetricsSample>>>,
         mut cluster_resources: Option<ClusterResources>,
+        skip_pod_metrics_this_poll: bool,
     ) -> Vec<NamespaceFetchOpts> {
         let metrics_api_absent = self.refused.has(Refusals::METRICS_API_ABSENT);
         let resources_covered = cluster_resources.as_ref().map_or_default(|cr| cr.covered);
@@ -917,6 +959,7 @@ impl K8sBackend {
                         .as_mut()
                         .map(|map| map.remove(ns).unwrap_or_default()),
                     metrics_api_absent,
+                    skip_pod_metrics_this_poll,
                 }
             })
             .collect()
@@ -1317,12 +1360,15 @@ impl K8sBackend {
 
 /// Whether `err` requires rebuilding `kube::Client` (credential expiry, auth
 /// rejection, or transport failure) vs an isolated transient API server error
-/// where keeping the client preserves learned RBAC caches.
+/// (`5xx`, `429` APF throttling, `408` timeout) where keeping the client
+/// preserves learned RBAC caches.
 fn should_rebuild_client(err: &K8sError) -> bool {
     match err {
         K8sError::ListNodesTimeout => false,
         K8sError::ListNodes(source) | K8sError::ListNodeMetrics(source) => match &**source {
-            kube::Error::Api(status) => status.code < 500,
+            kube::Error::Api(status) => {
+                !(status.code >= 500 || status.code == 429 || status.code == 408)
+            }
             _ => true,
         },
         _ => true,
@@ -1386,7 +1432,8 @@ async fn fetch_host_with_discovery(
     let (discovered, service) = if let Some(service) = existing_prom {
         (DiscoveryOutcome::Skipped, Some(service))
     } else if probe_prom {
-        let found = discover::discover_prometheus(client, watched, prefetched_services).await;
+        let found =
+            discover::discover_prometheus(client, watched, prefetched_services, limit).await;
         (DiscoveryOutcome::from(found.clone()), found)
     } else {
         (DiscoveryOutcome::Skipped, None)
@@ -1399,10 +1446,31 @@ async fn fetch_host_with_discovery(
     } else if stats_refused || node_names.is_empty() {
         HostSource::Unavailable
     } else {
-        HostSource::Kubelet(fetch_all_node_stats(client, node_names, limit).await)
+        HostSource::Kubelet(fetch_all_node_stats(client, node_names).await)
     };
 
     (discovered, source)
+}
+
+/// Discover an in-cluster Prometheus service (reusing `prefetched_services`
+/// when available) and immediately query it for host figures.
+async fn discover_and_query_prometheus(
+    run: bool,
+    client: &Client,
+    node_names: &[String],
+    watched: &[String],
+    prefetched_services: Option<&[ServiceItem]>,
+    limit: &Arc<Semaphore>,
+) -> Option<(DiscoveryOutcome, Option<prometheus::Reading>)> {
+    if !run {
+        return None;
+    }
+    let found = discover::discover_prometheus(client, watched, prefetched_services, limit).await;
+    let reading = match &found {
+        Some(service) => Some(prometheus::host_figures(client, service, node_names, watched).await),
+        None => None,
+    };
+    Some((DiscoveryOutcome::from(found), reading))
 }
 
 /// Fetch `metrics.k8s.io/pods` cluster-wide in one request and group by
@@ -1417,7 +1485,7 @@ async fn fetch_cluster_pod_metrics(
     let params = ListParams::default().match_any();
     let Ok(listed) = tokio::time::timeout(METRICS_API_BUDGET, api.list(&params)).await else {
         tracing::warn!("listing cluster pod metrics timed out; showing pods without usage");
-        return ClusterPodMetrics::Unavailable;
+        return ClusterPodMetrics::Transient;
     };
     match listed {
         Ok(list) => {
@@ -1439,7 +1507,7 @@ async fn fetch_cluster_pod_metrics(
                 "cluster pod metrics unavailable, continuing without usage: {}",
                 crate::error::error_chain(&e)
             );
-            ClusterPodMetrics::Unavailable
+            ClusterPodMetrics::Transient
         }
     }
 }
@@ -1558,7 +1626,9 @@ async fn fetch_namespaces(
                     fetch_pod_lists(
                         &client,
                         &name,
-                        opt.refused.has(NamespaceRefusals::POD_METRICS) || opt.metrics_api_absent,
+                        opt.refused.has(NamespaceRefusals::POD_METRICS)
+                            || opt.metrics_api_absent
+                            || opt.skip_pod_metrics_this_poll,
                         opt.prefetched_pods,
                         opt.prefetched_pod_metrics,
                         &req_limit,
@@ -2279,8 +2349,7 @@ current-context: "local"
             .await
             .expect("client builds");
 
-        let limit = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
-        let stats = fetch_all_node_stats(&client, &[], &limit).await;
+        let stats = fetch_all_node_stats(&client, &[]).await;
 
         assert!(
             matches!(stats, StatsList::Summaries(ref s) if s.is_empty()),
@@ -3110,5 +3179,92 @@ current-context: "local"
             "{:?}",
             reading.failure
         );
+
+        let (null_url, _) = serve(|_| {
+            (
+                "200 OK".to_string(),
+                r#"{"status":"error","error":"null payload","data":null}"#.to_string(),
+            )
+        });
+        let null_client = connect(Some(token_kubeconfig(&dir, &null_url)), "ctx")
+            .await
+            .expect("client");
+        let null_reading = prometheus::host_figures(
+            &null_client,
+            &prometheus_service(),
+            &["n1".to_string()],
+            &[],
+        )
+        .await;
+        assert!(
+            matches!(
+                null_reading.failure,
+                Some(K8sError::PrometheusStatus { .. })
+            ),
+            "{:?}",
+            null_reading.failure
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_503_on_metrics_and_resources_does_not_fan_out_per_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, seen) = serve(|request| {
+            if request.contains(" /api/v1/nodes") {
+                list(NODE_LIST)
+            } else if request.contains("/stats/summary") {
+                failure("403 Forbidden")
+            } else if request.contains(" /api/v1/namespaces?")
+                || request.contains(" /api/v1/namespaces ")
+            {
+                list(r#"{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}"#)
+            } else if request.contains("/apis/metrics.k8s.io/")
+                || request.contains("/apis/apps/v1/deployments")
+            {
+                failure("503 Service Unavailable")
+            } else if request.contains(" /api/v1/pods") {
+                list(
+                    r#"{"metadata":{"name":"pod-a","namespace":"a"},"spec":{"nodeName":"n1","containers":[{"name":"c"}]},"status":{"phase":"Running"}}"#,
+                )
+            } else {
+                list("")
+            }
+        });
+
+        let mut backend = K8sBackend::new(K8sTarget {
+            prometheus: None,
+            auto_discover: Some(true),
+            name: "prod".into(),
+            kubeconfig: Some(token_kubeconfig(&dir, &url)),
+            context: "ctx".to_string(),
+            namespaces: Vec::new(),
+        });
+
+        backend.collect().await.expect("collects despite 503s");
+
+        let log = seen.lock().expect("lock");
+        assert!(
+            !log.iter()
+                .any(|r| r.contains("/apis/metrics.k8s.io/v1beta1/namespaces/")),
+            "must not fan out per-namespace pod metrics after cluster 503: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|r| r.contains("/apis/apps/v1/namespaces/")),
+            "must not fan out per-namespace deployments after cluster 503: {log:?}"
+        );
+    }
+
+    #[test]
+    fn should_rebuild_client_treats_429_408_and_5xx_as_transient() {
+        let api_err = |code: u16| {
+            let status = kube::core::Status::failure("err", "Reason").with_code(code);
+            K8sError::ListNodes(Box::new(kube::Error::Api(Box::new(status))))
+        };
+
+        assert!(!should_rebuild_client(&K8sError::ListNodesTimeout));
+        assert!(!should_rebuild_client(&api_err(408)));
+        assert!(!should_rebuild_client(&api_err(429)));
+        assert!(!should_rebuild_client(&api_err(503)));
+        assert!(should_rebuild_client(&api_err(401)));
     }
 }

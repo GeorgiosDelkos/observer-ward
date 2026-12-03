@@ -3,11 +3,13 @@
 //! clusters.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
 use kube::api::{Api, ListParams};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::config::PrometheusService;
@@ -43,7 +45,11 @@ pub(super) enum NamespaceDiscovery {
 
 /// List all namespaces visible to `client`, sorted alphabetically, from the
 /// API server watch cache (`resourceVersion=0`).
-pub(super) async fn discover_namespaces(client: &Client) -> NamespaceDiscovery {
+pub(super) async fn discover_namespaces(
+    client: &Client,
+    limit: &Arc<Semaphore>,
+) -> NamespaceDiscovery {
+    let _permit = limit.acquire().await.ok();
     let api: Api<Namespace> = Api::all(client.clone());
     let params = ListParams::default().match_any();
     let list = api.list_metadata(&params);
@@ -102,12 +108,13 @@ pub(super) async fn discover_prometheus(
     client: &Client,
     namespaces: &[String],
     prefetched_services: Option<&[ServiceItem]>,
+    limit: &Arc<Semaphore>,
 ) -> Option<PrometheusService> {
     let fetched;
     let services: &[ServiceItem] = if let Some(existing) = prefetched_services {
         existing
     } else {
-        fetched = list_candidate_services(client, namespaces).await;
+        fetched = list_candidate_services(client, namespaces, limit).await;
         &fetched
     };
     let candidates: Vec<PrometheusService> = rank_prometheus_candidates(services)
@@ -123,7 +130,9 @@ pub(super) async fn discover_prometheus(
     for (rank, candidate) in candidates.into_iter().enumerate() {
         pending_ranks |= 1_u8 << rank;
         let client = client.clone();
+        let limit = Arc::clone(limit);
         tasks.spawn(async move {
+            let _permit = limit.acquire_owned().await.ok();
             let ok =
                 tokio::time::timeout(PROM_PROBE_TIMEOUT, prometheus::probe(&client, &candidate))
                     .await
@@ -168,25 +177,32 @@ const FALLBACK_MONITORING_NAMESPACES: [&str; 4] = [
     "kube-prometheus-stack",
 ];
 
-async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<ServiceItem> {
-    let all: Api<ServiceItem> = Api::all(client.clone());
+async fn list_candidate_services(
+    client: &Client,
+    namespaces: &[String],
+    limit: &Arc<Semaphore>,
+) -> Vec<ServiceItem> {
     let params = ListParams::default().match_any();
-    match tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, all.list(&params)).await {
-        Ok(Ok(list)) => return list.items,
-        Ok(Err(kube::Error::Api(status))) if status.is_forbidden() => {
-            // Only fall back to per-namespace service listing on 403; on a
-            // timeout or 5xx, fanning out 12 more requests makes load worse.
-        }
-        Ok(Err(e)) => {
-            tracing::debug!(
-                "skipping Prometheus service discovery after list failure: {}",
-                crate::error::error_chain(&e)
-            );
-            return Vec::new();
-        }
-        Err(_) => {
-            tracing::debug!("skipping Prometheus service discovery after list timeout");
-            return Vec::new();
+    {
+        let _permit = limit.acquire().await.ok();
+        let all: Api<ServiceItem> = Api::all(client.clone());
+        match tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, all.list(&params)).await {
+            Ok(Ok(list)) => return list.items,
+            Ok(Err(kube::Error::Api(status))) if status.is_forbidden() => {
+                // Only fall back to per-namespace service listing on 403; on a
+                // timeout or 5xx, fanning out 12 more requests makes load worse.
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    "skipping Prometheus service discovery after list failure: {}",
+                    crate::error::error_chain(&e)
+                );
+                return Vec::new();
+            }
+            Err(_) => {
+                tracing::debug!("skipping Prometheus service discovery after list timeout");
+                return Vec::new();
+            }
         }
     }
 
@@ -203,7 +219,9 @@ async fn list_candidate_services(client: &Client, namespaces: &[String]) -> Vec<
     for ns in ordered.into_iter().take(MAX_SERVICE_NAMESPACES) {
         let api: Api<ServiceItem> = Api::namespaced(client.clone(), ns);
         let params = params.clone();
+        let limit = Arc::clone(limit);
         tasks.spawn(async move {
+            let _permit = limit.acquire_owned().await.ok();
             tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, api.list(&params))
                 .await
                 .ok()

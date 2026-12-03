@@ -455,4 +455,21 @@ mod tests {
 
         assert!(latest_event_per_pod(&[node, unnamed]).is_empty());
     }
+
+    #[test]
+    fn deserializes_real_k8s_event_json_skipping_message_and_source() {
+        let json = r#"{
+            "metadata": {"name": "web.17a", "creationTimestamp": "2026-01-01T00:00:00Z"},
+            "involvedObject": {"kind": "Pod", "name": "web", "namespace": "default", "uid": "abc"},
+            "type": "Warning",
+            "reason": "BackOff",
+            "message": "Back-off restarting failed container",
+            "source": {"component": "kubelet", "host": "node-1"},
+            "series": {"count": 4, "lastObservedTime": "2026-01-01T00:05:00.123456Z"},
+            "lastTimestamp": null
+        }"#;
+        let ev: PodEvent = serde_json::from_str(json).expect("deserialize event");
+        let map = latest_event_per_pod(&[ev]);
+        assert_eq!(map.get("web").map(String::as_str), Some("Warning: BackOff"));
+    }
 }

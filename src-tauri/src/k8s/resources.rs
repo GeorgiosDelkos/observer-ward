@@ -270,7 +270,11 @@ pub(super) struct ClusterResources {
 enum ResourceOutcome<T> {
     Ok(T),
     Forbidden,
+    /// Not attempted because it was already skipped/refused.
     Skipped,
+    /// Attempted and hit a timeout or non-403 error; do not fan out
+    /// per-namespace retries on the same poll.
+    Failed,
 }
 
 async fn list_kind_namespaced<K>(
@@ -325,7 +329,7 @@ where
     let api: Api<K> = Api::all(client.clone());
     let params = ListParams::default().match_any();
     let Ok(listed) = tokio::time::timeout(RESOURCES_BUDGET, api.list(&params)).await else {
-        return ResourceOutcome::Skipped;
+        return ResourceOutcome::Failed;
     };
     match listed {
         Ok(list) => ResourceOutcome::Ok(list.items),
@@ -336,7 +340,7 @@ where
                 K::kind(&K::DynamicType::default()),
                 crate::error::error_chain(&e)
             );
-            ResourceOutcome::Skipped
+            ResourceOutcome::Failed
         }
     }
 }
@@ -385,7 +389,7 @@ async fn count_configmaps_all(
     let params = ListParams::default().match_any();
     let Ok(listed) = tokio::time::timeout(RESOURCES_BUDGET, api.list_metadata(&params)).await
     else {
-        return ResourceOutcome::Skipped;
+        return ResourceOutcome::Failed;
     };
     match listed {
         Ok(list) => {
@@ -406,7 +410,7 @@ async fn count_configmaps_all(
                 "skipping cluster-wide ConfigMap list: {}",
                 crate::error::error_chain(&e)
             );
-            ResourceOutcome::Skipped
+            ResourceOutcome::Failed
         }
     }
 }
@@ -436,6 +440,12 @@ fn fold_cluster_items<T>(
         }
         ResourceOutcome::Forbidden => {
             *refused = true;
+            None
+        }
+        ResourceOutcome::Failed => {
+            // Suppress per-namespace fan-out for this poll after a cluster-wide
+            // timeout or 5xx; next poll will retry cluster-wide.
+            *covered = true;
             None
         }
         ResourceOutcome::Skipped => None,
@@ -537,6 +547,7 @@ pub(super) async fn fetch_cluster_resources(
             }
         }
         ResourceOutcome::Forbidden => cluster_refused.configmaps = true,
+        ResourceOutcome::Failed => covered.configmaps = true,
         ResourceOutcome::Skipped => {}
     }
 
@@ -607,7 +618,7 @@ pub(super) async fn fetch_namespace_resources(
                 .extend(items.iter().filter_map(summarize_deployment));
         }
         ResourceOutcome::Forbidden => refused.deployments = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
     match statefulsets {
         ResourceOutcome::Ok(items) => {
@@ -615,7 +626,7 @@ pub(super) async fn fetch_namespace_resources(
                 .extend(items.iter().filter_map(summarize_statefulset));
         }
         ResourceOutcome::Forbidden => refused.statefulsets = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
     match daemonsets {
         ResourceOutcome::Ok(items) => {
@@ -623,7 +634,7 @@ pub(super) async fn fetch_namespace_resources(
                 .extend(items.iter().filter_map(summarize_daemonset));
         }
         ResourceOutcome::Forbidden => refused.daemonsets = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
     match cronjobs {
         ResourceOutcome::Ok(items) => {
@@ -631,26 +642,26 @@ pub(super) async fn fetch_namespace_resources(
                 .extend(items.iter().filter_map(summarize_cronjob));
         }
         ResourceOutcome::Forbidden => refused.cronjobs = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
     match services {
         ResourceOutcome::Ok(items) => {
             out.services = items.iter().filter_map(summarize_service).collect();
         }
         ResourceOutcome::Forbidden => refused.services = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
     match pvcs {
         ResourceOutcome::Ok(items) => {
             out.pvcs = items.iter().filter_map(summarize_pvc).collect();
         }
         ResourceOutcome::Forbidden => refused.pvcs = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
     match configmaps {
         ResourceOutcome::Ok(count) => out.configmaps = (count > 0).then_some(count),
         ResourceOutcome::Forbidden => refused.configmaps = true,
-        ResourceOutcome::Skipped => {}
+        ResourceOutcome::Skipped | ResourceOutcome::Failed => {}
     }
 
     out.workloads
@@ -913,6 +924,60 @@ mod tests {
                 phase: PvcPhase::Pending,
                 capacity: Some("20Gi".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn deserializes_real_k8s_resource_json_skipping_pod_templates() {
+        let dep: DeploymentItem = serde_json::from_str(
+            r#"{
+                "metadata": {"name": "api", "namespace": "prod"},
+                "spec": {"replicas": 3, "template": {"spec": {"containers": [{"name": "a", "env": []}]}}},
+                "status": {"readyReplicas": 2, "conditions": []}
+            }"#,
+        )
+        .expect("deployment");
+        let ds: DaemonSetItem = serde_json::from_str(
+            r#"{
+                "metadata": {"name": "agent", "namespace": "kube-system"},
+                "status": {"desiredNumberScheduled": 5, "numberReady": 4}
+            }"#,
+        )
+        .expect("daemonset");
+        let cj: CronJobItem = serde_json::from_str(
+            r#"{
+                "metadata": {"name": "nightly", "namespace": "prod"},
+                "spec": {"suspend": false, "schedule": "0 0 * * *"},
+                "status": {"active": [{"name": "nightly-1", "uid": "u1"}]}
+            }"#,
+        )
+        .expect("cronjob");
+        let svc: ServiceItem = serde_json::from_str(
+            r#"{
+                "metadata": {"name": "prom", "namespace": "monitoring"},
+                "spec": {"clusterIP": "10.96.0.10", "type": "ClusterIP", "ports": [{"name": "http-web", "port": 9090, "protocol": "TCP"}]}
+            }"#,
+        )
+        .expect("service");
+        let pvc: PvcItem = serde_json::from_str(
+            r#"{
+                "metadata": {"name": "pg-data", "namespace": "prod"},
+                "spec": {"resources": {"requests": {"storage": "50Gi"}}},
+                "status": {"phase": "Bound", "capacity": {"storage": "50Gi"}}
+            }"#,
+        )
+        .expect("pvc");
+
+        assert_eq!(summarize_deployment(&dep).expect("dep").ready, 2);
+        assert_eq!(summarize_daemonset(&ds).expect("ds").desired, 5);
+        assert_eq!(summarize_cronjob(&cj).expect("cj").ready, 1);
+        assert_eq!(
+            svc.spec.as_ref().and_then(|s| s.cluster_ip.as_deref()),
+            Some("10.96.0.10")
+        );
+        assert_eq!(
+            summarize_pvc(&pvc).expect("pvc").capacity.as_deref(),
+            Some("50Gi")
         );
     }
 }

@@ -239,13 +239,13 @@ struct QueryResponse {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
-    data: QueryData,
+    data: Option<QueryData>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct QueryData {
     #[serde(default)]
-    result: Vec<Sample>,
+    result: Option<Vec<Sample>>,
 }
 
 /// One series of an instant vector: its labels and `[timestamp, "value"]`.
@@ -298,7 +298,10 @@ async fn query_if(
                 .unwrap_or_else(|| "unexpected response status".to_string()),
         });
     }
-    Ok(response.data.result)
+    Ok(response
+        .data
+        .and_then(|data| data.result)
+        .unwrap_or_default())
 }
 
 async fn query_raw(
@@ -332,7 +335,13 @@ async fn query_raw(
 pub(super) async fn probe(client: &Client, service: &PrometheusService) -> bool {
     matches!(
         query_raw(client, service, "vector(1)").await,
-        Ok(response) if response.status == "success" && !response.data.result.is_empty()
+        Ok(response)
+            if response.status == "success"
+                && response
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.result.as_deref())
+                    .is_some_and(|r| !r.is_empty())
     )
 }
 

@@ -1647,4 +1647,51 @@ mod tests {
         assert_eq!(pod_restart_count(&pod), 5);
         assert_eq!(derive_pod_status(&pod), Some(PodStatus::CrashLoopBackOff));
     }
+
+    #[test]
+    fn deserializes_real_k8s_pod_json_with_init_sidecars_volumes_and_nulls() {
+        let json = r#"{
+            "metadata": {
+                "name": "api-0",
+                "namespace": "prod",
+                "labels": {"app": "api"},
+                "ownerReferences": [{"kind": "StatefulSet", "name": "api", "controller": true}]
+            },
+            "spec": {
+                "nodeName": "node-a",
+                "containers": [{
+                    "name": "app",
+                    "image": "example/api:1",
+                    "env": [{"name": "SECRET", "value": "ignored"}],
+                    "resources": {"limits": {"cpu": "1", "memory": "1Gi"}, "requests": {"cpu": "500m", "memory": "512Mi"}}
+                }],
+                "initContainers": [{
+                    "name": "proxy",
+                    "restartPolicy": "Always",
+                    "resources": {"limits": {"cpu": "500m", "memory": "512Mi"}}
+                }],
+                "volumes": [
+                    {"name": "data", "persistentVolumeClaim": {"claimName": "data-api-0"}},
+                    {"name": "tmp", "emptyDir": {}}
+                ],
+                "overhead": null
+            },
+            "status": {
+                "phase": "Running",
+                "startTime": "2026-01-01T00:00:00Z",
+                "initContainerStatuses": [{"name": "proxy", "restartCount": 2, "state": {"running": {}}}],
+                "containerStatuses": [{"name": "app", "restartCount": 1, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]
+            }
+        }"#;
+        let pod: PodItem = serde_json::from_str(json).expect("deserialize pod");
+        assert_eq!(pod_restart_count(&pod), 3);
+        assert_eq!(derive_pod_status(&pod), Some(PodStatus::CrashLoopBackOff));
+        assert_eq!(
+            pod_start_time(&pod).as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        let limits = pod_limits(&pod);
+        assert_f64_near(limits.cpu_millicores.unwrap(), 1500.0, 1e-9);
+        assert_eq!(limits.memory_bytes, Some(1536 * 1024 * 1024));
+    }
 }

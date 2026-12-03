@@ -399,4 +399,44 @@ mod tests {
         );
         assert!((totals.usage.memory_percent - 25.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn deserializes_real_k8s_node_json_skipping_images_and_extra_fields() {
+        let json = r#"{
+            "metadata": {
+                "name": "worker-1",
+                "labels": {
+                    "node-role.kubernetes.io/worker": "",
+                    "kubernetes.io/hostname": "worker-1"
+                },
+                "annotations": {"big": "ignored"}
+            },
+            "spec": {
+                "unschedulable": true,
+                "taints": [{"key": "dedicated", "effect": "NoSchedule"}]
+            },
+            "status": {
+                "allocatable": {"cpu": "8", "memory": "32Gi", "pods": "110"},
+                "conditions": [
+                    {"type": "Ready", "status": "True", "lastHeartbeatTime": "2026-01-01T00:00:00Z"},
+                    {"type": "PIDPressure", "status": "True"}
+                ],
+                "nodeInfo": {
+                    "kubeletVersion": "v1.34.1",
+                    "containerRuntimeVersion": "containerd://2.0.0"
+                },
+                "images": [{"names": ["registry.k8s.io/pause:3.10"], "sizeBytes": 742611}]
+            }
+        }"#;
+        let item: NodeItem = serde_json::from_str(json).expect("deserialize node");
+        let reports = node_metrics(&[item], &HashMap::new(), &HashMap::new());
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].name, "worker-1");
+        assert!(reports[0].ready);
+        assert!(reports[0].unschedulable);
+        assert_eq!(reports[0].roles, ["worker"]);
+        assert_eq!(reports[0].problems, [NodeProblem::PidPressure]);
+        assert_eq!(reports[0].kubelet_version.as_deref(), Some("v1.34.1"));
+        assert!(reports[0].allocatable.is_some());
+    }
 }

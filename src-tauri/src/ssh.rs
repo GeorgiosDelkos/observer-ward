@@ -193,11 +193,16 @@ struct MetricsSample {
 }
 
 fn parse_metrics_output(output: &str) -> Result<MetricsSample, MetricsParseError> {
-    let sections: Vec<&str> = output.split(SEPARATOR).collect();
-    let [top, free, df, net, ..] = sections[..] else {
+    let mut sections = output.split(SEPARATOR);
+    let (Some(top), Some(free), Some(df), Some(net)) = (
+        sections.next(),
+        sections.next(),
+        sections.next(),
+        sections.next(),
+    ) else {
         return Err(MetricsParseError::SectionCount {
             expected: 4,
-            got: sections.len(),
+            got: output.split(SEPARATOR).count(),
         });
     };
 
@@ -221,7 +226,7 @@ fn parse_metrics_output(output: &str) -> Result<MetricsSample, MetricsParseError
 /// before each append so the buffer never grows past the cap.
 async fn read_channel_output(channel: &mut Channel<client::Msg>) -> Result<String, SshError> {
     let deadline = tokio::time::Instant::now() + COMMAND_TIMEOUT;
-    let mut stdout = Vec::new();
+    let mut stdout = Vec::with_capacity(2048);
 
     loop {
         match tokio::time::timeout_at(deadline, channel.wait()).await {

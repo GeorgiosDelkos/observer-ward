@@ -28,8 +28,8 @@ use crate::tray::NativeDialogGuard;
 pub(crate) struct WakeState(pub(crate) Arc<Notify>);
 pub(crate) struct TokenEpochState(pub(crate) Arc<TokenEpoch>);
 pub(crate) struct RetryState(pub(crate) Arc<RetryNow>);
-pub(crate) struct LatestMetrics(pub(crate) Arc<Mutex<Option<MetricsUpdate>>>);
-pub(crate) struct LatestAlerts(pub(crate) Arc<Mutex<Option<AlertsUpdate>>>);
+pub(crate) struct LatestMetrics(pub(crate) Arc<Mutex<Option<Arc<MetricsUpdate>>>>);
+pub(crate) struct LatestAlerts(pub(crate) Arc<Mutex<Option<Arc<AlertsUpdate>>>>);
 
 /// Every way a command can fail. Typed up to the IPC boundary, where it
 /// serializes as its full cause chain, the string the frontend shows.
@@ -67,7 +67,7 @@ pub(crate) enum CommandError {
         source: tauri::Error,
     },
     #[error("clipboard write failed")]
-    Clipboard(#[source] tauri_plugin_clipboard_manager::Error),
+    Clipboard,
     #[error("url must be http(s)")]
     UrlScheme,
     #[error("failed to open url")]
@@ -201,13 +201,15 @@ pub(crate) async fn remove_server(
 pub(crate) async fn hide_workload(
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
+    latest: State<'_, LatestMetrics>,
     server: String,
     namespace: String,
     workload: WorkloadRef,
 ) -> CommandResult<AppConfig> {
+    let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
     let next = store
         .update(|config| {
-            hidden_mut(config, server, &namespace)?.insert(workload);
+            hidden_mut(config, server, &namespace, allow_dynamic)?.insert(workload);
             Ok::<_, CommandError>(())
         })
         .await?;
@@ -221,18 +223,41 @@ pub(crate) async fn hide_workload(
 pub(crate) async fn show_workload(
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
+    latest: State<'_, LatestMetrics>,
     server: String,
     namespace: String,
     workload: WorkloadRef,
 ) -> CommandResult<AppConfig> {
+    let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
     let next = store
-        .update(|config| {
-            hidden_mut(config, server, &namespace)?.remove(&workload);
-            Ok::<_, CommandError>(())
-        })
+        .update(|config| unhide_workload(config, server, &namespace, &workload, allow_dynamic))
         .await?;
     wake.0.notify_one();
     Ok(next)
+}
+
+/// Remove `workload` from `namespace`'s hidden set. In `auto_discover` mode,
+/// avoids inserting an empty `WatchedNamespace` and prunes the entry once its
+/// hidden set becomes empty so `config.json` does not retain stale namespaces.
+fn unhide_workload(
+    config: &mut AppConfig,
+    server: String,
+    namespace: &str,
+    workload: &WorkloadRef,
+    allow_dynamic: bool,
+) -> CommandResult<()> {
+    let target = k8s_target_mut(config, &server)?;
+    if let Some(pos) = target.namespaces.iter().position(|ns| ns.name == namespace) {
+        target.namespaces[pos].hidden.remove(workload);
+        if target.auto_discover == Some(true) && target.namespaces[pos].hidden.is_empty() {
+            target.namespaces.remove(pos);
+        }
+        return Ok(());
+    }
+    if target.auto_discover == Some(true) || allow_dynamic {
+        return Ok(());
+    }
+    Err(unknown_namespace(server, namespace))
 }
 
 /// Read cluster `server`'s disk, network and PVC figures from the
@@ -266,17 +291,51 @@ fn prometheus_field(
         .transpose()
 }
 
-/// The hidden workloads of `namespace` in cluster `server`.
+/// Whether `namespace` appeared in the latest auto-discovered poll for `server`.
+fn discovered_namespace(latest: &LatestMetrics, server: &str, namespace: &str) -> bool {
+    let guard = latest.0.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_deref().is_some_and(|update| {
+        update.servers.iter().any(|report| match report {
+            crate::metrics::ServerReport::K8s {
+                name,
+                health: crate::metrics::Health::Online { metrics },
+            } if name.as_str() == server && metrics.auto_discover => {
+                metrics.namespaces.iter().any(|ns| ns.name == namespace)
+            }
+            crate::metrics::ServerReport::K8s { .. } | crate::metrics::ServerReport::Ssh { .. } => {
+                false
+            }
+        })
+    })
+}
+
+/// The hidden workloads of `namespace` in cluster `server`. For auto-discover
+/// clusters (or namespaces discovered dynamically on an exec-auth cluster),
+/// creates the `WatchedNamespace` entry on demand so hiding works on any
+/// discovered namespace.
 fn hidden_mut<'a>(
     config: &'a mut AppConfig,
     server: String,
     namespace: &str,
+    allow_dynamic: bool,
 ) -> CommandResult<&'a mut BTreeSet<WorkloadRef>> {
     let target = k8s_target_mut(config, &server)?;
-    match target.namespaces.iter_mut().find(|ns| ns.name == namespace) {
-        Some(watched) => Ok(&mut watched.hidden),
-        None => Err(unknown_namespace(server, namespace)),
+    if let Some(pos) = target.namespaces.iter().position(|ns| ns.name == namespace) {
+        return Ok(&mut target.namespaces[pos].hidden);
     }
+    if (target.auto_discover == Some(true) || allow_dynamic)
+        && !namespace.trim().is_empty()
+        && !namespace.contains('/')
+    {
+        target.namespaces.push(config::WatchedNamespace {
+            name: namespace.to_string(),
+            hidden: BTreeSet::new(),
+        });
+        // Just pushed above; index is guaranteed valid.
+        let last = target.namespaces.len() - 1;
+        return Ok(&mut target.namespaces[last].hidden);
+    }
+    Err(unknown_namespace(server, namespace))
 }
 
 fn k8s_target_mut<'a>(config: &'a mut AppConfig, server: &str) -> CommandResult<&'a mut K8sTarget> {
@@ -392,7 +451,9 @@ pub(crate) fn resize_window(
         .map_err(|source| CommandError::Window {
             action: "resize window",
             source,
-        })
+        })?;
+    crate::tray::reanchor_popover(&window);
+    Ok(())
 }
 
 /// Open an interactive `ssh` session to the saved server `name`. Only the
@@ -417,6 +478,7 @@ pub(crate) async fn open_ssh_terminal(
 #[tauri::command]
 pub(crate) async fn open_pod_logs(
     store: State<'_, Arc<ConfigStore>>,
+    latest: State<'_, LatestMetrics>,
     server: String,
     namespace: String,
     pod: String,
@@ -427,7 +489,10 @@ pub(crate) async fn open_pod_logs(
         Some(ServerConfig::Ssh(_)) => return Err(wrong_kind(server, "a Kubernetes")),
         None => return Err(CommandError::UnknownServer(server)),
     };
-    if target.namespace(&namespace).is_none() {
+    if target.namespace(&namespace).is_none()
+        && target.auto_discover != Some(true)
+        && !discovered_namespace(&latest, &server, &namespace)
+    {
         return Err(unknown_namespace(server, &namespace));
     }
     terminal::run_in_terminal(&terminal::pod_logs_command(target, &namespace, &pod)?)?;
@@ -464,14 +529,37 @@ fn wrong_kind(name: String, expected: &'static str) -> CommandError {
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "tauri::command macro requires owned AppHandle"
+    reason = "tauri::command macro deserializes owned String parameters"
 )]
-pub(crate) fn copy_to_clipboard(app: tauri::AppHandle, text: String) -> CommandResult<()> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
+pub(crate) fn copy_to_clipboard(text: String) -> CommandResult<()> {
+    write_clipboard_text(&text)
+}
 
-    app.clipboard()
-        .write_text(&text)
-        .map_err(CommandError::Clipboard)
+#[cfg(target_os = "macos")]
+fn write_clipboard_text(text: &str) -> CommandResult<()> {
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    write_to_pasteboard(&pasteboard, text)
+}
+
+#[cfg(target_os = "macos")]
+fn write_to_pasteboard(pasteboard: &objc2_app_kit::NSPasteboard, text: &str) -> CommandResult<()> {
+    use objc2_foundation::NSString;
+
+    pasteboard.clearContents();
+    // `NSPasteboardTypeString` has been `"public.utf8-plain-text"` since
+    // macOS 10.6; building the NSString avoids an unsafe extern static read.
+    let data_type = NSString::from_str("public.utf8-plain-text");
+    let value = NSString::from_str(text);
+    if pasteboard.setString_forType(&value, &data_type) {
+        Ok(())
+    } else {
+        Err(CommandError::Clipboard)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_clipboard_text(_text: &str) -> CommandResult<()> {
+    Err(CommandError::Clipboard)
 }
 
 #[tauri::command]
@@ -514,12 +602,13 @@ pub(crate) async fn delete_grafana_token(
     clippy::needless_pass_by_value,
     reason = "tauri::command macro requires owned State parameters"
 )]
-pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<MetricsUpdate> {
+pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<Arc<MetricsUpdate>> {
     state
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+        .as_ref()
+        .map(Arc::clone)
 }
 
 #[tauri::command]
@@ -527,12 +616,13 @@ pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<Metr
     clippy::needless_pass_by_value,
     reason = "tauri::command macro requires owned State parameters"
 )]
-pub(crate) fn get_latest_alerts(state: State<'_, LatestAlerts>) -> Option<AlertsUpdate> {
+pub(crate) fn get_latest_alerts(state: State<'_, LatestAlerts>) -> Option<Arc<AlertsUpdate>> {
     state
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+        .as_ref()
+        .map(Arc::clone)
 }
 
 #[tauri::command]
@@ -544,6 +634,16 @@ pub(crate) fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Whether `url` uses an `http://` or `https://` scheme (case-insensitive per
+/// RFC 3986), without allocating.
+fn is_http_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+}
+
 #[tauri::command]
 #[expect(
     clippy::needless_pass_by_value,
@@ -553,9 +653,7 @@ pub(crate) fn open_url(url: String) -> CommandResult<()> {
     // http(s) only: refuse file://, custom schemes, or app launches. The
     // URL is passed to `open` as a single argv entry (no shell), so
     // query-string characters cannot be interpreted as shell syntax.
-    // Scheme is case-insensitive per RFC 3986.
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    if !is_http_url(&url) {
         return Err(CommandError::UrlScheme);
     }
     std::process::Command::new("open")
@@ -576,7 +674,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        CommandError, hidden_mut, open_url, prometheus_field, unwatch, validate_new_server,
+        CommandError, hidden_mut, is_http_url, open_url, prometheus_field, unhide_workload,
+        unwatch, validate_new_server,
     };
     use crate::config::{
         AppConfig, K8sTarget, ServerConfig, SshTarget, WatchedNamespace, WorkloadRef,
@@ -595,6 +694,7 @@ mod tests {
     fn cluster(name: &str, context: &str, namespaces: &[&str]) -> ServerConfig {
         ServerConfig::K8s(K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: name.into(),
             kubeconfig: None,
             context: context.to_string(),
@@ -638,7 +738,7 @@ mod tests {
             name: "api".to_string(),
         };
 
-        hidden_mut(&mut config, "prod".to_string(), "s3")
+        hidden_mut(&mut config, "prod".to_string(), "s3", false)
             .expect("watched namespace")
             .insert(api.clone());
 
@@ -648,17 +748,54 @@ mod tests {
         assert!(prod.namespaces[0].hidden.is_empty());
         assert!(prod.namespaces[1].hidden.contains(&api));
         assert!(matches!(
-            hidden_mut(&mut config, "prod".to_string(), "kube-system"),
+            hidden_mut(&mut config, "prod".to_string(), "kube-system", false),
             Err(CommandError::UnknownNamespace { .. })
         ));
+        // Auto-discovered namespaces create their hidden-workload slot on demand.
+        hidden_mut(&mut config, "prod".to_string(), "discovered-ns", true)
+            .expect("dynamic namespace")
+            .insert(api.clone());
         assert!(matches!(
-            hidden_mut(&mut config, "bastion".to_string(), "s3"),
+            hidden_mut(&mut config, "bastion".to_string(), "s3", false),
             Err(CommandError::WrongServerKind { .. })
         ));
         assert!(matches!(
-            hidden_mut(&mut config, "nope".to_string(), "s3"),
+            hidden_mut(&mut config, "nope".to_string(), "s3", false),
             Err(CommandError::UnknownServer(_))
         ));
+    }
+
+    #[test]
+    fn unhide_workload_prunes_empty_namespace_in_auto_discover_mode() {
+        let mut config = AppConfig {
+            servers: vec![ServerConfig::K8s(K8sTarget {
+                prometheus: None,
+                auto_discover: Some(true),
+                name: "bao".into(),
+                kubeconfig: None,
+                context: "bao".to_string(),
+                namespaces: Vec::new(),
+            })],
+            ..AppConfig::default()
+        };
+        let api = WorkloadRef {
+            kind: "Deployment".to_string(),
+            name: "api".to_string(),
+        };
+
+        // Showing a workload that was never hidden does not create an empty entry.
+        unhide_workload(&mut config, "bao".to_string(), "team-a", &api, true)
+            .expect("no-op unhide");
+        assert_eq!(watched(&config, "bao"), Vec::<String>::new());
+
+        hidden_mut(&mut config, "bao".to_string(), "team-a", true)
+            .expect("hide")
+            .insert(api.clone());
+        assert_eq!(watched(&config, "bao"), ["team-a"]);
+
+        unhide_workload(&mut config, "bao".to_string(), "team-a", &api, true)
+            .expect("unhide prunes empty entry");
+        assert_eq!(watched(&config, "bao"), Vec::<String>::new());
     }
 
     #[test]
@@ -728,11 +865,41 @@ mod tests {
 
     #[test]
     fn open_url_refuses_non_http_schemes() {
-        for url in ["file:///etc/passwd", "javascript:alert(1)", "ssh://box", ""] {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ssh://box",
+            "http:",
+            "https:",
+            "aaaaaa€",
+            "",
+        ] {
+            assert!(!is_http_url(url), "{url:?}");
             assert!(matches!(
                 open_url(url.to_string()),
                 Err(CommandError::UrlScheme)
             ));
         }
+        for allowed in [
+            "https://grafana.internal/alerts",
+            "http://localhost:3000",
+            "HTTPS://GRAFANA.INTERNAL/ALERTS",
+            "HtTp://127.0.0.1:3000",
+        ] {
+            assert!(is_http_url(allowed), "{allowed:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_write_round_trips_utf8_text() {
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::NSString;
+
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        super::write_to_pasteboard(&pb, "kubectl logs -f 'api-1' — ✓").expect("write");
+        let data_type = NSString::from_str("public.utf8-plain-text");
+        let got = pb.stringForType(&data_type).expect("read back").to_string();
+        assert_eq!(got, "kubectl logs -f 'api-1' — ✓");
     }
 }

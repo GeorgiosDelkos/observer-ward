@@ -15,8 +15,8 @@ use crate::config::{K8sTarget, ServerName, WorkloadRef};
 
 /// Event payload sent to the frontend as `metrics-update`.
 #[derive(Debug, Clone, Serialize)]
-pub struct MetricsUpdate {
-    pub servers: Vec<ServerReport>,
+pub(crate) struct MetricsUpdate {
+    pub(crate) servers: Vec<ServerReport>,
 }
 
 /// One configured server's result for a poll cycle.
@@ -25,7 +25,7 @@ pub struct MetricsUpdate {
 /// "metrics": {...}}` or `{..., "status": "offline", "error": "..."}`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-pub enum ServerReport {
+pub(crate) enum ServerReport {
     Ssh {
         name: ServerName,
         #[serde(flatten)]
@@ -40,7 +40,7 @@ pub enum ServerReport {
 
 impl ServerReport {
     #[must_use]
-    pub fn name(&self) -> &ServerName {
+    pub(crate) fn name(&self) -> &ServerName {
         match self {
             ServerReport::Ssh { name, .. } | ServerReport::K8s { name, .. } => name,
         }
@@ -49,7 +49,7 @@ impl ServerReport {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
-pub enum Health<T> {
+pub(crate) enum Health<T> {
     Online {
         metrics: T,
     },
@@ -68,33 +68,33 @@ pub enum Health<T> {
     reason = "the field names are the JSON the frontend reads"
 )]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
-pub struct Usage {
-    pub cpu_percent: f64,
-    pub memory_percent: f64,
-    pub disk_percent: f64,
+pub(crate) struct Usage {
+    pub(crate) cpu_percent: f64,
+    pub(crate) memory_percent: f64,
+    pub(crate) disk_percent: f64,
 }
 
 /// Network throughput between two polls. `None` in a metrics struct
 /// until there have been two samples to compare.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct NetRate {
-    pub rx_bytes_per_sec: u64,
-    pub tx_bytes_per_sec: u64,
+pub(crate) struct NetRate {
+    pub(crate) rx_bytes_per_sec: u64,
+    pub(crate) tx_bytes_per_sec: u64,
 }
 
 /// Cumulative byte counters at one instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NetSample {
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub at: Instant,
+pub(crate) struct NetSample {
+    pub(crate) rx_bytes: u64,
+    pub(crate) tx_bytes: u64,
+    pub(crate) at: Instant,
 }
 
 impl NetSample {
     /// Throughput from `prev` to `self`. A counter that went backwards
     /// (reboot, interface reset) reads as zero rather than wrapping.
     #[must_use]
-    pub fn rate_since(&self, prev: &NetSample) -> Option<NetRate> {
+    pub(crate) fn rate_since(&self, prev: &NetSample) -> Option<NetRate> {
         let elapsed = self.at.checked_duration_since(prev.at)?.as_secs_f64();
         if elapsed <= 0.0 {
             return None;
@@ -119,7 +119,7 @@ fn per_second(bytes: u64, seconds: f64) -> u64 {
 
 /// `part / whole` as a percentage, 0 when `whole` is 0.
 #[must_use]
-pub fn percent(part: f64, whole: f64) -> f64 {
+pub(crate) fn percent(part: f64, whole: f64) -> f64 {
     if whole > 0.0 {
         part / whole * 100.0
     } else {
@@ -129,9 +129,9 @@ pub fn percent(part: f64, whole: f64) -> f64 {
 
 /// Used and total bytes of a filesystem or volume.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct Capacity {
-    pub used_bytes: u64,
-    pub capacity_bytes: u64,
+pub(crate) struct Capacity {
+    pub(crate) used_bytes: u64,
+    pub(crate) capacity_bytes: u64,
 }
 
 impl Capacity {
@@ -140,71 +140,105 @@ impl Capacity {
         reason = "byte counts fit comfortably in f64 for a percentage"
     )]
     #[must_use]
-    pub fn percent(&self) -> f64 {
+    pub(crate) fn percent(&self) -> f64 {
         percent(self.used_bytes as f64, self.capacity_bytes as f64)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct HostMetrics {
+pub(crate) struct HostMetrics {
     #[serde(flatten)]
-    pub usage: Usage,
-    pub net: Option<NetRate>,
+    pub(crate) usage: Usage,
+    pub(crate) net: Option<NetRate>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One cluster: its nodes and their totals, and the pods of each watched
 /// namespace.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ClusterMetrics {
+pub(crate) struct ClusterMetrics {
     /// `None` when the credentials may not list nodes (a namespace-scoped
     /// account): every total is a share of node capacity, so none can be
     /// shown. Flattened, so JSON has the totals and `nodes` beside
     /// `namespaces`, or neither.
     #[serde(flatten)]
-    pub capacity: Option<ClusterCapacity>,
-    /// In the order the cluster's config lists them.
-    pub namespaces: Vec<NamespaceMetrics>,
+    pub(crate) capacity: Option<ClusterCapacity>,
+    /// In the order the cluster's config lists them (or sorted when
+    /// auto-discovered).
+    pub(crate) namespaces: Vec<NamespaceMetrics>,
+    /// True when namespaces are discovered dynamically from what the cluster's
+    /// credentials can read (e.g. `OpenBao` / exec-auth clusters).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) auto_discover: bool,
+    /// True when auto-discovery is active but cluster-wide `list namespaces`
+    /// returned `403 Forbidden`, so the UI can let the user add namespaces
+    /// manually instead of trapping them at an empty list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) namespace_list_forbidden: bool,
 }
 
 /// What a cluster's nodes report: totals and each node.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ClusterCapacity {
+pub(crate) struct ClusterCapacity {
     // Totals over the nodes with a metrics-server sample, against their
     // allocatable capacity.
     #[serde(flatten)]
-    pub usage: ResourceUsage,
-    pub net: Option<NetRate>,
-    pub disk: Capacity,
+    pub(crate) usage: ResourceUsage,
+    pub(crate) net: Option<NetRate>,
+    pub(crate) disk: Capacity,
     /// What the cluster's pods reserve, as a share of allocatable. `None`
     /// when pods cannot be listed across all namespaces.
-    pub requested: Option<Requested>,
+    pub(crate) requested: Option<Requested>,
 
     /// Sorted by name.
-    pub nodes: Vec<NodeMetrics>,
+    pub(crate) nodes: Vec<NodeMetrics>,
 }
 
 impl ClusterMetrics {
     /// Every listed pod with its namespace.
-    pub fn pods(&self) -> impl Iterator<Item = (&str, &PodMetrics)> {
+    pub(crate) fn pods(&self) -> impl Iterator<Item = (&str, &PodMetrics)> {
         self.namespaces.iter().flat_map(|namespace| {
             let pods = namespace.pods.iter().flatten();
             pods.map(|pod| (namespace.name.as_str(), pod))
         })
     }
 
-    /// Drop every namespace `target` no longer watches, and the pods of
-    /// every workload it hides in the rest. A namespace unwatched while a
-    /// poll was running must not notify or reach the tray.
-    pub fn hide(&mut self, target: &K8sTarget) {
-        self.namespaces
-            .retain(|ns| target.namespace(&ns.name).is_some());
+    /// Drop every namespace `target` no longer watches (when not in
+    /// auto-discover mode), and the pods and resource summaries of every
+    /// workload it hides in the rest. A namespace unwatched while a poll was
+    /// running must not notify or reach the tray.
+    pub(crate) fn hide(&mut self, target: &K8sTarget) {
+        let keep_discovered = target.auto_discover != Some(false)
+            && (self.auto_discover || target.auto_discover == Some(true));
+        if !keep_discovered {
+            self.namespaces
+                .retain(|ns| target.namespace(&ns.name).is_some());
+        }
         for namespace in &mut self.namespaces {
-            let (Some(watched), Some(pods)) =
-                (target.namespace(&namespace.name), &mut namespace.pods)
-            else {
+            let Some(watched) = target.namespace(&namespace.name) else {
                 continue;
             };
-            pods.retain(|pod| !watched.hidden.contains(&pod.workload));
+            if let Some(pods) = &mut namespace.pods {
+                pods.retain(|pod| !watched.hidden.contains(&pod.workload));
+            }
+            if let Some(resources) = &mut namespace.resources {
+                resources.workloads.retain(|w| {
+                    !watched
+                        .hidden
+                        .iter()
+                        .any(|h| h.kind == w.kind.as_str() && h.name == w.name)
+                });
+                if resources.is_empty() {
+                    namespace.resources = None;
+                }
+            }
         }
     }
 }
@@ -215,20 +249,20 @@ impl ClusterMetrics {
 /// places pods by requests, so a cluster can idle at low usage and still
 /// have no room for a new pod.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Requested {
-    pub cpu_percent: f64,
-    pub memory_percent: f64,
+pub(crate) struct Requested {
+    pub(crate) cpu_percent: f64,
+    pub(crate) memory_percent: f64,
 }
 
 /// CPU in millicores and memory in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
-pub struct Resources {
-    pub cpu_millicores: f64,
-    pub memory_bytes: u64,
+pub(crate) struct Resources {
+    pub(crate) cpu_millicores: f64,
+    pub(crate) memory_bytes: u64,
 }
 
 impl Resources {
-    pub fn add(&mut self, other: Resources) {
+    pub(crate) fn add(&mut self, other: Resources) {
         self.cpu_millicores += other.cpu_millicores;
         self.memory_bytes = self.memory_bytes.saturating_add(other.memory_bytes);
     }
@@ -236,7 +270,7 @@ impl Resources {
     /// CPU and memory percentages of `self` against `whole`; disk is left
     /// at 0 for the caller to fill in.
     #[must_use]
-    pub fn share_of(&self, whole: &Resources) -> Usage {
+    pub(crate) fn share_of(&self, whole: &Resources) -> Usage {
         #[expect(
             clippy::cast_precision_loss,
             reason = "byte counts fit comfortably in f64 for a percentage"
@@ -251,30 +285,30 @@ impl Resources {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct NodeMetrics {
-    pub name: String,
+pub(crate) struct NodeMetrics {
+    pub(crate) name: String,
     /// From `node-role.kubernetes.io/<role>` labels, e.g. `control-plane`.
-    pub roles: Vec<String>,
+    pub(crate) roles: Vec<String>,
     /// The `Ready` condition is `True`.
-    pub ready: bool,
+    pub(crate) ready: bool,
     /// Cordoned: no new pods are scheduled here.
-    pub unschedulable: bool,
+    pub(crate) unschedulable: bool,
     /// Conditions that are `True` and mean trouble.
-    pub problems: Vec<NodeProblem>,
-    pub kubelet_version: Option<String>,
+    pub(crate) problems: Vec<NodeProblem>,
+    pub(crate) kubelet_version: Option<String>,
     /// `None` when the node reports no allocatable CPU and memory.
-    pub allocatable: Option<Resources>,
+    pub(crate) allocatable: Option<Resources>,
     /// Against allocatable, with the root filesystem as disk. `None` when
     /// metrics-server has no sample for the node.
-    pub usage: Option<ResourceUsage>,
+    pub(crate) usage: Option<ResourceUsage>,
     /// The node's root filesystem. `None` when its kubelet stats failed.
-    pub disk: Option<Capacity>,
+    pub(crate) disk: Option<Capacity>,
 }
 
 /// A node condition that is `True` when something is wrong. Serialized
 /// with Kubernetes' own spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum NodeProblem {
+pub(crate) enum NodeProblem {
     MemoryPressure,
     DiskPressure,
     #[serde(rename = "PIDPressure")]
@@ -283,67 +317,154 @@ pub enum NodeProblem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct NamespaceMetrics {
-    pub name: String,
+pub(crate) struct NamespaceMetrics {
+    pub(crate) name: String,
     /// `None` when listing them failed: the UI must then keep the previous
     /// cards, not treat the namespace as empty.
-    pub pods: Option<Vec<PodMetrics>>,
+    pub(crate) pods: Option<Vec<PodMetrics>>,
+    /// Additional allowed Kubernetes resources in this namespace (workloads,
+    /// services, PVCs, `ConfigMap` count). Omitted when none were readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resources: Option<NamespaceResources>,
+}
+
+/// Non-pod Kubernetes resources the credentials can read in a namespace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct NamespaceResources {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) workloads: Vec<WorkloadSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) services: Vec<ServiceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pvcs: Vec<PvcSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) configmaps: Option<u32>,
+}
+
+impl NamespaceResources {
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.workloads.is_empty()
+            && self.services.is_empty()
+            && self.pvcs.is_empty()
+            && self.configmaps.is_none_or(|n| n == 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) enum WorkloadKind {
+    Deployment,
+    StatefulSet,
+    DaemonSet,
+    CronJob,
+}
+
+impl WorkloadKind {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deployment => "Deployment",
+            Self::StatefulSet => "StatefulSet",
+            Self::DaemonSet => "DaemonSet",
+            Self::CronJob => "CronJob",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct WorkloadSummary {
+    pub(crate) kind: WorkloadKind,
+    pub(crate) name: String,
+    /// Ready replicas (or active runs for a `CronJob`).
+    pub(crate) ready: u32,
+    /// Desired replicas (`0` for a `CronJob`).
+    pub(crate) desired: u32,
+    /// True for a suspended `CronJob`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) suspended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ServiceSummary {
+    pub(crate) name: String,
+    /// Kubernetes Service type (`ClusterIP`, `NodePort`, `LoadBalancer`, `ExternalName`).
+    pub(crate) kind: String,
+    /// Compact port specs such as `80/TCP`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum PvcPhase {
+    Bound,
+    Pending,
+    Lost,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PvcSummary {
+    pub(crate) name: String,
+    pub(crate) phase: PvcPhase,
+    /// Reported capacity or requested storage (e.g. `10Gi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capacity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PodMetrics {
-    pub name: String,
+pub(crate) struct PodMetrics {
+    pub(crate) name: String,
     /// What hiding this pod hides.
-    pub workload: WorkloadRef,
+    pub(crate) workload: WorkloadRef,
     /// `None` when the pod reports no status yet.
-    pub status: Option<PodStatus>,
-    pub restart_count: u32,
+    pub(crate) status: Option<PodStatus>,
+    pub(crate) restart_count: u32,
     /// RFC 3339, second precision.
-    pub start_time: Option<String>,
+    pub(crate) start_time: Option<String>,
     /// Newest event, as `"{type}: {reason}"`.
-    pub last_event: Option<String>,
+    pub(crate) last_event: Option<String>,
     /// The node the pod is scheduled on; `None` while it is unscheduled.
-    pub node: Option<String>,
+    pub(crate) node: Option<String>,
     /// `None` when metrics-server has no sample for the pod yet.
-    pub usage: Option<PodUsage>,
-    pub net: Option<NetRate>,
+    pub(crate) usage: Option<PodUsage>,
+    pub(crate) net: Option<NetRate>,
     /// Summed over the pod's PVC-backed volumes; `None` without any.
-    pub pvc: Option<Capacity>,
+    pub(crate) pvc: Option<Capacity>,
 }
 
 /// Usage from a metrics-server sample, as percentages and raw values.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct ResourceUsage {
+pub(crate) struct ResourceUsage {
     #[serde(flatten)]
-    pub usage: Usage,
+    pub(crate) usage: Usage,
     #[serde(flatten)]
-    pub used: Resources,
+    pub(crate) used: Resources,
 }
 
 /// A pod's usage from its metrics-server sample: percentages of
 /// `ceiling`, and raw values.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct PodUsage {
+pub(crate) struct PodUsage {
     #[serde(flatten)]
-    pub usage: Usage,
+    pub(crate) usage: Usage,
     #[serde(flatten)]
-    pub used: Resources,
-    pub ceiling: Ceiling,
+    pub(crate) used: Resources,
+    pub(crate) ceiling: Ceiling,
 }
 
 /// What a pod's CPU and memory percentages are shares of. The two may come
 /// from different places: a pod can limit memory and not CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Ceiling {
+pub(crate) struct Ceiling {
     /// In millicores.
-    pub cpu: Bound<f64>,
+    pub(crate) cpu: Bound<f64>,
     /// In bytes.
-    pub memory: Bound<u64>,
+    pub(crate) memory: Bound<u64>,
 }
 
 impl Ceiling {
     #[must_use]
-    pub fn resources(&self) -> Resources {
+    pub(crate) fn resources(&self) -> Resources {
         Resources {
             cpu_millicores: self.cpu.amount,
             memory_bytes: self.memory.amount,
@@ -353,14 +474,14 @@ impl Ceiling {
 
 /// One resource's ceiling and where it comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Bound<T> {
-    pub amount: T,
-    pub source: CeilingSource,
+pub(crate) struct Bound<T> {
+    pub(crate) amount: T,
+    pub(crate) source: CeilingSource,
 }
 
 impl<T> Bound<T> {
     /// A ceiling set by the pod's own limit.
-    pub fn limit(amount: T) -> Self {
+    pub(crate) fn limit(amount: T) -> Self {
         Self {
             amount,
             source: CeilingSource::Limit,
@@ -371,7 +492,7 @@ impl<T> Bound<T> {
 /// Where a pod's ceiling for one resource comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CeilingSource {
+pub(crate) enum CeilingSource {
     /// The pod's limit, pod-level or summed over its containers.
     Limit,
     /// Without a limit, the pod may use whatever its node has free.
@@ -384,7 +505,7 @@ pub enum CeilingSource {
 /// A pod's phase, or a container state specific enough to override it.
 /// Serialized with Kubernetes' own spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum PodStatus {
+pub(crate) enum PodStatus {
     Pending,
     Running,
     Succeeded,
@@ -398,7 +519,7 @@ pub enum PodStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MetricLevel {
+pub(crate) enum MetricLevel {
     Ok,
     Warn,
     Crit,
@@ -406,7 +527,7 @@ pub enum MetricLevel {
 
 impl MetricLevel {
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             MetricLevel::Ok => "OK",
             MetricLevel::Warn => "WARNING",
@@ -417,7 +538,7 @@ impl MetricLevel {
 
 /// Thresholds shared with the frontend bars: green < 60, amber < 85.
 #[must_use]
-pub fn classify_level(percent: f64) -> MetricLevel {
+pub(crate) fn classify_level(percent: f64) -> MetricLevel {
     if percent >= 85.0 {
         MetricLevel::Crit
     } else if percent >= 60.0 {
@@ -428,16 +549,16 @@ pub fn classify_level(percent: f64) -> MetricLevel {
 }
 
 /// The metric names, in the order of [`Usage::levels`].
-pub const USAGE_METRICS: [&str; 3] = ["CPU", "MEM", "DISK"];
+pub(crate) const USAGE_METRICS: [&str; 3] = ["CPU", "MEM", "DISK"];
 
 impl Usage {
     #[must_use]
-    pub fn percents(&self) -> [f64; USAGE_METRICS.len()] {
+    pub(crate) fn percents(&self) -> [f64; USAGE_METRICS.len()] {
         [self.cpu_percent, self.memory_percent, self.disk_percent]
     }
 
     #[must_use]
-    pub fn levels(&self) -> [MetricLevel; USAGE_METRICS.len()] {
+    pub(crate) fn levels(&self) -> [MetricLevel; USAGE_METRICS.len()] {
         self.percents().map(classify_level)
     }
 }
@@ -446,7 +567,7 @@ impl Usage {
 /// server names for hosts and clusters, `cluster node <name>` for nodes,
 /// and `cluster/namespace/pod` for pods. A node label never looks like a
 /// pod label, even under a legacy cluster name with `/`.
-pub fn online_usage(reports: &[ServerReport]) -> impl Iterator<Item = (String, Usage)> + '_ {
+pub(crate) fn online_usage(reports: &[ServerReport]) -> impl Iterator<Item = (String, Usage)> + '_ {
     reports.iter().flat_map(|report| {
         let mut entries = Vec::new();
         match report {
@@ -492,17 +613,80 @@ pub fn online_usage(reports: &[ServerReport]) -> impl Iterator<Item = (String, U
     })
 }
 
+fn max_usage_level(worst: MetricLevel, usage: Usage) -> MetricLevel {
+    usage.levels().into_iter().fold(worst, Ord::max)
+}
+
 #[must_use]
-pub fn worst_level(reports: &[ServerReport]) -> MetricLevel {
-    online_usage(reports)
-        .flat_map(|(_, usage)| usage.levels())
-        .max()
-        .unwrap_or(MetricLevel::Ok)
+pub(crate) fn worst_level(reports: &[ServerReport]) -> MetricLevel {
+    let mut worst = MetricLevel::Ok;
+    for report in reports {
+        match report {
+            ServerReport::Ssh {
+                health: Health::Online { metrics },
+                ..
+            } => worst = max_usage_level(worst, metrics.usage),
+            ServerReport::K8s {
+                health: Health::Online { metrics },
+                ..
+            } => {
+                if let Some(capacity) = &metrics.capacity {
+                    worst = max_usage_level(worst, capacity.usage.usage);
+                    if capacity.nodes.len() > 1 {
+                        for node in &capacity.nodes {
+                            if let Some(usage) = node.usage {
+                                worst = max_usage_level(worst, usage.usage);
+                            }
+                        }
+                    }
+                }
+                for (_, pod) in metrics.pods() {
+                    if let Some(usage) = pod.usage {
+                        worst = max_usage_level(worst, usage.usage);
+                    }
+                }
+                for namespace in &metrics.namespaces {
+                    let Some(res) = &namespace.resources else {
+                        continue;
+                    };
+                    for workload in &res.workloads {
+                        if workload.kind != WorkloadKind::CronJob
+                            && !workload.suspended
+                            && workload.desired > 0
+                            && workload.ready < workload.desired
+                        {
+                            worst = worst.max(MetricLevel::Warn);
+                        }
+                    }
+                    for pvc in &res.pvcs {
+                        let pvc_lvl = match pvc.phase {
+                            PvcPhase::Lost => MetricLevel::Crit,
+                            PvcPhase::Pending => MetricLevel::Warn,
+                            PvcPhase::Bound | PvcPhase::Unknown => MetricLevel::Ok,
+                        };
+                        worst = worst.max(pvc_lvl);
+                    }
+                }
+            }
+            ServerReport::Ssh {
+                health: Health::Offline { .. },
+                ..
+            }
+            | ServerReport::K8s {
+                health: Health::Offline { .. },
+                ..
+            } => {}
+        }
+        if worst == MetricLevel::Crit {
+            break;
+        }
+    }
+    worst
 }
 
 /// Whether any pod of an online cluster has restarted.
 #[must_use]
-pub fn has_restarts(reports: &[ServerReport]) -> bool {
+pub(crate) fn has_restarts(reports: &[ServerReport]) -> bool {
     reports.iter().any(|report| match report {
         ServerReport::K8s {
             health: Health::Online { metrics },
@@ -522,7 +706,7 @@ pub fn has_restarts(reports: &[ServerReport]) -> bool {
 /// label.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum AlertSeverity {
+pub(crate) enum AlertSeverity {
     Critical,
     Warning,
     Info,
@@ -532,17 +716,17 @@ pub enum AlertSeverity {
 impl AlertSeverity {
     /// Parse the `severity` label value, case-insensitively.
     #[must_use]
-    pub fn from_label(value: Option<&str>) -> Self {
-        match value.map(str::to_ascii_lowercase).as_deref() {
-            Some("critical") => AlertSeverity::Critical,
-            Some("warning") => AlertSeverity::Warning,
-            Some("info") => AlertSeverity::Info,
+    pub(crate) fn from_label(value: Option<&str>) -> Self {
+        match value {
+            Some(v) if v.eq_ignore_ascii_case("critical") => AlertSeverity::Critical,
+            Some(v) if v.eq_ignore_ascii_case("warning") => AlertSeverity::Warning,
+            Some(v) if v.eq_ignore_ascii_case("info") => AlertSeverity::Info,
             Some(_) | None => AlertSeverity::Unknown,
         }
     }
 
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             AlertSeverity::Critical => "CRITICAL",
             AlertSeverity::Warning => "WARNING",
@@ -557,7 +741,7 @@ impl AlertSeverity {
 /// the tray level or fire notifications.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum AlertState {
+pub(crate) enum AlertState {
     Active,
     Suppressed,
 }
@@ -566,31 +750,31 @@ pub enum AlertState {
 /// Grafana's stable per-alert identity, used as the notification dedup
 /// key across poll cycles.
 #[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct Alert {
-    pub fingerprint: String,
-    pub name: String,
-    pub severity: AlertSeverity,
-    pub state: AlertState,
-    pub summary: String,
-    pub description: String,
-    pub starts_at: String,
-    pub labels: BTreeMap<String, String>,
-    pub generator_url: Option<String>,
+pub(crate) struct Alert {
+    pub(crate) fingerprint: String,
+    pub(crate) name: String,
+    pub(crate) severity: AlertSeverity,
+    pub(crate) state: AlertState,
+    pub(crate) summary: String,
+    pub(crate) description: String,
+    pub(crate) starts_at: String,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) generator_url: Option<String>,
 }
 
 /// Event payload sent to the frontend as `alerts-update`.
 /// `source_error` is `Some` when the fetch failed, so the UI can show an
 /// "unreachable" state instead of a stale list.
 #[derive(Debug, Clone, Serialize)]
-pub struct AlertsUpdate {
-    pub alerts: Vec<Alert>,
-    pub source_error: Option<String>,
+pub(crate) struct AlertsUpdate {
+    pub(crate) alerts: Vec<Alert>,
+    pub(crate) source_error: Option<String>,
 }
 
 /// Map an alert severity onto the tray-icon metric level so Grafana
 /// alerts and self-collected metrics share one visual scale.
 #[must_use]
-pub fn severity_to_level(severity: AlertSeverity) -> MetricLevel {
+pub(crate) fn severity_to_level(severity: AlertSeverity) -> MetricLevel {
     match severity {
         AlertSeverity::Critical => MetricLevel::Crit,
         AlertSeverity::Warning => MetricLevel::Warn,
@@ -600,7 +784,7 @@ pub fn severity_to_level(severity: AlertSeverity) -> MetricLevel {
 
 /// Worst tray level across the active (non-suppressed) alerts.
 #[must_use]
-pub fn worst_alert_level(alerts: &[Alert]) -> MetricLevel {
+pub(crate) fn worst_alert_level(alerts: &[Alert]) -> MetricLevel {
     alerts
         .iter()
         .filter(|a| a.state == AlertState::Active)
@@ -612,7 +796,7 @@ pub fn worst_alert_level(alerts: &[Alert]) -> MetricLevel {
 /// Active alerts whose fingerprint is absent from `prev`: the set that
 /// should raise a fresh notification this cycle.
 #[must_use]
-pub fn newly_firing<'a, S: BuildHasher>(
+pub(crate) fn newly_firing<'a, S: BuildHasher>(
     prev: &HashSet<String, S>,
     alerts: &'a [Alert],
 ) -> Vec<&'a Alert> {
@@ -731,7 +915,10 @@ pub(crate) mod tests {
                     namespaces: vec![NamespaceMetrics {
                         name: "default".to_string(),
                         pods,
+                        resources: None,
                     }],
+                    auto_discover: false,
+                    namespace_list_forbidden: false,
                 },
             },
         }
@@ -765,12 +952,14 @@ pub(crate) mod tests {
         metrics.namespaces.push(NamespaceMetrics {
             name: "s3".to_string(),
             pods: Some(vec![pod("api-1", 0, None)]),
+            resources: None,
         });
         let api = metrics.namespaces[0].pods.as_ref().expect("pods")[0]
             .workload
             .clone();
         let target = K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: "prod".into(),
             kubeconfig: None,
             context: "ctx".to_string(),
@@ -1092,5 +1281,49 @@ pub(crate) mod tests {
         let json = serde_json::to_value(&alert).expect("serialize");
         assert_eq!(json["severity"], "critical");
         assert_eq!(json["state"], "active");
+    }
+
+    #[test]
+    fn worst_level_matches_online_usage_across_all_shapes() {
+        let from_online_usage = |reports: &[ServerReport]| {
+            online_usage(reports)
+                .flat_map(|(_, u)| u.levels())
+                .max()
+                .unwrap_or(MetricLevel::Ok)
+        };
+
+        // Single-node cluster: lone node is excluded (total stands for it).
+        let mut single_node = cluster("one", usage(10.0, 10.0, 10.0), Some(vec![]));
+        nodes_mut(&mut single_node).push(node("n1", usage(95.0, 10.0, 10.0)));
+
+        // Multi-node cluster: individual hot node raises the level.
+        let mut multi_node = cluster("two", usage(10.0, 10.0, 10.0), Some(vec![]));
+        nodes_mut(&mut multi_node).extend([
+            node("n1", usage(10.0, 10.0, 10.0)),
+            node("n2", usage(70.0, 10.0, 10.0)),
+        ]);
+
+        // Namespace-scoped cluster (`capacity: None`) with a hot pod.
+        let mut ns_only = cluster(
+            "ns",
+            usage(0.0, 0.0, 0.0),
+            Some(vec![pod("hot", 0, Some(usage(88.0, 10.0, 0.0)))]),
+        );
+        metrics_mut(&mut ns_only).capacity = None;
+
+        // NaN usage must stay Ok on both paths.
+        let nan_host = host("nan", usage(f64::NAN, 10.0, 10.0));
+
+        let cases: [Vec<ServerReport>; 6] = [
+            vec![],
+            vec![offline("down")],
+            vec![single_node],
+            vec![multi_node],
+            vec![ns_only],
+            vec![nan_host, host("ok", usage(20.0, 30.0, 40.0))],
+        ];
+        for reports in cases {
+            assert_eq!(worst_level(&reports), from_online_usage(&reports));
+        }
     }
 }

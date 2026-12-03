@@ -172,10 +172,16 @@ fn run_in_warp(cmd: &str) -> Result<(), TerminalError> {
             source,
         })?;
 
-    std::thread::spawn(move || {
-        std::thread::sleep(WARP_SCRIPT_TTL);
-        if let Err(e) = std::fs::remove_file(&tmp) {
-            tracing::debug!("failed to remove temp script {}: {e}", tmp.display());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(WARP_SCRIPT_TTL).await;
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            if let Err(err) = std::fs::remove_file(&tmp) {
+                tracing::debug!("failed to remove temp script {}: {err}", tmp.display());
+            }
+        })
+        .await
+        {
+            tracing::debug!("temp script cleanup task failed: {e}");
         }
     });
     Ok(())
@@ -223,6 +229,7 @@ mod tests {
     fn k8s_target(kubeconfig: Option<&str>) -> K8sTarget {
         K8sTarget {
             prometheus: None,
+            auto_discover: None,
             name: "prod".into(),
             kubeconfig: kubeconfig.map(PathBuf::from),
             context: "prod-ctx".to_string(),

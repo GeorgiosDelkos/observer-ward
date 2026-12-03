@@ -36,11 +36,11 @@ cargo tauri build                                   # production build
 - `error.rs` -- error-chain formatting at the Tauri command boundary
 - `metrics.rs` -- `ServerReport` (per-kind `Health<HostMetrics|ClusterMetrics>`, clusters hold `namespaces` with their pods, and `capacity` (totals and `nodes`) unless nodes are forbidden; an offline report says whether a login may help), levels, alert types
 - `poller.rs` -- async poll loop with failure tracking and backoff; a cluster that needs a login is not polled again until `k8s_login` succeeds
-- `k8s.rs` + `k8s/` -- one backend per cluster: Metrics API + kubelet stats, per-node reports (`k8s/nodes.rs`), cluster-wide requests (`k8s/requests.rs`), pods per watched namespace; namespaces only when nodes are forbidden. `k8s/exec_auth.rs` runs exec credential plugins (kubectl-bao): login-shell PATH, non-interactive in polls, interactive in `k8s_login`. Disk, network and PVC figures (`k8s/figures.rs`) come from kubelet stats (`k8s/stats.rs`, needs `nodes/proxy`) or, when the cluster sets `prometheus`, from Prometheus through the service proxy (`k8s/prometheus.rs`)
+- `k8s.rs` + `k8s/` -- one backend per cluster: Metrics API + kubelet stats, per-node reports (`k8s/nodes.rs`), cluster-wide requests (`k8s/requests.rs`), pods per watched namespace; namespaces only when nodes are forbidden. `k8s/exec_auth.rs` runs exec credential plugins (kubectl-bao): login-shell PATH, non-interactive in polls, interactive in `k8s_login`. Exec-auth and `auto_discover` clusters automatically discover accessible namespaces and an in-cluster Prometheus (`k8s/discover.rs`) plus allowed namespace resources (Deployments, StatefulSets, DaemonSets, CronJobs, Services, PVCs, ConfigMap count in `k8s/resources.rs`), skipping `403 Forbidden` items silently. Disk, network and PVC figures (`k8s/figures.rs`) come from kubelet stats (`k8s/stats.rs`, needs `nodes/proxy`) or, when the cluster sets or discovers `prometheus`, from Prometheus through the service proxy (`k8s/prometheus.rs`)
 - `ssh.rs` + `ssh/` -- SSH remote command parsing (top/free/df/proc)
 - `grafana.rs` -- Grafana Alertmanager firing alerts; token in Keychain
 
-**Frontend:** Vanilla JS as native ES modules, no build step. `ui/js/model.js` holds state and derived health (no DOM); `view.js` renders the overview, cluster and namespace pages as HTML strings with `data-action` attributes that `app.js` dispatches; `forms.js` owns the add and settings pages (a metrics update never re-renders a form). Receives `metrics-update`, `poll-start`, and `alerts-update` events. Pure modules are tested with `node --test tests/ui/*.test.mjs`.
+**Frontend:** Vanilla JS as native ES modules, no build step. `ui/js/model.js` holds state and derived health (no DOM); `view.js` renders the overview, cluster and namespace pages as HTML strings with `data-action` attributes that `app.js` dispatches; `forms.js` owns the add and settings pages (a metrics update never re-renders a form). Receives `metrics-update`, `poll-start`, `alerts-update`, and `popover-visibility` events (animations and the 1s live timer pause while hidden). Pure modules are tested with `node --test tests/ui/*.test.mjs`.
 
 **Design ("Night Glass"):** structure (row heights, window inset, corners, controls) on a 4px grid and inner spacing on an even 2px scale; all text on one 22px edge (8px page inset + 14px card padding); concentric corners (window 24, card 16, inner list 10, control 8); borders as inset box-shadows so they never shift the text edge; colour only for state (mint/amber/coral) and iris for interactive. Native macOS blur comes from `windowEffects` (`hudWindow`) in `tauri.conf.json`. Fonts are bundled in `ui/fonts/` because the CSP only allows `'self'`. Verify layout changes visually before calling them done.
 
@@ -50,7 +50,7 @@ Poll intervals: foreground (popover open, default 10s) and background (hidden, d
 
 ## Conventions
 
-- Strict clippy: `unwrap`, `panic`, `todo`, `dbg!`, `print` are denied
+- Strict lints: `unsafe_code = "forbid"`, `unreachable_pub`, and clippy denies `unwrap`, `expect`, `panic`, `todo`, `dbg!`, `print`
 - `tracing` for logging (no `println!`)
 - `ServerConfig` is a tagged enum (`type` field in JSON)
 - Metric thresholds: green < 60%, amber 60-85%, red >= 85%

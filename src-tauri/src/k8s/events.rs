@@ -1,16 +1,81 @@
 //! Latest event per pod, shown on each pod card.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Event;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, Time};
 use k8s_openapi::jiff::Timestamp;
-use kube::Client;
-use kube::api::{Api, ListParams};
+use kube::api::{Api, ListParams, ObjectMeta};
+use kube::core::NamespaceResourceScope;
+use kube::{Client, Resource};
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::error::K8sError;
+
+/// Lean deserialization view of `core/v1 Event`: skips `message`, `source`,
+/// `reportingComponent`, and extra `involvedObject` fields that are never read.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PodEvent {
+    #[serde(default)]
+    metadata: ObjectMeta,
+    #[serde(default)]
+    involved_object: InvolvedObject,
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    last_timestamp: Option<Time>,
+    #[serde(default)]
+    event_time: Option<MicroTime>,
+    #[serde(default)]
+    first_timestamp: Option<Time>,
+    #[serde(default)]
+    series: Option<EventSeries>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct InvolvedObject {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventSeries {
+    #[serde(default)]
+    last_observed_time: Option<MicroTime>,
+}
+
+impl Resource for PodEvent {
+    type DynamicType = ();
+    type Scope = NamespaceResourceScope;
+
+    fn kind(_dt: &()) -> Cow<'_, str> {
+        "Event".into()
+    }
+    fn group(_dt: &()) -> Cow<'_, str> {
+        "".into()
+    }
+    fn version(_dt: &()) -> Cow<'_, str> {
+        "v1".into()
+    }
+    fn plural(_dt: &()) -> Cow<'_, str> {
+        "events".into()
+    }
+    fn meta(&self) -> &ObjectMeta {
+        &self.metadata
+    }
+    fn meta_mut(&mut self) -> &mut ObjectMeta {
+        &mut self.metadata
+    }
+}
 
 /// Page size for the event list.
 const EVENT_PAGE_SIZE: u32 = 500;
@@ -36,7 +101,7 @@ fn event_list_params(continue_token: Option<&str>) -> ListParams {
 
 /// One page of the event list and the token for the next, if any.
 struct EventPage {
-    items: Vec<Event>,
+    items: Vec<PodEvent>,
     next: Option<String>,
 }
 
@@ -50,7 +115,7 @@ pub(super) async fn fetch_pod_events(
     client: &Client,
     namespace: &str,
 ) -> Result<HashMap<String, String>, K8sError> {
-    let api: Api<Event> = Api::namespaced(client.clone(), namespace);
+    let api: Api<PodEvent> = Api::namespaced(client.clone(), namespace);
     let fetch = |token: Option<String>| {
         let api = api.clone();
         async move {
@@ -74,7 +139,8 @@ pub(super) async fn fetch_pod_events(
 
 /// Read pages through `fetch` until there is no continue token, folding
 /// each into the newest-per-pod map as it arrives. Stops early, keeping
-/// what it has, at [`MAX_EVENT_PAGES`] or at `deadline`.
+/// what it has, at [`MAX_EVENT_PAGES`], at `deadline`, or if a subsequent
+/// page fails (e.g. `410 Gone` on an expired continue token).
 async fn collect_pages<F, Fut>(
     mut fetch: F,
     deadline: Instant,
@@ -87,12 +153,23 @@ where
     let mut latest = LatestEvents::default();
     let mut token = None;
 
-    for _ in 0..MAX_EVENT_PAGES {
+    for page_index in 0..MAX_EVENT_PAGES {
         let Ok(page) = tokio::time::timeout_at(deadline, fetch(token)).await else {
             tracing::warn!("listing pod events in {namespace} ran out of time; showing partial");
             return Ok(latest);
         };
-        let page = page?;
+        let page = match page {
+            Ok(page) => page,
+            Err(e) if page_index > 0 => {
+                tracing::warn!(
+                    "listing pod events page {} in {namespace} failed ({}); showing partial",
+                    page_index + 1,
+                    crate::error::error_chain(&e)
+                );
+                return Ok(latest);
+            }
+            Err(e) => return Err(e),
+        };
         latest.add(&page.items);
 
         token = page.next.filter(|t| !t.is_empty());
@@ -111,7 +188,7 @@ where
 /// When an event last happened. Core/v1 events from newer components
 /// leave `lastTimestamp` empty and fill `eventTime` or `series` instead,
 /// so all of them are considered, newest first.
-fn observed_at(event: &Event) -> Option<Timestamp> {
+fn observed_at(event: &PodEvent) -> Option<Timestamp> {
     let series = event
         .series
         .as_ref()
@@ -135,7 +212,7 @@ struct LatestEvents(HashMap<String, (String, Option<Timestamp>)>);
 impl LatestEvents {
     /// Fold in a batch of events. An event with no timestamp at all only
     /// wins when the pod has nothing better.
-    fn add(&mut self, events: &[Event]) {
+    fn add(&mut self, events: &[PodEvent]) {
         for event in events {
             if event.involved_object.kind.as_deref() != Some("Pod") {
                 continue;
@@ -163,7 +240,7 @@ impl LatestEvents {
     }
 }
 
-fn describe(event: &Event) -> String {
+fn describe(event: &PodEvent) -> String {
     let event_type = event.type_.as_deref().unwrap_or("Normal");
     let reason = event.reason.as_deref().unwrap_or("Unknown");
     format!("{event_type}: {reason}")
@@ -177,32 +254,28 @@ fn describe(event: &Event) -> String {
 mod tests {
     use super::*;
 
-    use k8s_openapi::api::core::v1::{EventSeries, ObjectReference};
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, Time};
-
     fn ts(second: i64) -> Timestamp {
         Timestamp::from_second(second).expect("valid timestamp")
     }
 
-    fn pod_event(pod: &str, reason: &str) -> Event {
-        Event {
-            involved_object: ObjectReference {
+    fn pod_event(pod: &str, reason: &str) -> PodEvent {
+        PodEvent {
+            involved_object: InvolvedObject {
                 kind: Some("Pod".to_string()),
                 name: Some(pod.to_string()),
-                ..ObjectReference::default()
             },
             type_: Some("Warning".to_string()),
             reason: Some(reason.to_string()),
-            ..Event::default()
+            ..PodEvent::default()
         }
     }
 
-    fn at_last_timestamp(mut event: Event, second: i64) -> Event {
+    fn at_last_timestamp(mut event: PodEvent, second: i64) -> PodEvent {
         event.last_timestamp = Some(Time(ts(second)));
         event
     }
 
-    fn latest_event_per_pod(events: &[Event]) -> HashMap<String, String> {
+    fn latest_event_per_pod(events: &[PodEvent]) -> HashMap<String, String> {
         let mut latest = LatestEvents::default();
         latest.add(events);
         latest.into_map()
@@ -210,7 +283,7 @@ mod tests {
 
     /// Serves `pages` in order, recording the continue token of each call.
     fn paged<'a>(
-        pages: Vec<(Vec<Event>, Option<&'static str>)>,
+        pages: Vec<(Vec<PodEvent>, Option<&'static str>)>,
         tokens: &'a std::sync::Mutex<Vec<Option<String>>>,
     ) -> impl FnMut(Option<String>) -> std::future::Ready<Result<EventPage, K8sError>> + 'a {
         let mut pages = pages.into_iter();
@@ -294,6 +367,34 @@ mod tests {
         assert_eq!(latest.into_map()["web"], "Warning: Seen");
     }
 
+    #[tokio::test]
+    async fn a_failed_later_page_keeps_earlier_pages() {
+        let mut calls = 0;
+        let fetch = move |_token: Option<String>| {
+            calls += 1;
+            let first = calls == 1;
+            async move {
+                if first {
+                    Ok(EventPage {
+                        items: vec![pod_event("web", "Seen")],
+                        next: Some("expired".to_string()),
+                    })
+                } else {
+                    Err(K8sError::ListEvents {
+                        namespace: "ns".to_string(),
+                        source: Box::new(kube::Error::LinesCodecMaxLineLengthExceeded),
+                    })
+                }
+            }
+        };
+
+        let latest = collect_pages(fetch, far_deadline(), "ns")
+            .await
+            .expect("partial kept on page 2 error");
+
+        assert_eq!(latest.into_map()["web"], "Warning: Seen");
+    }
+
     #[test]
     fn list_params_filter_to_pods_and_page() {
         let first = event_list_params(None);
@@ -325,7 +426,6 @@ mod tests {
         let mut series = pod_event("web", "Unhealthy");
         series.series = Some(EventSeries {
             last_observed_time: Some(MicroTime(ts(500))),
-            ..EventSeries::default()
         });
         let mut event_time = pod_event("web", "Killing");
         event_time.event_time = Some(MicroTime(ts(400)));
@@ -354,5 +454,22 @@ mod tests {
         unnamed.involved_object.name = None;
 
         assert!(latest_event_per_pod(&[node, unnamed]).is_empty());
+    }
+
+    #[test]
+    fn deserializes_real_k8s_event_json_skipping_message_and_source() {
+        let json = r#"{
+            "metadata": {"name": "web.17a", "creationTimestamp": "2026-01-01T00:00:00Z"},
+            "involvedObject": {"kind": "Pod", "name": "web", "namespace": "default", "uid": "abc"},
+            "type": "Warning",
+            "reason": "BackOff",
+            "message": "Back-off restarting failed container",
+            "source": {"component": "kubelet", "host": "node-1"},
+            "series": {"count": 4, "lastObservedTime": "2026-01-01T00:05:00.123456Z"},
+            "lastTimestamp": null
+        }"#;
+        let ev: PodEvent = serde_json::from_str(json).expect("deserialize event");
+        let map = latest_event_per_pod(&[ev]);
+        assert_eq!(map.get("web").map(String::as_str), Some("Warning: BackOff"));
     }
 }

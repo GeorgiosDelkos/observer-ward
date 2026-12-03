@@ -10,6 +10,7 @@ import {
   hiddenOf,
   ingestAlerts,
   ingestMetrics,
+  isAutoDiscover,
   metricsOf,
   serverConfig,
   setConfig,
@@ -66,6 +67,34 @@ const nav = {
 const DEPTH = { home: 0, cluster: 1, settings: 1, add: 2, namespace: 2 };
 const FORM_PAGES = new Set(["add", "settings"]);
 
+/** Whether the tray popover is currently visible; the window starts hidden. */
+let popoverVisible = false;
+/** True when backend events arrived while hidden and need a render on show. */
+let renderDirty = false;
+/** 1Hz live-timestamp interval, active only while the popover is visible. */
+let liveTimer = null;
+/** Last fitted window height sent over IPC to avoid redundant resizes. */
+let lastFittedHeight = null;
+
+function setPopoverVisible(visible) {
+  popoverVisible = visible;
+  els.win.classList.toggle("window-hidden", !visible);
+  if (visible) {
+    if (renderDirty) {
+      renderDirty = false;
+      render();
+    } else {
+      updateLive();
+    }
+    if (liveTimer === null) {
+      liveTimer = setInterval(updateLive, 1000);
+    }
+  } else if (liveTimer !== null) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+}
+
 // ── Rendering ───────────────────────────────────
 
 /**
@@ -75,6 +104,7 @@ const FORM_PAGES = new Set(["add", "settings"]);
  * page's first control.
  */
 function render({ direction = null } = {}) {
+  renderDirty = false;
   validateNav();
   const issues = attention();
   const focus = direction ? null : focusKey(document.activeElement);
@@ -163,9 +193,16 @@ function validateNav() {
     Object.assign(nav, { page: "home", cluster: null, namespace: null, open: null });
   }
   if (nav.page === "namespace") {
-    const watched = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
-    if (!watched) {
-      Object.assign(nav, { page: "cluster", namespace: null, open: null });
+    const configured = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
+    if (!configured) {
+      const auto = isAutoDiscover(nav.cluster);
+      const metrics = metricsOf(nav.cluster);
+      // Keep the user on the namespace page while an auto-discovered cluster
+      // is offline or awaiting its first poll so the offline/login card shows.
+      const missingOnline = metrics && !metrics.namespaces.some((ns) => ns.name === nav.namespace);
+      if (!auto || missingOnline) {
+        Object.assign(nav, { page: "cluster", namespace: null, tab: "nodes", open: null });
+      }
     }
   }
 }
@@ -188,7 +225,12 @@ function resize() {
     height = Math.max(height, els.sheet.scrollHeight + 2 * SHEET_MARGIN);
   }
   const fitted = Math.round(Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, height)));
+  if (fitted === lastFittedHeight) {
+    return;
+  }
+  lastFittedHeight = fitted;
   invoke("resize_window", { width: WIN_WIDTH, height: fitted }).catch((err) => {
+    lastFittedHeight = null;
     console.warn("resize_window failed:", err);
   });
 }
@@ -197,7 +239,8 @@ function resize() {
 
 function go(next) {
   const from = nav.page;
-  Object.assign(nav, { open: null, allIssues: false }, next);
+  const tabDefault = next.page === "namespace" && !next.tab ? { tab: null } : {};
+  Object.assign(nav, { open: null, allIssues: false }, tabDefault, next);
   closeMenu();
   const direction = DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back";
   if (nav.page === "add") {
@@ -229,7 +272,7 @@ function go(next) {
 function goBack() {
   switch (nav.page) {
     case "namespace":
-      go({ page: "cluster", namespace: null });
+      go({ page: "cluster", namespace: null, tab: "namespaces" });
       break;
     case "add":
     case "settings":
@@ -386,19 +429,22 @@ function clusterMenu(cluster) {
   const error = errorOf(cluster);
   const metrics = metricsOf(cluster);
   const totals = metrics !== null && hasCapacity(metrics);
+  const canAddNamespace = !isAutoDiscover(cluster)
+    || Boolean(metrics?.namespace_list_forbidden)
+    || metrics?.namespaces?.length === 0;
   return [
     { label: "Copy kubectl context", run: () => copy(kubectlFor(cluster)) },
     // A cluster without node access has no totals to copy.
     { label: "Copy metrics", run: () => copy(metricsSummary(cluster)), hidden: !totals },
     { label: "Copy error", run: () => copy(error), hidden: !error },
-    { label: "Watch another namespace", run: () => go({ page: "add", cluster, back: "cluster" }) },
+    { label: "Watch another namespace", hidden: !canAddNamespace, run: () => go({ page: "add", cluster, back: "cluster" }) },
     { label: "Prometheus…", run: () => openPrometheusSheet(cluster) },
     { label: "Remove cluster…", danger: true, run: () => confirmRemove(cluster, "cluster") },
   ];
 }
 
 function namespaceMenu(cluster, namespace) {
-  const last = (serverConfig(cluster)?.namespaces?.length ?? 0) < 2;
+  const last = isAutoDiscover(cluster) || (serverConfig(cluster)?.namespaces?.length ?? 0) < 2;
   return [
     { label: "Copy kubectl command", run: () => copy(kubectlFor(cluster, namespace)) },
     {
@@ -523,12 +569,15 @@ function confirmUnwatch(cluster, namespace) {
 /** Where the cluster's disk and network figures come from: a Prometheus service, or kubelet stats. */
 function openPrometheusSheet(cluster) {
   const current = serverConfig(cluster)?.prometheus ?? "";
+  const fallbackNote = isAutoDiscover(cluster)
+    ? "Leave it empty to auto-discover an in-cluster Prometheus or use kubelet stats."
+    : "Leave it empty to use kubelet stats.";
   sheetConfirm = async () => {
     const service = els.sheet.querySelector("#sheet-prometheus").value.trim() || null;
     setConfig(await invoke("set_prometheus", { server: cluster, service }));
   };
   openSheet(`<h2 id="sheet-title">Prometheus for ${escapeHtml(displayName(cluster))}</h2>
-    <p>Disk and network figures come from this Prometheus, through the cluster's service proxy, instead of kubelet stats. Leave it empty to use kubelet stats.</p>
+    <p>Disk and network figures come from this Prometheus, through the cluster's service proxy, instead of kubelet stats. ${fallbackNote}</p>
     <div class="field"><label for="sheet-prometheus">Service</label>
       <input id="sheet-prometheus" type="text" placeholder="monitoring/prometheus-server:80" value="${escapeHtml(current)}"
         spellcheck="false" autocomplete="off" data-autofocus></div>
@@ -676,6 +725,13 @@ els.overlay.addEventListener("keydown", (e) => {
 // ── Init ────────────────────────────────────────
 
 async function init() {
+  els.win.classList.add("window-hidden");
+  // Register before any await so a tray click during startup is never missed.
+  window.addEventListener("focus", () => {
+    if (!popoverVisible) {
+      setPopoverVisible(true);
+    }
+  });
   try {
     setConfig(await invoke("get_config"));
   } catch (err) {
@@ -683,18 +739,36 @@ async function init() {
   }
   render();
 
+  await listen("popover-visibility", (event) => {
+    setPopoverVisible(Boolean(event.payload));
+  });
+  if (document.hasFocus() && !popoverVisible) {
+    setPopoverVisible(true);
+  }
   await listen("poll-start", () => {
     state.syncing = true;
-    document.querySelector(".pulse")?.classList.add("busy");
-    updateLive();
+    if (popoverVisible) {
+      document.querySelector(".pulse")?.classList.add("busy");
+      updateLive();
+    } else {
+      renderDirty = true;
+    }
   });
   await listen("metrics-update", (event) => {
     ingestMetrics(event.payload ?? {});
-    render();
+    if (popoverVisible) {
+      render();
+    } else {
+      renderDirty = true;
+    }
   });
   await listen("alerts-update", (event) => {
     ingestAlerts(event.payload ?? null);
-    render();
+    if (popoverVisible) {
+      render();
+    } else {
+      renderDirty = true;
+    }
   });
 
   try {
@@ -710,7 +784,6 @@ async function init() {
     console.error("Failed to load cached results:", err);
   }
   render();
-  setInterval(updateLive, 1000);
 }
 
 init();

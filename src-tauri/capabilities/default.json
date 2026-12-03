@@ -7,7 +7,6 @@
     "autostart:allow-enable",
     "autostart:allow-disable",
     "autostart:allow-is-enabled",
-    "notification:default",
-    "clipboard-manager:allow-write-text"
+    "notification:default"
   ]
 }

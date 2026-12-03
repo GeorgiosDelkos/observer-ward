@@ -9,12 +9,14 @@ use serde::Serialize;
 
 use super::K8sError;
 
-/// What the add-server form needs from a kubeconfig: which contexts exist
-/// and which one kubectl would pick by default.
+/// What the add-server form needs from a kubeconfig: which contexts exist,
+/// which one kubectl would pick by default, and which ones authenticate via
+/// an exec credential plugin (such as `kubectl-bao` / `OpenBao`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct KubeconfigSummary {
     pub(crate) contexts: Vec<String>,
     pub(crate) current_context: Option<String>,
+    pub(crate) exec_contexts: Vec<String>,
 }
 
 const DEFAULT_KUBECONFIG_LABEL: &str = "default kubeconfig ($KUBECONFIG or ~/.kube/config)";
@@ -84,10 +86,32 @@ pub(crate) async fn build_config(
 }
 
 fn summarize(kubeconfig: &Kubeconfig) -> KubeconfigSummary {
+    let contexts: Vec<String> = kubeconfig.contexts.iter().map(|c| c.name.clone()).collect();
+    let exec_contexts = contexts
+        .iter()
+        .filter(|name| super::exec_auth::uses_plugin(kubeconfig, name))
+        .cloned()
+        .collect();
     KubeconfigSummary {
-        contexts: kubeconfig.contexts.iter().map(|c| c.name.clone()).collect(),
+        contexts,
         current_context: kubeconfig.current_context.clone(),
+        exec_contexts,
     }
+}
+
+/// Default namespace set on `context` in `kubeconfig`, if any and non-empty.
+pub(crate) fn context_namespace(kubeconfig: &Kubeconfig, context: &str) -> Option<String> {
+    kubeconfig
+        .contexts
+        .iter()
+        .find(|c| c.name == context)?
+        .context
+        .as_ref()?
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|ns| !ns.is_empty())
+        .map(str::to_string)
 }
 
 /// Fail when `context` is not defined in `kubeconfig`. The error lists the
@@ -255,6 +279,47 @@ current-context: "hippius"
 
         assert_eq!(summary.contexts, vec!["hippius", "staging"]);
         assert_eq!(summary.current_context.as_deref(), Some("hippius"));
+        assert_eq!(summary.exec_contexts, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn inspect_identifies_exec_auth_contexts_and_default_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_kubeconfig(
+            &dir,
+            r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: { server: "https://example.invalid" }
+users:
+- name: bao
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: kubectl-bao
+- name: static
+  user: { token: "t" }
+contexts:
+- name: prod-bao
+  context: { cluster: c, user: bao, namespace: app }
+- name: prod-static
+  context: { cluster: c, user: static }
+current-context: prod-bao
+"#,
+        );
+
+        let summary = inspect(Some(path.clone())).await.expect("inspect");
+        assert_eq!(summary.contexts, vec!["prod-bao", "prod-static"]);
+        assert_eq!(summary.exec_contexts, vec!["prod-bao"]);
+
+        let kc = load(Some(&path)).expect("load");
+        assert_eq!(
+            super::context_namespace(&kc, "prod-bao").as_deref(),
+            Some("app")
+        );
+        assert_eq!(super::context_namespace(&kc, "prod-static"), None);
     }
 
     #[tokio::test]

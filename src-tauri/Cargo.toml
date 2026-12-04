@@ -115,7 +115,23 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 
 [dev-dependencies]
 tempfile = "3.25"
-proptest = "1"
+# default-features = false drops `fork`, `timeout`, and `bit-set`
+# (rusty-fork, wait-timeout, quick-error, borsh/borsh-derive) while keeping
+# `std` (including regex string strategies).
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[profile.dev]
+# Keep file:line backtraces while dropping full DWARF type/variable tables
+# that bloat target/debug rlibs, test binaries, and incremental caches.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Third-party crates do not need debuginfo in local dev or test builds.
+debug = false
+
+[profile.dev.build-override]
+# Build scripts and proc-macros do not need debuginfo in dev or test builds.
+debug = false
 
 [profile.release]
 # Optimize aggressively for binary size and strip all debug/unwind metadata.

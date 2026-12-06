@@ -4,15 +4,22 @@ import { beforeEach, test } from "node:test";
 import {
   attention,
   clusterLevel,
+  dismissAllNotifications,
+  dismissNotification,
   displayName,
   hasResources,
+  ingestAlerts,
   ingestMetrics,
   isAutoDiscover,
+  isDismissed,
   metricsOf,
   namespaceLevel,
   recentlyRestarted,
   resourceCount,
+  restoreAllNotifications,
+  restoreNotification,
   setConfig,
+  splitNotifications,
   state,
   workloads,
 } from "../../ui/js/model.js";
@@ -72,8 +79,10 @@ const host = { kind: "ssh", name: "bastion", status: "online", metrics: { cpu_pe
 
 beforeEach(() => {
   state.reports = new Map();
+  state.alerts = null;
   state.history.clear();
   state.restarts.clear();
+  state.dismissed.clear();
   setConfig({
     servers: [
       {
@@ -332,4 +341,83 @@ test("config display_name and custom thresholds flow into health and attention",
   });
   assert.equal(clusterLevel("prod"), "warn");
   assert.equal(attention()[0].title, "Prod Bastion is offline");
+});
+
+test("notifications can be acknowledged, restored, and pruned when resolved", () => {
+  const namespaces = [{ name: "s3", pods: [pod("db-0", { status: "CrashLoopBackOff" })] }];
+  const nodes = [node("n1", { problems: ["DiskPressure"] })];
+  ingestMetrics({ servers: [cluster({ nodes, namespaces })] });
+
+  const items = attention();
+  assert.equal(items.length, 2);
+  assert.ok(items.every((i) => typeof i.id === "string" && i.id.length > 0));
+  assert.deepEqual(items.map((i) => i.category), ["Node", "Pod"]);
+
+  dismissNotification(items[0].id);
+  assert.equal(isDismissed(items[0].id), true);
+  let split = splitNotifications(attention());
+  assert.equal(split.active.length, 1);
+  assert.equal(split.dismissed.length, 1);
+  assert.equal(split.dismissed[0].title, "n1: DiskPressure");
+
+  // Resolving the node pressure prunes its dismissed id; a later recurrence resurfaces as active.
+  ingestMetrics({ servers: [cluster({ nodes: [node("n1")], namespaces })] });
+  assert.equal(isDismissed(items[0].id), false);
+  ingestMetrics({ servers: [cluster({ nodes, namespaces })] });
+  split = splitNotifications(attention());
+  assert.equal(split.active.length, 2);
+  assert.equal(split.dismissed.length, 0);
+
+  // Bulk dismiss and restore.
+  dismissAllNotifications();
+  split = splitNotifications(attention());
+  assert.equal(split.active.length, 0);
+  assert.equal(split.dismissed.length, 2);
+
+  restoreNotification(items[1].id);
+  split = splitNotifications(attention());
+  assert.equal(split.active.length, 1);
+  assert.equal(split.dismissed.length, 1);
+
+  restoreAllNotifications();
+  split = splitNotifications(attention());
+  assert.equal(split.active.length, 2);
+  assert.equal(split.dismissed.length, 0);
+});
+
+test("an acknowledged pod restart resurfaces if the pod restarts again", () => {
+  const at = (count) => [{ name: "s3", pods: [pod("gw-1", { restart_count: count })] }];
+  ingestMetrics({ servers: [cluster({ namespaces: at(1) })] });
+  ingestMetrics({ servers: [cluster({ namespaces: at(2) })] });
+
+  const [first] = attention();
+  dismissNotification(first.id);
+  assert.equal(splitNotifications().active.length, 0);
+
+  ingestMetrics({ servers: [cluster({ namespaces: at(3) })] });
+  const split = splitNotifications();
+  assert.equal(split.active.length, 1);
+  assert.equal(split.active[0].title, "gw-1 restarted 3 times");
+  assert.equal(split.dismissed.length, 0);
+});
+
+test("Grafana alerts have stable ids and prune when cleared", () => {
+  setConfig({
+    servers: [],
+    grafana: { enabled: true, url: "https://grafana.internal" },
+  });
+  ingestAlerts({
+    alerts: [
+      { fingerprint: "fp-1", name: "HighErrorRate", severity: "critical", state: "active", summary: "5xx > 2%" },
+      { fingerprint: "fp-2", name: "SlowQuery", severity: "warning", state: "active", summary: "p99 > 1s" },
+    ],
+  });
+  const items = attention();
+  assert.deepEqual(items.map((i) => i.id), ["grafana:fp-1:critical", "grafana:fp-2:warning"]);
+
+  dismissNotification("grafana:fp-1:critical");
+  assert.equal(splitNotifications().active.length, 1);
+
+  ingestAlerts({ alerts: [] });
+  assert.equal(isDismissed("grafana:fp-1:critical"), false);
 });

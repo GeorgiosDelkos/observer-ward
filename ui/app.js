@@ -5,6 +5,8 @@ import { escapeHtml, percentText } from "./js/format.js";
 import { mountAdd, mountEdit, mountSettings } from "./js/forms.js";
 import {
   attention,
+  dismissAllNotifications,
+  dismissNotification,
   displayName,
   errorOf,
   hasCapacity,
@@ -14,8 +16,11 @@ import {
   ingestMetrics,
   isAutoDiscover,
   metricsOf,
+  restoreAllNotifications,
+  restoreNotification,
   serverConfig,
   setConfig,
+  splitNotifications,
   state,
 } from "./js/model.js";
 import {
@@ -26,6 +31,8 @@ import {
   homeTop,
   namespacePage,
   namespaceTop,
+  notificationsPage,
+  notificationsTop,
   subTop,
   updateLive,
 } from "./js/view.js";
@@ -64,15 +71,15 @@ const nav = {
   edit: null,
   tab: "nodes",
   open: null,
-  allIssues: false,
+  notifFilter: "all",
   filter: "",
   filterOpen: false,
   back: null,
 };
 
-const DEPTH = { home: 0, cluster: 1, settings: 1, add: 2, edit: 2, namespace: 2 };
+const DEPTH = { home: 0, notifications: 1, cluster: 1, settings: 1, add: 2, edit: 2, namespace: 2 };
 const FORM_PAGES = new Set(["add", "edit", "settings"]);
-const FILTER_PAGES = new Set(["cluster", "namespace"]);
+const FILTER_PAGES = new Set(["cluster", "namespace", "notifications"]);
 
 /** Whether the tray popover is currently visible; the window starts hidden. */
 let popoverVisible = false;
@@ -115,16 +122,17 @@ function render({ direction = null } = {}) {
   validateNav();
   syncFilterBar();
   const issues = attention();
+  const { active, dismissed } = splitNotifications(issues);
   const focus = direction ? null : focusKey(document.activeElement);
   const editing = Boolean(els.win.querySelector("input.rename"));
   if (!FORM_PAGES.has(nav.page) && !editing) {
     const scroll = direction ? 0 : els.page.scrollTop;
-    els.top.innerHTML = topHtml();
-    els.content.innerHTML = pageHtml(issues);
+    els.top.innerHTML = topHtml(active, dismissed);
+    els.content.innerHTML = pageHtml(active, dismissed);
     els.page.scrollTop = scroll;
   }
-  els.bottom.innerHTML = bottom(issues);
-  els.win.classList.toggle("troubled", issues.some((i) => i.level === "crit"));
+  els.bottom.innerHTML = bottom(active, dismissed, nav.page);
+  els.win.classList.toggle("troubled", active.some((i) => i.level === "crit"));
   if (direction) {
     animate(direction);
     if (!FORM_PAGES.has(nav.page)) {
@@ -134,7 +142,7 @@ function render({ direction = null } = {}) {
     restoreFocus(focus);
   }
   resize();
-  // A row opened by navigation (an attention item, a node cell) may sit
+  // A row opened by navigation (a notification item, a node cell) may sit
   // below the fold; bring it into view once the window has its height.
   if (direction && nav.open) {
     const item = els.content.querySelector(`[data-key="${CSS.escape(nav.open)}"]`)?.closest(".item");
@@ -143,7 +151,7 @@ function render({ direction = null } = {}) {
 }
 
 /** Attributes that, with `data-action`, identify a control across renders. */
-const FOCUS_IDS = ["key", "cluster", "namespace", "tab", "host", "pod", "previous"];
+const FOCUS_IDS = ["key", "cluster", "namespace", "tab", "host", "pod", "previous", "id", "sev"];
 
 /** A selector for the focused control, or null when focus is elsewhere. */
 function focusKey(el) {
@@ -173,25 +181,29 @@ function scrollPageTo(el) {
   els.page.scrollTop += target.top - page.top - 8;
 }
 
-function topHtml() {
+function topHtml(active, dismissed) {
   switch (nav.page) {
+    case "notifications":
+      return notificationsTop(nav, active, dismissed);
     case "cluster":
       return clusterTop(nav);
     case "namespace":
       return namespaceTop(nav);
     default:
-      return homeTop();
+      return homeTop(active);
   }
 }
 
-function pageHtml(issues) {
+function pageHtml(active, dismissed) {
   switch (nav.page) {
+    case "notifications":
+      return notificationsPage(nav, active, dismissed);
     case "cluster":
       return clusterPage(nav);
     case "namespace":
       return namespacePage(nav);
     default:
-      return homePage(nav, issues);
+      return homePage();
   }
 }
 
@@ -201,8 +213,12 @@ function validateNav() {
     Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
     return;
   }
-  if (nav.cluster && !serverConfig(nav.cluster) && nav.page !== "settings") {
-    Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
+  if (nav.cluster && !serverConfig(nav.cluster)) {
+    if (nav.page === "settings" || nav.page === "notifications") {
+      Object.assign(nav, { cluster: null, namespace: null, back: "home" });
+    } else {
+      Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
+    }
   }
   if (nav.page === "namespace") {
     const configured = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
@@ -244,6 +260,8 @@ function syncFilterBar() {
     const defaultToRes = ns?.pods === null && withRes && nav.tab !== "pods";
     const showingRes = withRes && (nav.tab === "resources" || defaultToRes);
     placeholder = showingRes ? "Filter resources…" : "Filter pods…";
+  } else if (nav.page === "notifications") {
+    placeholder = "Filter notifications…";
   }
   els.filterInput.placeholder = placeholder;
 }
@@ -281,7 +299,7 @@ function resize() {
 function go(next) {
   const from = nav.page;
   const tabDefault = next.page === "namespace" && !next.tab ? { tab: null } : {};
-  Object.assign(nav, { open: null, allIssues: false, filter: "", filterOpen: false }, tabDefault, next);
+  Object.assign(nav, { open: null, notifFilter: "all", filter: "", filterOpen: false }, tabDefault, next);
   closeMenu();
   const direction = DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back";
   if (nav.page === "add") {
@@ -332,6 +350,7 @@ function goBack() {
     case "add":
     case "edit":
     case "settings":
+    case "notifications":
       go({ page: nav.back ?? "home", edit: null });
       break;
     default:
@@ -343,6 +362,41 @@ function goBack() {
 
 const actions = {
   back: () => goBack(),
+  notifications: () => {
+    if (nav.page !== "notifications") {
+      go({ page: "notifications", back: FORM_PAGES.has(nav.page) ? "home" : nav.page });
+    }
+  },
+  "notif-filter": (el) => {
+    nav.notifFilter = el.dataset.sev;
+    render();
+  },
+  "toggle-filter": () => {
+    if (nav.filterOpen || nav.filter) {
+      clearFilter();
+    } else {
+      nav.filterOpen = true;
+      render();
+      els.filterInput.focus();
+      els.filterInput.select();
+    }
+  },
+  dismiss: (el) => {
+    dismissNotification(el.dataset.id);
+    render();
+  },
+  "dismiss-all": () => {
+    dismissAllNotifications();
+    render();
+  },
+  restore: (el) => {
+    restoreNotification(el.dataset.id);
+    render();
+  },
+  "restore-all": () => {
+    restoreAllNotifications();
+    render();
+  },
   add: () => go({ page: "add", cluster: null, back: nav.page === "home" ? "home" : nav.page }),
   watch: (el) => go({ page: "add", cluster: el.dataset.cluster, back: "cluster" }),
   settings: () => go({ page: "settings", back: FORM_PAGES.has(nav.page) ? "home" : nav.page }),
@@ -356,10 +410,6 @@ const actions = {
   },
   toggle: (el) => {
     nav.open = nav.open === el.dataset.key ? null : el.dataset.key;
-    render();
-  },
-  "all-issues": () => {
-    nav.allIssues = true;
     render();
   },
   "open-url": (el) => invoke("open_url", { url: el.dataset.url }).catch(report),

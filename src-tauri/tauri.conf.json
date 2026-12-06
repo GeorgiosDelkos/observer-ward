@@ -43,7 +43,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVGMzBBMDA1MDlDRkM2RDIKUldUU3hzOEpCYUF3NzdCRXdpWW5ZclJmU3JkcCtiNWY5NnVpd1ZEU1g3UlA1Zm1taW1DZWw1bEcK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNERjg2RjM0MjU2MDM1MEMKUldRTU5XQWxORy80UGFXNWc3YVJZNXpPTXg0ZjZsQWJ0VWNVdDNFb1pkQzgydy8xWC9ZelZaZlAK",
       "endpoints": [
         "https://github.com/GeorgiosDelkos/observer-ward/releases/latest/download/latest.json"
       ],

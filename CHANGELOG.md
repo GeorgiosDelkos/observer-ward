@@ -8,8 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Dedicated **Notifications** view (opened via a severity-badged bell button in the Overview header or the clickable issues pill in the footer): groups active issues into **Critical** and **Warning** sections with severity filter tabs (`All` / `Critical` / `Warning`), inline quick filtering (`/` or search toggle), click-to-jump navigation that returns to Notifications on Back, and per-item or bulk **Acknowledge** / **Restore** actions (preserved across transient offline/Grafana blips and pruned automatically once resolved)
 - A cluster can read node disk, node and pod network, and PVC usage from a Prometheus inside it (`prometheus: "namespace/service:port"` on the cluster, the port a number or a name, set from the cluster menu with "Prometheus…" or the `set_prometheus` command), through the API server's service proxy. It needs `services/proxy` in that namespace instead of `nodes/proxy`. A malformed value in the file is ignored with a warning, not a reason to set the config aside
-- Night Glass popover: overview (attention list, cluster rings with requested capacity, node matrix, namespace rows, hosts), cluster page (sparkline history, nodes with conditions and their pods, namespaces), and namespace page (pods grouped by workload with a ready count); native macOS blur behind the window, bundled Geist fonts
+- Night Glass popover: overview (cluster rings with requested capacity, node matrix, namespace rows, hosts), notifications page, cluster page (sparkline history, nodes with conditions and their pods, namespaces), and namespace page (pods grouped by workload with a ready count); native macOS blur behind the window, bundled Geist fonts
 - Add form picks namespaces from the cluster (`list_namespaces` command) and can watch another namespace of an existing cluster
 - UI unit tests for the model and formatting, run in CI with `node --test`
 - Per-node reports: ready, cordoned, pressure conditions, roles, kubelet version, allocatable, and CPU/memory/disk usage; a node at a threshold now notifies on its own and colours the tray (one-node clusters count once, as the cluster)
@@ -24,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Removed the inline attention card from the top of the Overview page in favor of the dedicated Notifications view, keeping the main dashboard focused on cluster and host metrics
 - A Kubernetes entry is one cluster watching several namespaces (`namespaces`, each with its own `hidden`); entries sharing a kubeconfig context merge on load, and adding a known context adds its namespace to that cluster. Nodes are polled once per cluster instead of once per namespace
 - `metrics-update` cluster payload: `nodes`, `namespaces` (each with `pods`), and `requested` replace `pods` and `node_count`; notification labels are `cluster node <name>` and `cluster/namespace/pod`
 - `hide_workload`, `show_workload` and `open_pod_logs` take a `namespace`

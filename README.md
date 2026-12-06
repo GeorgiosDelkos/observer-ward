@@ -12,10 +12,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/hero.jpg" alt="Three Observer Ward popovers on a dark desktop: the overview with an attention list, CPU, memory and disk rings and a node matrix; a cluster page with usage history and a node list; a namespace page with pods grouped by workload and one pod opened" width="100%">
+  <img src="docs/images/hero.jpg" alt="Three Observer Ward popovers on a dark desktop: the overview with CPU, memory and disk rings, a node matrix, namespaces, a host card, and a notification bell badge; the dedicated notifications view grouped by critical, warning and acknowledged items; and a namespace page with pods grouped by workload and one pod opened" width="100%">
 </p>
 
-Observer Ward lives in the menu bar, with no Dock icon. It polls your clusters and hosts in the background and shows what needs a look first: a node under disk pressure, a pod that keeps restarting, a host near capacity, a firing Grafana alert. Click the tray icon for the popover; click away to dismiss it. The tray icon changes colour when something crosses a threshold, so you can tell without opening anything.
+Observer Ward lives in the menu bar, with no Dock icon. It polls your clusters and hosts in the background and collects what needs a look in a dedicated Notifications view: a node under disk pressure, a pod that keeps restarting, a host near capacity, a firing Grafana alert. Click the tray icon for the popover; click away to dismiss it. The tray icon changes colour when something crosses a threshold, so you can tell without opening anything.
 
 Built with [Tauri](https://tauri.app/) 2, Rust and plain JavaScript. The frontend has no bundler and no framework.
 
@@ -23,18 +23,24 @@ Built with [Tauri](https://tauri.app/) 2, Rust and plain JavaScript. The fronten
 
 <table>
   <tr>
-    <td width="33%" valign="top"><img src="docs/images/overview.jpg" alt="Overview page"></td>
-    <td width="33%" valign="top"><img src="docs/images/cluster.jpg" alt="Cluster page"></td>
-    <td width="33%" valign="top"><img src="docs/images/namespace.jpg" alt="Namespace page"></td>
+    <td width="50%" valign="top"><img src="docs/images/overview.jpg" alt="Overview page"></td>
+    <td width="50%" valign="top"><img src="docs/images/notifications.jpg" alt="Notifications page"></td>
   </tr>
   <tr>
-    <td valign="top"><b>Overview</b><br>Anything that needs attention, then one card per cluster (rings for CPU, memory and disk; the faint arc is what pods have requested), one cell per node, and a row per watched namespace. SSH hosts follow.</td>
+    <td valign="top"><b>Overview</b><br>A clean view of your counters: one card per cluster (rings for CPU, memory and disk; the faint arc is what pods have requested), one cell per node, and a row per watched namespace, followed by SSH hosts. The header bell badge and footer issues pill surface active alerts without cluttering the dashboard.</td>
+    <td valign="top"><b>Notifications</b><br>Active issues grouped into <b>Critical</b> and <b>Warning</b> with severity tabs, inline search (<code>/</code>), click-to-jump navigation to the affected node, pod, or Grafana alert, and per-item or bulk <b>Acknowledge</b> and <b>Restore</b>.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/cluster.jpg" alt="Cluster page"></td>
+    <td width="50%" valign="top"><img src="docs/images/namespace.jpg" alt="Namespace page"></td>
+  </tr>
+  <tr>
     <td valign="top"><b>Cluster</b><br>Usage over the last polls, with requested capacity. Every node with its health, roles, kubelet version, usage and the pods it runs, or the list of watched namespaces.</td>
-    <td valign="top"><b>Namespace</b><br>Pods grouped by the workload that owns them, with a ready count. Open a pod for its usage against its limits (or its node, for a pod without limits), node, volume, network, last event, logs, and a button to hide it.</td>
+    <td valign="top"><b>Namespace</b><br>Pods grouped by the workload that owns them, with a ready count. Open a pod for its usage against its limits (or its node, for a pod without limits), node, volume, network, last event, current and previous logs, and a button to hide it.</td>
   </tr>
 </table>
 
-**Needs attention** collects offline sources, nodes that are not ready or under pressure, pods that are failing or that the app saw restart in the last hour, anything at 85% or more, and firing Grafana alerts. Each item opens the page that shows it.
+**Notifications** collects offline sources, nodes that are not ready or under pressure, degraded workloads, pending or lost volumes, pods that are failing or that the app saw restart in the last hour, anything at 85% or more, and firing Grafana alerts. Click any item to jump straight to the page that shows it, or acknowledge it to mute it until the issue clears and recurs.
 
 Colour only ever means state: green below 60%, amber from 60%, red from 85%.
 
@@ -44,8 +50,8 @@ Colour only ever means state: green below 60%, amber from 60%, red from 85%.
 
 - **Kubernetes:** one entry per cluster, watching any number of namespaces. Cluster totals and requested capacity, per-node health (ready, cordoned, memory, disk and PID pressure) and usage, and per-pod metrics grouped by workload (restarts, age, PVC usage, latest event).
 - **SSH hosts:** CPU, memory, disk and network over key-based or `ssh-agent` SSH.
-- **Grafana alerts:** firing alerts in the attention list, with native notifications. The API token stays in the macOS Keychain.
-- **Notifications:** optional native notifications when a cluster, node, pod or host crosses a threshold.
+- **Grafana alerts:** firing alerts in the Notifications view (with a link to open them in the browser) and optional native notifications. The API token stays in the macOS Keychain.
+- **Notifications:** dedicated in-app Notifications view (opened from the header bell badge or the footer issues pill) with severity grouping, quick filtering, and acknowledge/restore, plus optional native macOS notifications when a cluster, node, pod or host crosses a threshold.
 - **Hide noise:** hide a workload (Deployment, StatefulSet, DaemonSet, CronJob, Argo Rollout) so its pods leave the list, the tray icon and notifications. It stays hidden across restarts and rollouts.
 - **Two poll rates:** fast while the popover is open, slow while it is hidden. Unreachable targets back off instead of being retried every poll, and connections are reused across polls.
 - **Open at login**, if you want it.
@@ -109,7 +115,7 @@ Password authentication is not supported. The remote Linux host must provide `/p
 
 1. In Grafana, create a service-account token that can read alerts.
 2. Open **Settings**, turn on **Show firing alerts**, enter the base URL and paste the token.
-3. Save. Firing alerts appear under **Needs attention** on the next poll.
+3. Save. Firing alerts appear in the **Notifications** view on the next poll.
 
 The token is stored in the macOS Keychain, never in `config.json`. Observer Ward only reads alerts; it never silences them. Alerts must be Grafana-managed (the client calls `/api/alertmanager/grafana/api/v2/alerts`). The URL must use `https://`, except for `localhost` and loopback addresses, because every request carries the token. To rotate the token, paste the new one in Settings and save.
 
@@ -186,7 +192,7 @@ observer-ward/
 │       ├── k8s.rs / k8s/       # Per-cluster collector: nodes, requests, pods per namespace
 │       ├── ssh.rs / ssh/       # SSH session, TOFU, command parsers
 │       └── grafana.rs          # Grafana Alertmanager alerts
-├── tests/ui/               # Node tests for the UI model and formatting
+├── tests/ui/               # Node tests for the UI model, views and formatting
 └── ui/                     # Vanilla JS / HTML / CSS, native ES modules
     ├── index.html
     ├── app.js              # Navigation, actions, menus, sheets, Tauri events
@@ -194,9 +200,9 @@ observer-ward/
     ├── fonts/              # Geist and Geist Mono (OFL), bundled for the CSP
     └── js/
         ├── format.js       # Number, size, age and name formatting
-        ├── model.js        # State, history, restarts, health, attention list
-        ├── view.js         # Overview, cluster and namespace pages
-        └── forms.js        # Add and settings pages
+        ├── model.js        # State, history, restarts, health, notifications
+        ├── view.js         # Overview, notifications, cluster and namespace pages
+        └── forms.js        # Add, edit and settings pages
 ```
 
 The poll loop collects every server in parallel, then emits Tauri events. The UI folds them into its model and re-renders the current page.

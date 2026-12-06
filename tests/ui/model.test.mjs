@@ -421,3 +421,101 @@ test("Grafana alerts have stable ids and prune when cleared", () => {
   ingestAlerts({ alerts: [] });
   assert.equal(isDismissed("grafana:fp-1:critical"), false);
 });
+
+test("transient offline blips and Grafana errors preserve acknowledgements; removal prunes them", () => {
+  setConfig({
+    servers: [
+      {
+        type: "k8s",
+        name: "prod",
+        context: "prod",
+        kubeconfig: null,
+        namespaces: [{ name: "s3" }],
+      },
+    ],
+    grafana: { enabled: true, url: "https://grafana.internal" },
+  });
+  const nodes = [node("n1", { problems: ["MemoryPressure", "DiskPressure"] })];
+  ingestMetrics({ servers: [cluster({ nodes, namespaces: [{ name: "s3", pods: [pod("api-1")] }] })] });
+  ingestAlerts({
+    alerts: [
+      { fingerprint: "fp-1", name: "High5xx", severity: "critical", state: "active", summary: "err" },
+    ],
+  });
+
+  const [nodeItem, alertItem] = attention();
+  dismissNotification(nodeItem.id);
+  dismissNotification(alertItem.id);
+  assert.equal(splitNotifications().active.length, 0);
+
+  // Brief cluster offline blip + Grafana fetch error must not forget prior acknowledgements.
+  ingestMetrics({ servers: [{ kind: "k8s", name: "prod", status: "offline", error: "timeout" }] });
+  ingestAlerts({ source_error: "502 bad gateway", alerts: [] });
+  assert.equal(isDismissed(nodeItem.id), true);
+  assert.equal(isDismissed(alertItem.id), true);
+
+  // Cluster returns online with conditions in a different order; ID stays stable and acknowledged.
+  const reorderedNodes = [node("n1", { problems: ["DiskPressure", "MemoryPressure"] })];
+  ingestMetrics({ servers: [cluster({ nodes: reorderedNodes, namespaces: [{ name: "s3", pods: [pod("api-1")] }] })] });
+  ingestAlerts({
+    alerts: [
+      { fingerprint: "fp-1", name: "High5xx", severity: "critical", state: "active", summary: "err" },
+    ],
+  });
+  assert.equal(splitNotifications().active.length, 0);
+  assert.equal(splitNotifications().dismissed.length, 2);
+
+  // Removing the cluster and disabling Grafana prunes acknowledgements immediately.
+  setConfig({ servers: [], grafana: null });
+  assert.equal(state.dismissed.size, 0);
+});
+
+test("critical pod usage takes precedence over recent restart warning, and subset dismiss/restore works", () => {
+  const mk = (count, cpu) => [{
+    name: "s3",
+    pods: [
+      pod("hot-1", {
+        restart_count: count,
+        usage: { cpu_percent: cpu, memory_percent: 10, disk_percent: 0, cpu_millicores: 900, memory_bytes: 1 },
+      }),
+      pod("restart-1", { restart_count: count }),
+    ],
+  }];
+  ingestMetrics({ servers: [cluster({ namespaces: mk(1, 95) })] });
+  ingestMetrics({ servers: [cluster({ namespaces: mk(2, 95) })] });
+
+  const items = attention();
+  assert.equal(items.length, 2);
+  assert.equal(items[0].level, "crit");
+  assert.equal(items[0].title, "hot-1 is near its ceiling");
+  assert.equal(items[1].level, "warn");
+  assert.equal(items[1].title, "restart-1 restarted 2 times");
+
+  // Dismiss only warnings (subset).
+  dismissAllNotifications(items.filter((i) => i.level === "warn"));
+  let split = splitNotifications();
+  assert.deepEqual(split.active.map((i) => i.level), ["crit"]);
+  assert.deepEqual(split.dismissed.map((i) => i.level), ["warn"]);
+
+  // Restore subset.
+  restoreAllNotifications(split.dismissed);
+  split = splitNotifications();
+  assert.equal(split.active.length, 2);
+  assert.equal(split.dismissed.length, 0);
+});
+
+test("fingerprint-less duplicate Grafana alerts receive distinct ids", () => {
+  setConfig({
+    servers: [],
+    grafana: { enabled: true, url: "https://grafana.internal" },
+  });
+  ingestAlerts({
+    alerts: [
+      { name: "DiskFull", severity: "warning", state: "active", summary: "node-a" },
+      { name: "DiskFull", severity: "warning", state: "active", summary: "node-b" },
+      { name: "DiskFull", severity: "warning", state: "active", summary: "node-b" },
+    ],
+  });
+  const ids = attention().map((i) => i.id);
+  assert.equal(new Set(ids).size, 3);
+});

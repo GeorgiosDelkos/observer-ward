@@ -157,13 +157,23 @@ export function bottom(active, dismissed = [], currentPage = "home") {
     : dismissed.length > 0
       ? `all clear (${dismissed.length} ack)`
       : "all clear";
+  const ariaLabel = count > 0
+    ? `Notifications: ${count} active ${count === 1 ? "issue" : "issues"}`
+    : dismissed.length > 0
+      ? `Notifications: all clear, ${dismissed.length} acknowledged`
+      : "Notifications: all clear";
   const dotEl = count > 0 ? `<span class="foot-dot${tone}" aria-hidden="true"></span>` : "";
-  const current = currentPage === "notifications" ? ' aria-current="page"' : "";
-  const title = count > 0 ? `Open notifications (${issuesText})` : "Open notifications";
+  const isNotif = currentPage === "notifications";
+  const current = isNotif ? ' aria-current="page"' : "";
+  const title = isNotif
+    ? "Viewing notifications"
+    : count > 0
+      ? `Open notifications (${issuesText})`
+      : "Open notifications";
   return `<span class="foot-left">
       <span class="foot-text">${sourcesText}</span>
       <span class="foot-sep" aria-hidden="true">·</span>
-      <button class="foot-issues${tone}" data-action="notifications" title="${title}"${current}>${dotEl}${issuesText}</button>
+      <button class="foot-issues${tone}" data-action="notifications" data-slot="bottom" aria-label="${ariaLabel}" title="${title}"${current}>${dotEl}${issuesText}</button>
     </span>
     <span class="foot-actions">
       <button class="round" data-action="settings" aria-label="Settings" title="Settings">${ICONS.gear}</button>
@@ -188,7 +198,7 @@ function bellButton(active) {
   const label = count === 0
     ? "Notifications (all clear)"
     : `Notifications (${count} ${count === 1 ? "issue" : "issues"})`;
-  return `<button class="round bell${tone}" data-action="notifications" aria-label="${label}" title="${label}">${ICONS.bell}${badge}</button>`;
+  return `<button class="round bell${tone}" data-action="notifications" data-slot="top" aria-label="${label}" title="${label}">${ICONS.bell}${badge}</button>`;
 }
 
 export function homePage() {
@@ -219,15 +229,41 @@ function sectionLabel(text, count, tone = "") {
 
 // ── Notifications ───────────────────────────────
 
+function matchesNotification(item, term) {
+  const severity = item.level === "crit" ? "critical" : "warning";
+  return (item.title ?? "").toLowerCase().includes(term)
+    || (item.detail ?? "").toLowerCase().includes(term)
+    || (item.category ?? "").toLowerCase().includes(term)
+    || severity.includes(term);
+}
+
+/**
+ * Filter active and acknowledged notifications using the active severity tab
+ * and inline search term. Shared by the page, header bulk controls, and actions.
+ */
+export function filterNotifications(nav, active, dismissed) {
+  const term = (nav.filter ?? "").trim().toLowerCase();
+  const sev = active.length > 0 ? (nav.notifFilter ?? "all") : "all";
+  const critAll = active.filter((i) => i.level === "crit");
+  const warnAll = active.filter((i) => i.level === "warn");
+  const byTerm = (list) => (term ? list.filter((i) => matchesNotification(i, term)) : list);
+  const crit = sev === "warn" ? [] : byTerm(critAll);
+  const warn = sev === "crit" ? [] : byTerm(warnAll);
+  const visibleActive = [...crit, ...warn];
+  const bySev = (list) => (sev === "all" ? list : list.filter((i) => i.level === sev));
+  const shownDismissed = byTerm(bySev(dismissed));
+  const filtered = Boolean(term) || sev !== "all";
+  return { term, sev, critAll, warnAll, crit, warn, visibleActive, shownDismissed, filtered };
+}
+
 export function notificationsTop(nav, active, dismissed) {
-  const crit = active.filter((i) => i.level === "crit").length;
-  const warn = active.length - crit;
+  const { critAll, warnAll, visibleActive, filtered } = filterNotifications(nav, active, dismissed);
   const subParts = [];
-  if (crit > 0) {
-    subParts.push(`${crit} critical`);
+  if (critAll.length > 0) {
+    subParts.push(`${critAll.length} critical`);
   }
-  if (warn > 0) {
-    subParts.push(`${warn} ${warn === 1 ? "warning" : "warnings"}`);
+  if (warnAll.length > 0) {
+    subParts.push(`${warnAll.length} ${warnAll.length === 1 ? "warning" : "warnings"}`);
   }
   if (subParts.length === 0) {
     subParts.push("All clear");
@@ -236,27 +272,20 @@ export function notificationsTop(nav, active, dismissed) {
     subParts.push(`${dismissed.length} ack`);
   }
   const hasAny = active.length > 0 || dismissed.length > 0;
-  const filtering = Boolean(nav.filterOpen || nav.filter);
+  const filtering = hasAny && Boolean(nav.filterOpen || nav.filter);
   const filterBtn = hasAny
     ? `<button class="round${filtering ? " active" : ""}" data-action="toggle-filter" aria-label="Filter notifications" aria-pressed="${filtering}" title="Filter notifications (/)">${ICONS.search}</button>`
     : "";
-  const bulkBtn = active.length > 0
-    ? `<button class="round" data-action="dismiss-all" aria-label="Acknowledge all notifications" title="Acknowledge all">${ICONS.checkAll}</button>`
-    : dismissed.length > 0
-      ? `<button class="round" data-action="restore-all" aria-label="Restore acknowledged notifications" title="Restore all">${ICONS.restore}</button>`
-      : "";
+  const ackLabel = filtered ? "Acknowledge shown notifications" : "Acknowledge all notifications";
+  const ackTitle = filtered ? "Acknowledge shown" : "Acknowledge all";
+  const bulkBtn = visibleActive.length > 0
+    ? `<button class="round" data-action="dismiss-all" aria-label="${ackLabel}" title="${ackTitle}">${ICONS.checkAll}</button>`
+    : "";
   return subTop({
     title: "Notifications",
     sub: subParts.join(" · "),
     action: `${filterBtn}${bulkBtn}`,
   });
-}
-
-function matchesNotification(item, term) {
-  return item.title.toLowerCase().includes(term)
-    || item.detail.toLowerCase().includes(term)
-    || (item.category ?? "").toLowerCase().includes(term)
-    || item.level.includes(term);
 }
 
 export function notificationsPage(nav, active, dismissed) {
@@ -268,10 +297,8 @@ export function notificationsPage(nav, active, dismissed) {
     </div>`;
   }
 
-  const term = (nav.filter ?? "").trim().toLowerCase();
-  const sev = nav.notifFilter ?? "all";
-  const critAll = active.filter((i) => i.level === "crit");
-  const warnAll = active.filter((i) => i.level === "warn");
+  const { term, sev, critAll, warnAll, crit, warn, shownDismissed, filtered } =
+    filterNotifications(nav, active, dismissed);
 
   const parts = [];
   if (active.length > 0) {
@@ -282,21 +309,16 @@ export function notificationsPage(nav, active, dismissed) {
     </div>`);
   }
 
-  const filterList = (list) => (term ? list.filter((i) => matchesNotification(i, term)) : list);
-  const shownCrit = sev === "warn" ? [] : filterList(critAll);
-  const shownWarn = sev === "crit" ? [] : filterList(warnAll);
-  const shownDismissed = filterList(dismissed);
-
-  if (shownCrit.length > 0) {
+  if (crit.length > 0) {
     parts.push(
-      sectionLabel("Critical", shownCrit.length, "crit"),
-      `<div class="card alert crit">${shownCrit.map((item) => notifRow(item, false)).join("")}</div>`,
+      sectionLabel("Critical", crit.length, "crit"),
+      `<div class="card alert crit">${crit.map((item) => notifRow(item, false)).join("")}</div>`,
     );
   }
-  if (shownWarn.length > 0) {
+  if (warn.length > 0) {
     parts.push(
-      sectionLabel("Warning", shownWarn.length, "warn"),
-      `<div class="card alert warn">${shownWarn.map((item) => notifRow(item, false)).join("")}</div>`,
+      sectionLabel("Warning", warn.length, "warn"),
+      `<div class="card alert warn">${warn.map((item) => notifRow(item, false)).join("")}</div>`,
     );
   }
 
@@ -305,7 +327,7 @@ export function notificationsPage(nav, active, dismissed) {
       <span class="clear-badge sm" aria-hidden="true">${ICONS.check}</span>
       <span class="caught-up-txt"><b>All caught up</b><span>${dismissed.length} acknowledged ${dismissed.length === 1 ? "item" : "items"} below</span></span>
     </div>`);
-  } else if (shownCrit.length === 0 && shownWarn.length === 0 && active.length > 0) {
+  } else if (crit.length === 0 && warn.length === 0 && active.length > 0) {
     const emptyMsg = term
       ? `No active notifications match “${escapeHtml(term)}”.`
       : sev === "crit"
@@ -315,11 +337,12 @@ export function notificationsPage(nav, active, dismissed) {
   }
 
   if (shownDismissed.length > 0) {
+    const restoreLabel = filtered ? "Restore shown" : "Restore all";
     parts.push(
-      `<div class="sec"><span class="label">Acknowledged</span><button class="sec-action" data-action="restore-all">Restore all</button></div>`,
+      `<div class="sec"><span class="label">Acknowledged</span><button class="sec-action" data-action="restore-all">${restoreLabel}</button></div>`,
       `<div class="card notif-muted">${shownDismissed.map((item) => notifRow(item, true)).join("")}</div>`,
     );
-  } else if (term && shownCrit.length === 0 && shownWarn.length === 0 && active.length === 0) {
+  } else if (term && crit.length === 0 && warn.length === 0 && active.length === 0) {
     parts.push(`<div class="card"><p class="wait">No notifications match “${escapeHtml(term)}”.</p></div>`);
   }
 
@@ -332,14 +355,18 @@ function notifRow(item, isAck) {
   const clickable = Boolean(item.go || item.url);
   const tag = clickable ? "button" : "div";
   const action = item.go ? ' data-action="go"' : item.url ? ' data-action="open-url"' : "";
+  const idAttr = clickable ? ` data-id="${escapeHtml(item.id)}"` : "";
+  const externalAria = item.url && !item.go
+    ? ` aria-label="${escapeHtml(`${item.title} — ${item.detail} (opens in browser)`)}"`
+    : "";
   const trail = item.go ? ICONS.chev : item.url ? ICONS.external : "";
   const actAction = isAck ? "restore" : "dismiss";
   const actLabel = isAck ? `Restore ${item.title}` : `Acknowledge ${item.title}`;
   const actTitle = isAck ? "Restore" : "Acknowledge";
   const actIcon = isAck ? ICONS.restore : ICONS.check;
   return `<div class="n-row${isAck ? " ack" : ""}">
-    <${tag} class="n-main"${action}${go}${url}>
-      <span class="a-ico ${item.level}">${item.icon}</span>
+    <${tag} class="n-main"${action}${idAttr}${go}${url}${externalAria}>
+      <span class="a-ico ${item.level}" aria-hidden="true">${item.icon}</span>
       <span class="a-txt">
         <b title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</b>
         <span class="n-detail" title="${escapeHtml(item.detail)}">${escapeHtml(item.detail)}</span>

@@ -27,6 +27,7 @@ import {
   bottom,
   clusterPage,
   clusterTop,
+  filterNotifications,
   homePage,
   homeTop,
   namespacePage,
@@ -61,8 +62,9 @@ const els = {
 };
 
 /**
- * Where the popover is. `open` is the expanded node or pod row; `back` is
- * the page the add, edit and settings pages return to.
+ * Where the popover is. `open` is the expanded node or pod row; `backStack`
+ * stores route snapshots for detours (add, edit, settings, notifications, and
+ * jumping from a notification item) so Back returns cleanly without loops.
  */
 const nav = {
   page: "home",
@@ -74,8 +76,9 @@ const nav = {
   notifFilter: "all",
   filter: "",
   filterOpen: false,
-  back: null,
 };
+
+const backStack = [];
 
 const DEPTH = { home: 0, notifications: 1, cluster: 1, settings: 1, add: 2, edit: 2, namespace: 2 };
 const FORM_PAGES = new Set(["add", "edit", "settings"]);
@@ -120,9 +123,16 @@ function setPopoverVisible(visible) {
 function render({ direction = null } = {}) {
   renderDirty = false;
   validateNav();
-  syncFilterBar();
   const issues = attention();
   const { active, dismissed } = splitNotifications(issues);
+  if (active.length === 0) {
+    nav.notifFilter = "all";
+  }
+  if (nav.page === "notifications" && issues.length === 0 && (nav.filterOpen || nav.filter)) {
+    nav.filter = "";
+    nav.filterOpen = false;
+  }
+  syncFilterBar(issues.length > 0);
   const focus = direction ? null : focusKey(document.activeElement);
   const editing = Boolean(els.win.querySelector("input.rename"));
   if (!FORM_PAGES.has(nav.page) && !editing) {
@@ -151,7 +161,7 @@ function render({ direction = null } = {}) {
 }
 
 /** Attributes that, with `data-action`, identify a control across renders. */
-const FOCUS_IDS = ["key", "cluster", "namespace", "tab", "host", "pod", "previous", "id", "sev"];
+const FOCUS_IDS = ["key", "cluster", "namespace", "tab", "host", "pod", "previous", "id", "sev", "slot"];
 
 /** A selector for the focused control, or null when focus is elsewhere. */
 function focusKey(el) {
@@ -207,31 +217,59 @@ function pageHtml(active, dismissed) {
   }
 }
 
+function namespaceExists(cluster, namespace) {
+  if (!serverConfig(cluster)) {
+    return false;
+  }
+  const configured = serverConfig(cluster)?.namespaces?.some((ns) => ns.name === namespace);
+  if (configured) {
+    return true;
+  }
+  const auto = isAutoDiscover(cluster);
+  const metrics = metricsOf(cluster);
+  // Keep the user on the namespace page while an auto-discovered cluster
+  // is offline or awaiting its first poll so the offline/login card shows.
+  return auto && (!metrics || metrics.namespaces.some((ns) => ns.name === namespace));
+}
+
+function isRouteValid(route) {
+  if (route.page === "edit") {
+    return Boolean(serverConfig(route.edit));
+  }
+  if (route.page === "cluster") {
+    return Boolean(route.cluster && serverConfig(route.cluster));
+  }
+  if (route.page === "namespace") {
+    return Boolean(route.cluster && route.namespace && namespaceExists(route.cluster, route.namespace));
+  }
+  return true;
+}
+
 /** A page whose cluster or namespace went away falls back a level. */
 function validateNav() {
+  for (let i = backStack.length - 1; i >= 0; i -= 1) {
+    if (!isRouteValid(backStack[i])) {
+      backStack.splice(i, 1);
+    }
+  }
+  if (nav.page === "home") {
+    backStack.length = 0;
+  }
   if (nav.page === "edit" && !serverConfig(nav.edit)) {
     Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
+    backStack.length = 0;
     return;
   }
   if (nav.cluster && !serverConfig(nav.cluster)) {
     if (nav.page === "settings" || nav.page === "notifications") {
-      Object.assign(nav, { cluster: null, namespace: null, back: "home" });
+      Object.assign(nav, { cluster: null, namespace: null });
     } else {
       Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
+      backStack.length = 0;
     }
   }
-  if (nav.page === "namespace") {
-    const configured = serverConfig(nav.cluster)?.namespaces?.some((ns) => ns.name === nav.namespace);
-    if (!configured) {
-      const auto = isAutoDiscover(nav.cluster);
-      const metrics = metricsOf(nav.cluster);
-      // Keep the user on the namespace page while an auto-discovered cluster
-      // is offline or awaiting its first poll so the offline/login card shows.
-      const missingOnline = metrics && !metrics.namespaces.some((ns) => ns.name === nav.namespace);
-      if (!auto || missingOnline) {
-        Object.assign(nav, { page: "cluster", namespace: null, tab: "nodes", open: null });
-      }
-    }
+  if (nav.page === "namespace" && !namespaceExists(nav.cluster, nav.namespace)) {
+    Object.assign(nav, { page: "cluster", namespace: null, tab: "nodes", open: null });
   }
 }
 
@@ -243,8 +281,9 @@ function animate(direction) {
 }
 
 /** Fit the window to its content, between MIN_HEIGHT and MAX_HEIGHT. */
-function syncFilterBar() {
-  const show = FILTER_PAGES.has(nav.page) && (nav.filterOpen || nav.filter.length > 0);
+function syncFilterBar(hasNotifs = true) {
+  const canFilter = FILTER_PAGES.has(nav.page) && (nav.page !== "notifications" || hasNotifs);
+  const show = canFilter && (nav.filterOpen || nav.filter.length > 0);
   els.filterBar.hidden = !show;
   if (els.filterInput.value !== nav.filter) {
     els.filterInput.value = nav.filter;
@@ -267,11 +306,15 @@ function syncFilterBar() {
 }
 
 function clearFilter() {
+  const returnFocus = els.filterBar.contains(document.activeElement);
   nav.filter = "";
   nav.filterOpen = false;
   els.filterInput.value = "";
-  syncFilterBar();
   render();
+  if (returnFocus) {
+    (els.top.querySelector('[data-action="toggle-filter"]') ?? els.top.querySelector("button"))
+      ?.focus({ preventScroll: true });
+  }
 }
 
 function resize() {
@@ -296,12 +339,43 @@ function resize() {
 
 // ── Navigation ──────────────────────────────────
 
-function go(next) {
+function snapshotRoute() {
+  return {
+    page: nav.page,
+    cluster: nav.cluster,
+    namespace: nav.namespace,
+    tab: nav.tab,
+    notifFilter: nav.notifFilter,
+  };
+}
+
+function pushBack() {
+  if (!FORM_PAGES.has(nav.page)) {
+    backStack.push(snapshotRoute());
+  }
+}
+
+function go(next, { direction: forcedDirection = null, preserveTab = false } = {}) {
   const from = nav.page;
-  const tabDefault = next.page === "namespace" && !next.tab ? { tab: null } : {};
-  Object.assign(nav, { open: null, notifFilter: "all", filter: "", filterOpen: false }, tabDefault, next);
+  const page = next.page ?? nav.page;
+  const resets = {
+    open: null,
+    notifFilter: next.notifFilter ?? "all",
+    filter: "",
+    filterOpen: false,
+    edit: page === "edit" ? (next.edit ?? nav.edit) : null,
+  };
+  if (page === "home") {
+    Object.assign(resets, { cluster: null, namespace: null });
+    backStack.length = 0;
+  } else if (page === "cluster") {
+    resets.namespace = null;
+  } else if (page === "namespace" && !preserveTab && next.tab === undefined) {
+    resets.tab = null;
+  }
+  Object.assign(nav, resets, next);
   closeMenu();
-  const direction = DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back";
+  const direction = forcedDirection ?? (DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back");
   if (nav.page === "add") {
     els.top.innerHTML = subTop({
       title: nav.cluster ? "Watch a namespace" : "Add a source",
@@ -343,19 +417,38 @@ function go(next) {
 }
 
 function goBack() {
+  while (backStack.length > 0) {
+    const prev = backStack.pop();
+    if (prev.page !== nav.page && isRouteValid(prev)) {
+      go(prev, { direction: "back", preserveTab: true });
+      return;
+    }
+  }
   switch (nav.page) {
     case "namespace":
-      go({ page: "cluster", namespace: null, tab: "namespaces" });
-      break;
-    case "add":
-    case "edit":
-    case "settings":
-    case "notifications":
-      go({ page: nav.back ?? "home", edit: null });
+      go({ page: "cluster", namespace: null, tab: "namespaces" }, { direction: "back" });
       break;
     default:
-      go({ page: "home", cluster: null });
+      go({ page: "home", cluster: null, namespace: null }, { direction: "back" });
   }
+}
+
+function moveNotificationFocus(el, action, currentId) {
+  const keyboard = el.matches(":focus-visible");
+  if (!keyboard) {
+    return () => {};
+  }
+  const buttons = [...els.content.querySelectorAll(`[data-action="${action}"]`)];
+  const index = buttons.findIndex((b) => b.dataset.id === currentId);
+  const nextId = index >= 0
+    ? (buttons[index + 1]?.dataset.id ?? buttons[index - 1]?.dataset.id ?? null)
+    : null;
+  return () => {
+    const target = nextId
+      ? els.content.querySelector(`[data-action="${action}"][data-id="${CSS.escape(nextId)}"]`)
+      : null;
+    (target ?? els.top.querySelector('[data-action="back"]'))?.focus({ preventScroll: true });
+  };
 }
 
 // ── Actions ─────────────────────────────────────
@@ -364,7 +457,8 @@ const actions = {
   back: () => goBack(),
   notifications: () => {
     if (nav.page !== "notifications") {
-      go({ page: "notifications", back: FORM_PAGES.has(nav.page) ? "home" : nav.page });
+      pushBack();
+      go({ page: "notifications" }, { direction: "enter" });
     }
   },
   "notif-filter": (el) => {
@@ -374,7 +468,7 @@ const actions = {
   "toggle-filter": () => {
     if (nav.filterOpen || nav.filter) {
       clearFilter();
-    } else {
+    } else if (attention().length > 0) {
       nav.filterOpen = true;
       render();
       els.filterInput.focus();
@@ -382,28 +476,62 @@ const actions = {
     }
   },
   dismiss: (el) => {
+    const restoreNext = moveNotificationFocus(el, "dismiss", el.dataset.id);
     dismissNotification(el.dataset.id);
     render();
+    restoreNext();
   },
-  "dismiss-all": () => {
-    dismissAllNotifications();
+  "dismiss-all": (el) => {
+    const keyboard = el.matches(":focus-visible");
+    const { active, dismissed } = splitNotifications(attention());
+    const { visibleActive } = filterNotifications(nav, active, dismissed);
+    dismissAllNotifications(visibleActive);
     render();
+    if (keyboard) {
+      (els.content.querySelector('[data-action="restore-all"]') ?? els.top.querySelector('[data-action="back"]'))
+        ?.focus({ preventScroll: true });
+    }
   },
   restore: (el) => {
+    const restoreNext = moveNotificationFocus(el, "restore", el.dataset.id);
     restoreNotification(el.dataset.id);
     render();
+    restoreNext();
   },
-  "restore-all": () => {
-    restoreAllNotifications();
+  "restore-all": (el) => {
+    const keyboard = el.matches(":focus-visible");
+    const { active, dismissed } = splitNotifications(attention());
+    const { shownDismissed } = filterNotifications(nav, active, dismissed);
+    restoreAllNotifications(shownDismissed);
     render();
+    if (keyboard) {
+      (els.top.querySelector('[data-action="dismiss-all"]') ?? els.top.querySelector('[data-action="back"]'))
+        ?.focus({ preventScroll: true });
+    }
   },
-  add: () => go({ page: "add", cluster: null, back: nav.page === "home" ? "home" : nav.page }),
-  watch: (el) => go({ page: "add", cluster: el.dataset.cluster, back: "cluster" }),
-  settings: () => go({ page: "settings", back: FORM_PAGES.has(nav.page) ? "home" : nav.page }),
+  add: () => {
+    pushBack();
+    go({ page: "add", cluster: null }, { direction: "enter" });
+  },
+  watch: (el) => {
+    pushBack();
+    go({ page: "add", cluster: el.dataset.cluster }, { direction: "enter" });
+  },
+  settings: () => {
+    if (nav.page !== "settings") {
+      pushBack();
+      go({ page: "settings" }, { direction: "enter" });
+    }
+  },
   quit: () => invoke("quit_app").catch((err) => console.error("quit failed:", err)),
   cluster: (el) => go({ page: "cluster", cluster: el.dataset.cluster, tab: "nodes" }),
   namespace: (el) => go({ page: "namespace", cluster: el.dataset.cluster, namespace: el.dataset.namespace }),
-  go: (el) => go(JSON.parse(el.dataset.go)),
+  go: (el) => {
+    if (nav.page === "notifications") {
+      pushBack();
+    }
+    go(JSON.parse(el.dataset.go), { direction: "enter" });
+  },
   tab: (el) => {
     Object.assign(nav, { tab: el.dataset.tab, open: null, filter: "", filterOpen: false });
     render();
@@ -558,8 +686,8 @@ function clusterMenu(cluster) {
     // A cluster without node access has no totals to copy.
     { label: "Copy metrics", run: () => copy(metricsSummary(cluster)), hidden: !totals },
     { label: "Copy error", run: () => copy(error), hidden: !error },
-    { label: "Watch another namespace", hidden: !canAddNamespace, run: () => go({ page: "add", cluster, back: "cluster" }) },
-    { label: "Edit cluster…", run: () => go({ page: "edit", edit: cluster, back: "cluster" }) },
+    { label: "Watch another namespace", hidden: !canAddNamespace, run: () => { pushBack(); go({ page: "add", cluster }, { direction: "enter" }); } },
+    { label: "Edit cluster…", run: () => { pushBack(); go({ page: "edit", edit: cluster }, { direction: "enter" }); } },
     { label: "Prometheus…", run: () => openPrometheusSheet(cluster) },
     { label: "Remove cluster…", danger: true, run: () => confirmRemove(cluster, "cluster") },
   ];
@@ -584,7 +712,7 @@ function hostMenu(host) {
     { label: "Open terminal", run: () => invoke("open_ssh_terminal", { name: host }).catch(report) },
     { label: "Copy metrics", run: () => copy(metricsSummary(host)), hidden: Boolean(error) },
     { label: "Copy error", run: () => copy(error), hidden: !error },
-    { label: "Edit host…", run: () => go({ page: "edit", edit: host, back: "home" }) },
+    { label: "Edit host…", run: () => { pushBack(); go({ page: "edit", edit: host }, { direction: "enter" }); } },
     { label: "Remove host…", danger: true, run: () => confirmRemove(host, "host") },
   ];
 }
@@ -850,11 +978,11 @@ document.addEventListener("keydown", (e) => {
     && els.menu.hidden
     && els.overlay.hidden
     && FILTER_PAGES.has(nav.page)
+    && (nav.page !== "notifications" || attention().length > 0)
   ) {
     e.preventDefault();
     nav.filterOpen = true;
-    syncFilterBar();
-    resize();
+    render();
     els.filterInput.focus();
     els.filterInput.select();
     return;

@@ -40,6 +40,8 @@ export const state = {
   update: null,
   /** Version whose overview update banner was dismissed via "Later". */
   dismissedUpdateVersion: null,
+  /** Whether the user dismissed the latest overview update error banner. */
+  dismissedUpdateError: false,
 };
 
 export function setConfig(config) {
@@ -197,20 +199,30 @@ export function ingestAlerts(update) {
 
 export function ingestUpdate(snapshot) {
   state.update = snapshot ?? null;
+  if (snapshot?.state?.status !== "error") {
+    state.dismissedUpdateError = false;
+  }
 }
 
 export function dismissUpdateVersion(version) {
   state.dismissedUpdateVersion = version || null;
 }
 
+export function dismissUpdateError() {
+  state.dismissedUpdateError = true;
+}
+
 export function updatePhase() {
   return state.update?.state ?? null;
 }
 
-/** Whether a newer release is available, downloading, or installing. */
+/** Whether a newer release is available, downloading, installing, or restarting. */
 export function hasAvailableUpdate() {
   const status = updatePhase()?.status;
-  return status === "available" || status === "downloading" || status === "installing";
+  return status === "available"
+    || status === "downloading"
+    || status === "installing"
+    || status === "restarting";
 }
 
 /** Whether the overview update banner should be visible. */
@@ -219,8 +231,15 @@ export function showUpdateBanner() {
   if (!phase) {
     return false;
   }
-  if (phase.status === "downloading" || phase.status === "installing") {
+  if (
+    phase.status === "downloading"
+    || phase.status === "installing"
+    || phase.status === "restarting"
+  ) {
     return true;
+  }
+  if (phase.status === "error") {
+    return !state.dismissedUpdateError;
   }
   return phase.status === "available" && phase.version !== state.dismissedUpdateVersion;
 }

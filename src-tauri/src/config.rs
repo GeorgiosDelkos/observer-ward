@@ -1818,6 +1818,14 @@ mod tests {
     }
 
     #[test]
+    fn legacy_config_without_auto_check_updates_defaults_to_enabled() {
+        let parsed: AppConfig =
+            serde_json::from_str(r#"{"foreground_poll_secs": 15, "servers": []}"#)
+                .expect("parse legacy config");
+        assert!(parsed.auto_check_updates);
+    }
+
+    #[test]
     fn thresholds_validate_and_clamp_safely() {
         let base = AppConfig::default();
         let mut inverted = base.clone();

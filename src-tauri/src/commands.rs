@@ -33,6 +33,7 @@ pub(crate) struct RetryState(pub(crate) Arc<RetryNow>);
 pub(crate) struct LatestMetrics(pub(crate) Arc<Mutex<Option<Arc<MetricsUpdate>>>>);
 pub(crate) struct LatestAlerts(pub(crate) Arc<Mutex<Option<Arc<AlertsUpdate>>>>);
 pub(crate) struct UpdateState(pub(crate) Arc<UpdateManager>);
+pub(crate) struct UpdateWakeState(pub(crate) Arc<Notify>);
 
 /// Every way a command can fail. Typed up to the IPC boundary, where it
 /// serializes as its full cause chain, the string the frontend shows.
@@ -108,6 +109,7 @@ pub(crate) async fn save_settings(
     app: tauri::AppHandle,
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
+    update_wake: State<'_, UpdateWakeState>,
     settings: Settings,
 ) -> CommandResult<AppConfig> {
     // A disabled connection is not polled, so its URL is not checked.
@@ -121,6 +123,7 @@ pub(crate) async fn save_settings(
     settings.clone().apply_to(&mut candidate);
     candidate.validate_change_from(&current)?;
 
+    let previous_auto_updates = current.auto_check_updates;
     let previous = current.global_shortcut;
     let next_shortcut = settings.global_shortcut.clone();
     if next_shortcut != previous {
@@ -142,6 +145,9 @@ pub(crate) async fn save_settings(
         }
     };
     wake.0.notify_one();
+    if !previous_auto_updates && next.auto_check_updates {
+        update_wake.0.notify_one();
+    }
     Ok(next)
 }
 

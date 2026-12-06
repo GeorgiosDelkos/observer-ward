@@ -9,6 +9,7 @@ import {
   capacity,
   cores,
   cpuCapacity,
+  downloadSize,
   escapeHtml,
   kindBadge,
   middle,
@@ -217,8 +218,10 @@ function updateBanner() {
   if (phase.status === "downloading") {
     const pct = updateProgressPercent(phase.downloaded, phase.total);
     const detail = pct != null
-      ? `${pct}% · ${bytesShort(phase.downloaded)} / ${bytesShort(phase.total)}`
-      : bytesShort(phase.downloaded);
+      ? `${pct}% · ${downloadSize(phase.downloaded)} / ${downloadSize(phase.total)}`
+      : phase.downloaded > 0
+        ? downloadSize(phase.downloaded)
+        : "Starting download…";
     const width = pct ?? 28;
     return `<section class="card update-banner" aria-label="Downloading update">
       <div class="u-head">
@@ -237,10 +240,38 @@ function updateBanner() {
         <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
         <span class="u-txt">
           <b>Installing v${escapeHtml(phase.version)}…</b>
-          <span>Observer Ward will restart shortly.</span>
+          <span>Replacing application bundle…</span>
+        </span>
+      </div>
+      <span class="micro u-bar"><i class="iris indeterminate" style="width:36%"></i></span>
+    </section>`;
+  }
+  if (phase.status === "restarting") {
+    return `<section class="card update-banner" aria-label="Restarting Observer Ward">
+      <div class="u-head">
+        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
+        <span class="u-txt">
+          <b>Restarting…</b>
+          <span>Launching Observer Ward v${escapeHtml(phase.version)}.</span>
         </span>
       </div>
       <span class="micro u-bar"><i class="iris" style="width:100%"></i></span>
+    </section>`;
+  }
+  if (phase.status === "error") {
+    return `<section class="card update-banner error" aria-label="Update failed">
+      <div class="u-head">
+        <span class="u-ico error" aria-hidden="true">!</span>
+        <span class="u-txt">
+          <b>Update failed</b>
+          <span class="u-err-msg">${escapeHtml(phase.message || "Could not complete update.")}</span>
+        </span>
+        <button class="u-close" data-action="dismiss-update-error" title="Dismiss" aria-label="Dismiss update error">×</button>
+      </div>
+      <div class="u-actions">
+        <button class="pill primary" data-action="install-update">Retry</button>
+        <button class="pill" data-action="open-url" data-url="${escapeHtml(phase.release_url)}">Open GitHub Releases</button>
+      </div>
     </section>`;
   }
   const subtitle = phase.pub_date

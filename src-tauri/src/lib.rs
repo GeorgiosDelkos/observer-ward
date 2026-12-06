@@ -19,19 +19,39 @@ use tauri_plugin_autostart::MacosLauncher;
 use tokio::sync::Notify;
 
 use commands::{
-    LatestAlerts, LatestMetrics, RetryState, TokenEpochState, UpdateState, WakeState, add_server,
-    check_for_updates, copy_to_clipboard, delete_grafana_token, get_config, get_latest_alerts,
-    get_latest_metrics, get_update_status, has_grafana_token, hide_workload, inspect_kubeconfig,
-    install_update, k8s_login, list_namespaces, open_pod_logs, open_ssh_terminal, open_url,
-    pick_kubeconfig, pick_ssh_key, quit_app, refresh_now, remove_server, rename_server,
-    resize_window, save_settings, set_grafana_token, set_prometheus, show_workload,
-    test_grafana_connection, unwatch_namespace, update_server,
+    LatestAlerts, LatestMetrics, RetryState, TokenEpochState, UpdateState, UpdateWakeState,
+    WakeState, add_server, check_for_updates, copy_to_clipboard, delete_grafana_token, get_config,
+    get_latest_alerts, get_latest_metrics, get_update_status, has_grafana_token, hide_workload,
+    inspect_kubeconfig, install_update, k8s_login, list_namespaces, open_pod_logs,
+    open_ssh_terminal, open_url, pick_kubeconfig, pick_ssh_key, quit_app, refresh_now,
+    remove_server, rename_server, resize_window, save_settings, set_grafana_token, set_prometheus,
+    show_workload, test_grafana_connection, unwatch_namespace, update_server,
 };
 use config::ConfigStore;
 use grafana::TokenEpoch;
 use poller::{Poller, PollerHandles, RetryNow};
 use tray::setup_tray_and_window;
 use updater::UpdateManager;
+
+fn builder_with_plugins() -> tauri::Builder<tauri::Wry> {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        tray::toggle_popover(app);
+                    }
+                })
+                .build(),
+        )
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+}
 
 /// Run the Observer Ward application.
 ///
@@ -62,24 +82,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let latest_metrics = Arc::new(Mutex::new(None));
     let latest_alerts = Arc::new(Mutex::new(None));
     let updater = Arc::new(UpdateManager::new(env!("CARGO_PKG_VERSION").to_string()));
+    let update_wake = Arc::new(Notify::new());
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            None,
-        ))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                        tray::toggle_popover(app);
-                    }
-                })
-                .build(),
-        )
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    builder_with_plugins()
         .manage(Arc::clone(&config))
         .manage(WakeState(Arc::clone(&poll_wake)))
         .manage(TokenEpochState(Arc::clone(&token_epoch)))
@@ -87,6 +92,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .manage(LatestMetrics(Arc::clone(&latest_metrics)))
         .manage(LatestAlerts(Arc::clone(&latest_alerts)))
         .manage(UpdateState(Arc::clone(&updater)))
+        .manage(UpdateWakeState(Arc::clone(&update_wake)))
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_settings,
@@ -131,7 +137,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            updater::spawn_background_loop(app.handle().clone(), Arc::clone(&config), updater);
+            updater::spawn_background_loop(
+                app.handle().clone(),
+                Arc::clone(&config),
+                updater,
+                update_wake,
+            );
 
             let mut poller = Poller::new(PollerHandles {
                 app_handle: app.handle().clone(),

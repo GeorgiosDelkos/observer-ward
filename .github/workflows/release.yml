@@ -33,7 +33,7 @@ jobs:
       - name: Verify version parity
         working-directory: .
         run: |
-          CARGO_VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"])')"
           TAURI_VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
           echo "Cargo.toml version: $CARGO_VERSION"
           echo "tauri.conf.json version: $TAURI_VERSION"
@@ -70,9 +70,25 @@ jobs:
         working-directory: .
         run: node --test tests/ui/*.test.mjs
 
+  audit:
+    name: supply-chain (advisories, licenses, bans, sources)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo deny
+        run: cargo deny check
+
   release:
     name: build & publish (macOS Apple Silicon)
-    needs: verify
+    needs: [verify, audit]
     runs-on: macos-latest
     permissions:
       contents: write
@@ -100,10 +116,28 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Extract release notes
+      - name: Install pinned Tauri CLI
+        # Pin the exact CLI release so updater signatures always include the
+        # signed version field required by `requireSignedVersion: true`.
+        run: npm install -g @tauri-apps/cli@2.13.0
+
+      - name: Extract release metadata and notes
         id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Prevent manual workflow_dispatch from colliding with an already
+          # published release for the current version.
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            if gh release view "v$VERSION" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
+              echo "::error::Release v$VERSION is already published. Bump src-tauri/Cargo.toml and src-tauri/tauri.conf.json before running a manual release."
+              exit 1
+            fi
+          fi
+
           NOTES="$(node -e '
             const fs = require("fs");
             const version = process.argv[1];
@@ -115,21 +149,19 @@ jobs:
               console.log(match[1].trim());
             }
           ' "$VERSION")"
+
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -z "$NOTES" ]; then
+            echo "::error::CHANGELOG.md is missing a non-empty ## [$VERSION] section for tagged release v$VERSION."
+            exit 1
+          fi
+
           {
             echo "body<<RELEASE_NOTES_EOF"
             if [ -n "$NOTES" ]; then
-              printf "%s\n\n" "$NOTES"
+              printf "%s\n" "$NOTES"
+            else
+              printf "Observer Ward v%s (macOS Apple Silicon).\n" "$VERSION"
             fi
-            cat <<'INSTALL_EOF'
-          ### Install (macOS Apple Silicon)
-
-          1. Download the `.dmg` below and drag **Observer Ward.app** into `/Applications`.
-          2. While builds are ad-hoc signed, clear the quarantine attribute on first install:
-             ```sh
-             xattr -cr "/Applications/Observer Ward.app"
-             ```
-          3. Future releases update automatically in-app (**Settings → Updates**).
-          INSTALL_EOF
             echo "RELEASE_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -149,11 +181,12 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
+          tauriScript: tauri
           tagName: v__VERSION__
           releaseName: Observer Ward v__VERSION__
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
-          prerelease: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(steps.notes.outputs.version, '-') }}
           uploadUpdaterJson: true
           uploadUpdaterSignatures: true
           args: --target aarch64-apple-darwin --bundles app,dmg --config src-tauri/tauri.release.conf.json

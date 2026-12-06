@@ -6,6 +6,7 @@ import {
   clusterLevel,
   dismissAllNotifications,
   dismissNotification,
+  dismissUpdateError,
   dismissUpdateVersion,
   displayName,
   hasAvailableUpdate,
@@ -525,7 +526,7 @@ test("fingerprint-less duplicate Grafana alerts receive distinct ids", () => {
   assert.equal(new Set(ids).size, 3);
 });
 
-test("update banner visibility respects dismissed version and always shows while downloading", () => {
+test("update banner visibility respects dismissed version, error dismissal, and progress clamping", () => {
   ingestUpdate(null);
   dismissUpdateVersion(null);
   assert.equal(hasAvailableUpdate(), false);
@@ -533,7 +534,20 @@ test("update banner visibility respects dismissed version and always shows while
 
   ingestUpdate({
     current_version: "0.1.0",
-    last_checked_ms: 1_700_000_000_000,
+    state: { status: "checking" },
+  });
+  assert.equal(hasAvailableUpdate(), false);
+  assert.equal(showUpdateBanner(), false);
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    state: { status: "up_to_date" },
+  });
+  assert.equal(hasAvailableUpdate(), false);
+  assert.equal(showUpdateBanner(), false);
+
+  ingestUpdate({
+    current_version: "0.1.0",
     state: {
       status: "available",
       version: "0.2.0",
@@ -551,7 +565,6 @@ test("update banner visibility respects dismissed version and always shows while
   // A newer version re-shows the banner.
   ingestUpdate({
     current_version: "0.1.0",
-    last_checked_ms: 1_700_000_000_000,
     state: {
       status: "available",
       version: "0.3.0",
@@ -560,14 +573,37 @@ test("update banner visibility respects dismissed version and always shows while
   });
   assert.equal(showUpdateBanner(), true);
 
-  // Downloading/installing always shows even if that version was dismissed.
+  // Downloading/installing/restarting always show even if that version was dismissed.
   dismissUpdateVersion("0.3.0");
   ingestUpdate({
     current_version: "0.1.0",
-    last_checked_ms: 1_700_000_000_000,
     state: { status: "downloading", version: "0.3.0", downloaded: 500, total: 1000 },
   });
   assert.equal(showUpdateBanner(), true);
   assert.equal(updateProgressPercent(500, 1000), 50);
+  assert.equal(updateProgressPercent(1500, 1000), 100);
+  assert.equal(updateProgressPercent(500, 0), null);
+  assert.equal(updateProgressPercent(500, -1), null);
   assert.equal(updateProgressPercent(500, null), null);
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    state: { status: "restarting", version: "0.3.0" },
+  });
+  assert.equal(hasAvailableUpdate(), true);
+  assert.equal(showUpdateBanner(), true);
+
+  // Error banner is shown until dismissed, and clears on a non-error transition.
+  ingestUpdate({
+    current_version: "0.1.0",
+    state: {
+      status: "error",
+      message: "Move Observer Ward to /Applications before updating.",
+      release_url: "https://github.com/GeorgiosDelkos/observer-ward/releases/tag/v0.3.0",
+    },
+  });
+  assert.equal(hasAvailableUpdate(), false);
+  assert.equal(showUpdateBanner(), true);
+  dismissUpdateError();
+  assert.equal(showUpdateBanner(), false);
 });

@@ -1,7 +1,7 @@
 // The add and settings pages. Unlike the data pages they own their DOM
 // while open: a metrics update must not re-render a half-filled form.
 
-import { bytesShort, escapeHtml } from "./format.js";
+import { downloadSize, escapeHtml } from "./format.js";
 import { clusters, isAutoDiscover, serverConfig, updateProgressPercent } from "./model.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -757,6 +757,7 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
   const $ = (id) => formEl.querySelector(`#${id}`);
   const error = $("s-error");
   const grafanaStatus = $("s-grafana-status");
+  const updateFeedback = $("s-update-feedback");
   const updateStatus = $("s-update-status");
   const updateProgress = $("s-update-progress");
   const updateFill = $("s-update-fill");
@@ -766,6 +767,8 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
   const versionLabel = $("s-version");
   let tokenStored = false;
   let clearPending = false;
+  let updateSyncSeq = 0;
+  let liveUpdateSeen = false;
 
   function setStatus(text, isError = false) {
     grafanaStatus.textContent = text;
@@ -776,28 +779,48 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
     }
   }
 
-  function syncUpdate(snapshot) {
+  function showUpdateError(message) {
+    updateProgress.hidden = true;
+    updateFill.classList.remove("indeterminate");
+    updateFill.style.width = "0%";
+    updateStatus.textContent = message;
+    updateStatus.className = "form-error inline";
+    updateStatus.hidden = false;
+    updateFeedback.hidden = false;
+    if (formEl.isConnected) {
+      onResize();
+    }
+  }
+
+  function syncUpdate(snapshot, { skipResize = false, fromEvent = false } = {}) {
     if (!formEl.isConnected || !snapshot) {
       return;
     }
+    if (fromEvent) {
+      liveUpdateSeen = true;
+    }
+    updateSyncSeq += 1;
     if (snapshot.current_version) {
       versionLabel.textContent = `v${snapshot.current_version}`;
     }
     const phase = snapshot.state ?? { status: "idle" };
     const status = phase.status;
-    const busy = status === "checking" || status === "downloading" || status === "installing";
+    const installing = status === "downloading" || status === "installing" || status === "restarting";
+    const busy = status === "checking" || installing;
 
     checkBtn.disabled = busy;
-    checkBtn.hidden = status === "downloading" || status === "installing";
+    checkBtn.hidden = installing;
     checkBtn.textContent = status === "checking" ? "Checking…" : "Check for updates";
 
-    installBtn.hidden = status !== "available" && status !== "downloading" && status !== "installing";
-    installBtn.disabled = status === "downloading" || status === "installing";
+    installBtn.hidden = status !== "available" && !installing;
+    installBtn.disabled = installing;
     installBtn.textContent = status === "downloading"
       ? "Downloading…"
       : status === "installing"
-        ? "Restarting…"
-        : "Update & restart";
+        ? "Installing…"
+        : status === "restarting"
+          ? "Restarting…"
+          : "Update & restart";
 
     const hasUrl = Boolean(phase.release_url) && (status === "available" || status === "error");
     releaseBtn.hidden = !hasUrl;
@@ -812,18 +835,30 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
       updateFill.classList.toggle("indeterminate", pct == null);
       updateFill.style.width = `${pct ?? 28}%`;
       const detail = pct != null
-        ? `${pct}% · ${bytesShort(phase.downloaded)} / ${bytesShort(phase.total)}`
-        : bytesShort(phase.downloaded);
+        ? `${pct}% · ${downloadSize(phase.downloaded)} / ${downloadSize(phase.total)}`
+        : phase.downloaded > 0
+          ? downloadSize(phase.downloaded)
+          : "starting…";
       updateStatus.textContent = `Downloading v${phase.version}… ${detail}`;
       updateStatus.className = "hint inline";
       updateStatus.hidden = false;
+      updateFeedback.hidden = false;
     } else if (status === "installing") {
+      updateProgress.hidden = false;
+      updateFill.classList.add("indeterminate");
+      updateFill.style.width = "36%";
+      updateStatus.textContent = `Installing v${phase.version}… Replacing application bundle.`;
+      updateStatus.className = "hint inline";
+      updateStatus.hidden = false;
+      updateFeedback.hidden = false;
+    } else if (status === "restarting") {
       updateProgress.hidden = false;
       updateFill.classList.remove("indeterminate");
       updateFill.style.width = "100%";
-      updateStatus.textContent = `Installing v${phase.version}… Observer Ward will restart shortly.`;
+      updateStatus.textContent = `Restarting into Observer Ward v${phase.version}…`;
       updateStatus.className = "hint inline";
       updateStatus.hidden = false;
+      updateFeedback.hidden = false;
     } else {
       updateProgress.hidden = true;
       updateFill.classList.remove("indeterminate");
@@ -832,25 +867,32 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
         updateStatus.textContent = "Checking GitHub Releases…";
         updateStatus.className = "hint inline";
         updateStatus.hidden = false;
+        updateFeedback.hidden = false;
       } else if (status === "up_to_date") {
         updateStatus.textContent = "You’re on the latest version.";
         updateStatus.className = "hint inline";
         updateStatus.hidden = false;
+        updateFeedback.hidden = false;
       } else if (status === "available") {
         const suffix = phase.pub_date ? ` (${phase.pub_date})` : "";
         updateStatus.textContent = `Version v${phase.version} is available${suffix}.`;
         updateStatus.className = "hint inline";
         updateStatus.hidden = false;
+        updateFeedback.hidden = false;
       } else if (status === "error") {
         updateStatus.textContent = phase.message || "Update check failed.";
         updateStatus.className = "form-error inline";
         updateStatus.hidden = false;
+        updateFeedback.hidden = false;
       } else {
         updateStatus.textContent = "";
         updateStatus.hidden = true;
+        updateFeedback.hidden = true;
       }
     }
-    onResize();
+    if (!skipResize) {
+      onResize();
+    }
   }
 
   function syncTokenControls() {
@@ -912,37 +954,32 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
     }
 
     if (e.target.closest("#s-check-update")) {
+      liveUpdateSeen = true;
       checkBtn.disabled = true;
       checkBtn.textContent = "Checking…";
       try {
         const snapshot = await invoke("check_for_updates");
-        syncUpdate(snapshot);
+        syncUpdate(snapshot, { fromEvent: true });
       } catch (err) {
-        updateStatus.textContent = String(err);
-        updateStatus.className = "form-error inline";
-        updateStatus.hidden = false;
         checkBtn.disabled = false;
         checkBtn.textContent = "Check for updates";
-        if (formEl.isConnected) {
-          onResize();
-        }
+        showUpdateError(String(err));
       }
       return;
     }
 
     if (e.target.closest("#s-install-update")) {
+      liveUpdateSeen = true;
+      const beforeSeq = updateSyncSeq;
       installBtn.disabled = true;
       try {
         await invoke("install_update");
       } catch (err) {
-        // Backend emits `update-status` with Error on failure; keep a fallback
-        // in case the command failed before transitioning state (e.g. Busy).
-        if (formEl.isConnected && updateStatus.hidden) {
-          updateStatus.textContent = String(err);
-          updateStatus.className = "form-error inline";
-          updateStatus.hidden = false;
+        // Only apply a local fallback if the backend rejected before emitting
+        // a new `update-status` event (e.g. `Busy` while another check ran).
+        if (formEl.isConnected && updateSyncSeq === beforeSeq) {
           installBtn.disabled = false;
-          onResize();
+          showUpdateError(String(err));
         }
       }
       return;
@@ -951,12 +988,7 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
     const openReleaseBtn = e.target.closest("#s-release-notes");
     if (openReleaseBtn?.dataset.url) {
       invoke("open_url", { url: openReleaseBtn.dataset.url }).catch((err) => {
-        updateStatus.textContent = String(err);
-        updateStatus.className = "form-error inline";
-        updateStatus.hidden = false;
-        if (formEl.isConnected) {
-          onResize();
-        }
+        showUpdateError(String(err));
       });
     }
   });
@@ -1042,13 +1074,19 @@ export function mountSettings(root, { onSaved, onResize, initialUpdate = null })
   });
 
   if (initialUpdate) {
-    syncUpdate(initialUpdate);
+    syncUpdate(initialUpdate, { skipResize: true });
   }
   invoke("get_update_status")
-    .then((snapshot) => syncUpdate(snapshot))
+    .then((snapshot) => {
+      if (!liveUpdateSeen) {
+        syncUpdate(snapshot);
+      }
+    })
     .catch((err) => console.warn("get_update_status failed:", err));
 
-  return { syncUpdate };
+  return {
+    syncUpdate: (snapshot, opts = {}) => syncUpdate(snapshot, { ...opts, fromEvent: true }),
+  };
 }
 
 /** Fill the settings form from the config, the Keychain and autostart. */
@@ -1131,10 +1169,12 @@ function settingsHtml() {
         <button type="button" class="pill primary" id="s-install-update" hidden>Update &amp; restart</button>
         <button type="button" class="pill" id="s-release-notes" hidden>Release notes</button>
       </div>
-      <div class="u-settings-progress" id="s-update-progress" hidden>
-        <span class="micro u-bar"><i class="iris" id="s-update-fill" style="width:0%"></i></span>
+      <div class="u-feedback" id="s-update-feedback" hidden>
+        <div class="u-settings-progress" id="s-update-progress" hidden>
+          <span class="micro u-bar"><i class="iris" id="s-update-fill" style="width:0%"></i></span>
+        </div>
+        <p class="hint inline" id="s-update-status" hidden></p>
       </div>
-      <p class="hint inline" id="s-update-status" hidden></p>
     </div>
     <p class="form-error" id="s-error" role="alert" hidden></p>
     <button type="submit" class="pill primary wide">Save</button>

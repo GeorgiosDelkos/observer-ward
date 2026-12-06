@@ -5,15 +5,20 @@
 //! embedded in `tauri.conf.json`, replace the macOS `.app` bundle, and restart
 //! the application.
 
+use std::ffi::OsStr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::{Update, UpdaterExt};
+use tokio::sync::Notify;
 
 use crate::config::ConfigStore;
 use crate::error::error_chain;
+use crate::tray::NativeDialogGuard;
 
 /// Base GitHub Releases URL used for release notes links and manual fallback.
 const RELEASES_BASE_URL: &str = "https://github.com/GeorgiosDelkos/observer-ward/releases";
@@ -31,11 +36,20 @@ const CHECK_INTERVAL: Duration = Duration::from_hours(24);
 /// HTTP timeout for fetching `latest.json`.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// TCP/TLS connect timeout applied to all updater HTTP requests.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-read socket timeout so a stalled bundle download never wedges the updater.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard upper bound on downloading a release archive.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(5);
+
 /// Minimum interval between download progress events unless progress jumps
 /// significantly, keeping IPC traffic light during large downloads.
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 
-/// Brief pause after install succeeds so the `installing` event and command
+/// Brief pause after install succeeds so the `restarting` event and command
 /// response flush to the UI before `AppHandle::restart` relaunches the app.
 const RESTART_DELAY: Duration = Duration::from_millis(200);
 
@@ -46,10 +60,16 @@ pub(crate) enum UpdateError {
     Busy,
     #[error("Observer Ward is already up to date")]
     AlreadyUpToDate,
-    #[error("failed to check for updates")]
-    Check(#[source] tauri_plugin_updater::Error),
-    #[error("failed to install update")]
-    Install(#[source] tauri_plugin_updater::Error),
+    #[error(
+        "In-app updates only work from the installed .app bundle; download the release from GitHub instead."
+    )]
+    Unbundled,
+    #[error("update download timed out; check your network connection and try again")]
+    DownloadTimeout,
+    #[error("{0}")]
+    Failed(String),
+    #[error("update install task failed")]
+    Task(#[from] tokio::task::JoinError),
 }
 
 /// Snapshot of the updater state shared between `get_update_status` and the
@@ -57,7 +77,6 @@ pub(crate) enum UpdateError {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct UpdateSnapshot {
     pub(crate) current_version: String,
-    pub(crate) last_checked_ms: Option<u64>,
     pub(crate) state: UpdatePhase,
 }
 
@@ -75,25 +94,34 @@ pub(crate) enum UpdatePhase {
     Available {
         version: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        notes: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         pub_date: Option<String>,
         release_url: String,
     },
-    /// Downloading the signed `.app.tar.gz` bundle.
+    /// Downloading and verifying the signed `.app.tar.gz` bundle.
     Downloading {
         version: String,
         downloaded: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         total: Option<u64>,
     },
-    /// Signature verified and bundle replaced; restarting the app.
+    /// Signature verified; extracting and replacing the `.app` bundle on disk.
     Installing { version: String },
+    /// Bundle replaced on disk; relaunching the application.
+    Restarting { version: String },
     /// Manual check or install failed; `release_url` provides a manual fallback.
     Error {
         message: String,
         release_url: String,
     },
+}
+
+impl UpdatePhase {
+    fn is_install_in_progress(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. } | Self::Installing { .. } | Self::Restarting { .. }
+        )
+    }
 }
 
 /// Coordinates background and manual update checks, caches the latest
@@ -103,6 +131,9 @@ pub(crate) struct UpdateManager {
     /// Serializes check and install operations and holds the last discovered
     /// `Update` so installing does not require a second manifest fetch.
     pending: tokio::sync::Mutex<Option<Update>>,
+    /// Set when an interactive check joins an in-flight background check so
+    /// errors are surfaced to the caller instead of being silently suppressed.
+    promote_to_interactive: AtomicBool,
 }
 
 impl UpdateManager {
@@ -111,10 +142,10 @@ impl UpdateManager {
         Self {
             snapshot: Mutex::new(UpdateSnapshot {
                 current_version,
-                last_checked_ms: None,
                 state: UpdatePhase::Idle,
             }),
             pending: tokio::sync::Mutex::new(None),
+            promote_to_interactive: AtomicBool::new(false),
         }
     }
 
@@ -126,17 +157,9 @@ impl UpdateManager {
             .clone()
     }
 
-    fn set_phase(
-        &self,
-        app: &AppHandle,
-        phase: UpdatePhase,
-        record_check_time: bool,
-    ) -> UpdateSnapshot {
+    fn set_phase(&self, app: &AppHandle, phase: UpdatePhase) -> UpdateSnapshot {
         let next = {
             let mut guard = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
-            if record_check_time {
-                guard.last_checked_ms = Some(now_epoch_ms());
-            }
             guard.state = phase;
             guard.clone()
         };
@@ -150,23 +173,33 @@ impl UpdateManager {
     ///
     /// When `interactive` is `false` (scheduled background check), transient
     /// network errors or missing releases are logged and do not overwrite the
-    /// visible UI state with an error.
+    /// visible UI state with an error unless an interactive caller joined the
+    /// in-flight check.
     pub(crate) async fn check(&self, app: &AppHandle, interactive: bool) -> UpdateSnapshot {
         let Ok(mut pending) = self.pending.try_lock() else {
-            // An update check or installation is already running; return its
-            // current snapshot instead of queuing a duplicate request.
+            if !interactive || self.snapshot().state.is_install_in_progress() {
+                return self.snapshot();
+            }
+            // A background check is already in flight: promote it to
+            // interactive and wait for it to finish rather than returning a
+            // stale Idle snapshot.
+            self.promote_to_interactive.store(true, Ordering::Release);
+            self.set_phase(app, UpdatePhase::Checking);
+            let _wait = self.pending.lock().await;
             return self.snapshot();
         };
 
+        self.promote_to_interactive.store(false, Ordering::Release);
         if interactive {
-            self.set_phase(app, UpdatePhase::Checking, false);
+            self.set_phase(app, UpdatePhase::Checking);
         }
 
         let result = fetch_update(app).await;
+        let show_errors = interactive || self.promote_to_interactive.swap(false, Ordering::AcqRel);
+
         match result {
             Ok(Some(update)) => {
                 let version = update.version.clone();
-                let notes = normalize_notes(update.body.as_deref());
                 let pub_date = update.date.map(|date| pub_date_label(&date.to_string()));
                 let release_url = release_url_for(Some(&version));
                 *pending = Some(update);
@@ -175,28 +208,25 @@ impl UpdateManager {
                     app,
                     UpdatePhase::Available {
                         version,
-                        notes,
                         pub_date,
                         release_url,
                     },
-                    true,
                 )
             }
             Ok(None) => {
                 *pending = None;
                 tracing::info!("application is up to date");
-                self.set_phase(app, UpdatePhase::UpToDate, true)
+                self.set_phase(app, UpdatePhase::UpToDate)
             }
             Err(err) => {
                 tracing::warn!("update check failed: {}", error_chain(&err));
-                if interactive {
+                if show_errors {
                     self.set_phase(
                         app,
                         UpdatePhase::Error {
                             message: friendly_error(&err),
                             release_url: release_url_for(None),
                         },
-                        true,
                     )
                 } else {
                     self.snapshot()
@@ -221,19 +251,19 @@ impl UpdateManager {
                 Ok(found)
             }
             Ok(None) => {
-                self.set_phase(app, UpdatePhase::UpToDate, true);
+                self.set_phase(app, UpdatePhase::UpToDate);
                 Err(UpdateError::AlreadyUpToDate)
             }
             Err(err) => {
+                let message = friendly_error(&err);
                 self.set_phase(
                     app,
                     UpdatePhase::Error {
-                        message: friendly_error(&err),
+                        message: message.clone(),
                         release_url: release_url_for(None),
                     },
-                    true,
                 );
-                Err(UpdateError::Check(err))
+                Err(UpdateError::Failed(message))
             }
         }
     }
@@ -243,31 +273,105 @@ impl UpdateManager {
     /// # Errors
     ///
     /// Returns [`UpdateError::Busy`] if another check/install is running,
+    /// [`UpdateError::Unbundled`] when running outside a macOS `.app` bundle,
     /// [`UpdateError::AlreadyUpToDate`] if no newer release exists, or
-    /// [`UpdateError::Check`] / [`UpdateError::Install`] on failure.
+    /// [`UpdateError::DownloadTimeout`] / [`UpdateError::Failed`] on failure.
     pub(crate) async fn install(&self, app: &AppHandle) -> Result<(), UpdateError> {
         let mut pending = self.pending.try_lock().map_err(|_| UpdateError::Busy)?;
         let update = self.resolve_pending_update(app, &mut pending).await?;
-
         let version = update.version.clone();
         let release_url = release_url_for(Some(&version));
+
+        #[cfg(target_os = "macos")]
+        if !running_from_macos_app_bundle() {
+            let err = UpdateError::Unbundled;
+            self.set_phase(
+                app,
+                UpdatePhase::Error {
+                    message: err.to_string(),
+                    release_url,
+                },
+            );
+            return Err(err);
+        }
+
+        let bytes = self
+            .download_verified(app, &update, &version, &release_url)
+            .await?;
+
+        self.set_phase(
+            app,
+            UpdatePhase::Installing {
+                version: version.clone(),
+            },
+        );
+
+        // Hold the native dialog guard while replacing the bundle: on macOS,
+        // `tauri-plugin-updater` may invoke an AppleScript admin prompt if
+        // `/Applications` is not writable by the current user.
+        let dialog_guard = NativeDialogGuard::open(app);
+        let update_for_install = update.clone();
+        let install_result = tokio::task::spawn_blocking(move || update_for_install.install(bytes))
+            .await
+            .map_err(UpdateError::Task)?;
+        drop(dialog_guard);
+
+        match install_result {
+            Ok(()) => {
+                *pending = None;
+                self.set_phase(
+                    app,
+                    UpdatePhase::Restarting {
+                        version: version.clone(),
+                    },
+                );
+                tracing::info!("update v{version} installed; restarting");
+                let restart_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(RESTART_DELAY).await;
+                    restart_handle.restart();
+                });
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!("update v{version} install failed: {}", error_chain(&err));
+                let message = friendly_error(&err);
+                self.set_phase(
+                    app,
+                    UpdatePhase::Error {
+                        message: message.clone(),
+                        release_url,
+                    },
+                );
+                Err(UpdateError::Failed(message))
+            }
+        }
+    }
+
+    /// Download the signed archive with throttled progress reporting and a hard
+    /// timeout. `Update::download` verifies the minisign signature (and signed
+    /// version) before returning the bytes.
+    async fn download_verified(
+        &self,
+        app: &AppHandle,
+        update: &Update,
+        version: &str,
+        release_url: &str,
+    ) -> Result<Vec<u8>, UpdateError> {
         self.set_phase(
             app,
             UpdatePhase::Downloading {
-                version: version.clone(),
+                version: version.to_string(),
                 downloaded: 0,
                 total: None,
             },
-            false,
         );
 
         let tracker = Mutex::new(ProgressTracker::new());
         let app_for_chunk = app.clone();
-        let version_for_chunk = version.clone();
-        let app_for_finish = app.clone();
-        let version_for_finish = version.clone();
+        let version_for_chunk = version.to_string();
 
-        let install_result = Box::pin(update.download_and_install(
+        let download_fut = Box::pin(update.download(
             move |chunk_len, total| {
                 let Ok(chunk_bytes) = u64::try_from(chunk_len) else {
                     return;
@@ -286,50 +390,36 @@ impl UpdateManager {
                         downloaded,
                         total,
                     },
-                    false,
                 );
             },
-            move || {
-                self.set_phase(
-                    &app_for_finish,
-                    UpdatePhase::Installing {
-                        version: version_for_finish.clone(),
-                    },
-                    false,
-                );
-            },
-        ))
-        .await;
+            || {},
+        ));
 
-        match install_result {
-            Ok(()) => {
-                *pending = None;
-                self.set_phase(
-                    app,
-                    UpdatePhase::Installing {
-                        version: version.clone(),
-                    },
-                    false,
-                );
-                tracing::info!("update v{version} installed; restarting");
-                let restart_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(RESTART_DELAY).await;
-                    restart_handle.restart();
-                });
-                Ok(())
-            }
-            Err(err) => {
-                tracing::warn!("update v{version} install failed: {}", error_chain(&err));
+        match tokio::time::timeout(DOWNLOAD_TIMEOUT, download_fut).await {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) => {
+                tracing::warn!("update v{version} download failed: {}", error_chain(&err));
+                let message = friendly_error(&err);
                 self.set_phase(
                     app,
                     UpdatePhase::Error {
-                        message: friendly_error(&err),
-                        release_url,
+                        message: message.clone(),
+                        release_url: release_url.to_string(),
                     },
-                    false,
                 );
-                Err(UpdateError::Install(err))
+                Err(UpdateError::Failed(message))
+            }
+            Err(_) => {
+                tracing::warn!("update v{version} download timed out");
+                let err = UpdateError::DownloadTimeout;
+                self.set_phase(
+                    app,
+                    UpdatePhase::Error {
+                        message: err.to_string(),
+                        release_url: release_url.to_string(),
+                    },
+                );
+                Err(err)
             }
         }
     }
@@ -337,27 +427,69 @@ impl UpdateManager {
 
 /// Start the background update checker loop.
 ///
-/// Waits briefly after launch, then checks once a day while
+/// Waits briefly after launch, then checks once a day (or immediately when
+/// woken after `auto_check_updates` is enabled in Settings) while
 /// `auto_check_updates` is enabled in config.
 pub(crate) fn spawn_background_loop(
     app: AppHandle,
     config: Arc<ConfigStore>,
     updater: Arc<UpdateManager>,
+    wake: Arc<Notify>,
 ) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(INITIAL_CHECK_DELAY).await;
+        tokio::select! {
+            () = tokio::time::sleep(INITIAL_CHECK_DELAY) => {}
+            () = wake.notified() => {}
+        }
         loop {
             if config.snapshot().await.auto_check_updates {
                 updater.check(&app, false).await;
             }
-            tokio::time::sleep(CHECK_INTERVAL).await;
+            tokio::select! {
+                () = tokio::time::sleep(CHECK_INTERVAL) => {}
+                () = wake.notified() => {}
+            }
         }
     });
 }
 
 async fn fetch_update(app: &AppHandle) -> tauri_plugin_updater::Result<Option<Update>> {
-    let updater = app.updater_builder().timeout(CHECK_TIMEOUT).build()?;
+    let updater = app
+        .updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        .configure_client(|builder| {
+            builder
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+        })
+        .build()?;
     Box::pin(updater.check()).await
+}
+
+/// Verify the current executable lives inside a macOS `*.app/Contents/MacOS/`
+/// bundle. `tauri-plugin-updater` falls back to swapping the executable's parent
+/// directory when `Contents/MacOS` is absent, which would wipe `target/debug`
+/// during `cargo tauri dev`.
+#[cfg(target_os = "macos")]
+fn running_from_macos_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|exe| is_macos_app_bundle_exe(&exe))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_app_bundle_exe(exe: &Path) -> bool {
+    let Some(macos_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(contents_dir) = macos_dir.parent() else {
+        return false;
+    };
+    let Some(app_dir) = contents_dir.parent() else {
+        return false;
+    };
+    macos_dir.file_name() == Some(OsStr::new("MacOS"))
+        && contents_dir.file_name() == Some(OsStr::new("Contents"))
+        && app_dir.extension() == Some(OsStr::new("app"))
+        && app_dir.file_stem().is_some_and(|stem| !stem.is_empty())
 }
 
 /// Tracks downloaded bytes and rate-limits progress UI updates.
@@ -402,7 +534,7 @@ fn should_emit_progress(
     let Some(elapsed) = elapsed else {
         return true;
     };
-    if total.is_some_and(|expected| next_bytes >= expected) {
+    if total.is_some_and(|expected| expected > 0 && next_bytes >= expected) {
         return true;
     }
     if elapsed >= PROGRESS_EMIT_INTERVAL {
@@ -432,14 +564,6 @@ fn release_url_for(version: Option<&str>) -> String {
     }
 }
 
-/// Trim release notes and collapse empty notes to `None`.
-#[must_use]
-fn normalize_notes(body: Option<&str>) -> Option<String> {
-    body.map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 /// Extract the `YYYY-MM-DD` date prefix from a formatted timestamp when present.
 #[must_use]
 fn pub_date_label(formatted: &str) -> String {
@@ -461,11 +585,13 @@ fn friendly_error(err: &tauri_plugin_updater::Error) -> String {
             "No published release found yet on GitHub.".to_string()
         }
         tauri_plugin_updater::Error::TargetNotFound(target) => {
-            format!("No release asset found for this Mac ({target}).")
+            unsupported_target_message(std::slice::from_ref(target))
+        }
+        tauri_plugin_updater::Error::TargetsNotFound(targets) => {
+            unsupported_target_message(targets)
         }
         tauri_plugin_updater::Error::FailedToDetermineExtractPath => {
-            "Cannot replace an unbundled build; download the release from GitHub instead."
-                .to_string()
+            UpdateError::Unbundled.to_string()
         }
         tauri_plugin_updater::Error::TempDirNotOnSameMountPoint => {
             "Move Observer Ward to /Applications before updating.".to_string()
@@ -479,12 +605,15 @@ fn friendly_error(err: &tauri_plugin_updater::Error) -> String {
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
+fn unsupported_target_message(targets: &[String]) -> String {
+    if targets.iter().any(|t| t.contains("x86_64")) {
+        "Prebuilt releases currently support Apple Silicon Macs only; see GitHub Releases."
+            .to_string()
+    } else if let Some(first) = targets.first() {
+        format!("No release asset found for this Mac ({first}).")
+    } else {
+        "No release asset found for this Mac.".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -493,11 +622,12 @@ fn now_epoch_ms() -> u64 {
     reason = "panicking on failure is standard in tests"
 )]
 mod tests {
-    use std::time::Duration;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use super::{
-        PROGRESS_EMIT_INTERVAL, UpdateManager, UpdatePhase, friendly_error, normalize_notes,
-        pub_date_label, release_url_for, should_emit_progress,
+        PROGRESS_EMIT_INTERVAL, ProgressTracker, UpdateManager, UpdatePhase, friendly_error,
+        is_macos_app_bundle_exe, pub_date_label, release_url_for, should_emit_progress,
     };
 
     #[test]
@@ -521,16 +651,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_notes_drops_blank_bodies() {
-        assert_eq!(normalize_notes(None), None);
-        assert_eq!(normalize_notes(Some("   \n\t ")), None);
-        assert_eq!(
-            normalize_notes(Some("  Bug fixes\n")),
-            Some("Bug fixes".to_string())
-        );
-    }
-
-    #[test]
     fn pub_date_label_extracts_iso_date() {
         assert_eq!(
             pub_date_label("2026-12-06 13:22:23.0 +00:00:00"),
@@ -538,6 +658,26 @@ mod tests {
         );
         assert_eq!(pub_date_label("2026-12-06T13:22:23Z"), "2026-12-06");
         assert_eq!(pub_date_label("custom"), "custom");
+    }
+
+    #[test]
+    fn macos_app_bundle_guard_accepts_only_bundled_executables() {
+        assert!(is_macos_app_bundle_exe(Path::new(
+            "/Applications/Observer Ward.app/Contents/MacOS/observer-ward"
+        )));
+        assert!(is_macos_app_bundle_exe(Path::new(
+            "/Users/georgios/Applications/Observer Ward.app/Contents/MacOS/observer-ward"
+        )));
+        assert!(!is_macos_app_bundle_exe(Path::new(
+            "/Users/georgios/src/observer-ward/src-tauri/target/debug/observer-ward"
+        )));
+        assert!(!is_macos_app_bundle_exe(Path::new(
+            "/usr/local/bin/observer-ward"
+        )));
+        assert!(!is_macos_app_bundle_exe(Path::new(
+            "/Applications/.app/Contents/MacOS/observer-ward"
+        )));
+        assert!(!is_macos_app_bundle_exe(Path::new("observer-ward")));
     }
 
     #[test]
@@ -567,6 +707,26 @@ mod tests {
             Some(100_000),
             Some(Duration::from_millis(5))
         ));
+        // Zero total must not trigger completion on every chunk.
+        assert!(!should_emit_progress(
+            100,
+            200,
+            Some(0),
+            Some(Duration::from_millis(5))
+        ));
+    }
+
+    #[test]
+    fn progress_tracker_handles_unknown_totals_and_saturates() {
+        let mut tracker = ProgressTracker::new();
+        let start = Instant::now();
+        assert!(tracker.record(1024, None, start));
+        assert!(!tracker.record(512, None, start + Duration::from_millis(10)));
+        assert!(tracker.record(512, None, start + PROGRESS_EMIT_INTERVAL));
+        assert_eq!(tracker.downloaded, 2048);
+
+        assert!(tracker.record(u64::MAX, Some(0), start + PROGRESS_EMIT_INTERVAL * 2));
+        assert_eq!(tracker.downloaded, u64::MAX);
     }
 
     #[test]
@@ -576,17 +736,41 @@ mod tests {
                 .contains("No published release")
         );
         assert!(
+            friendly_error(&tauri_plugin_updater::Error::TargetsNotFound(vec![
+                "darwin-x86_64-app".to_string(),
+                "darwin-x86_64".to_string(),
+            ]))
+            .contains("Apple Silicon")
+        );
+        assert!(
+            friendly_error(&tauri_plugin_updater::Error::TargetNotFound(
+                "darwin-aarch64".to_string()
+            ))
+            .contains("darwin-aarch64")
+        );
+        assert!(
             friendly_error(&tauri_plugin_updater::Error::FailedToDetermineExtractPath)
-                .contains("unbundled")
+                .contains(".app bundle")
         );
         assert!(
             friendly_error(&tauri_plugin_updater::Error::TempDirNotOnSameMountPoint)
                 .contains("/Applications")
         );
+        assert!(
+            friendly_error(&tauri_plugin_updater::Error::SignedVersionMismatch {
+                signed: "0.1.0".to_string(),
+                announced: "0.2.0".to_string(),
+            })
+            .contains("signature verification failed")
+        );
+        assert!(
+            friendly_error(&tauri_plugin_updater::Error::MissingSignedVersion)
+                .contains("signature verification failed")
+        );
     }
 
     #[test]
-    fn snapshot_serializes_tagged_update_phase() {
+    fn snapshot_serializes_tagged_update_phases() {
         let manager = UpdateManager::new("0.1.0".to_string());
         let json = serde_json::to_value(manager.snapshot()).expect("serialize");
         assert_eq!(json["current_version"], "0.1.0");
@@ -594,13 +778,18 @@ mod tests {
 
         let available = UpdatePhase::Available {
             version: "0.2.0".to_string(),
-            notes: Some("Auto-updater support".to_string()),
             pub_date: Some("2026-12-06".to_string()),
             release_url: release_url_for(Some("0.2.0")),
         };
         let available_json = serde_json::to_value(available).expect("serialize");
         assert_eq!(available_json["status"], "available");
         assert_eq!(available_json["version"], "0.2.0");
+
+        let restarting = UpdatePhase::Restarting {
+            version: "0.2.0".to_string(),
+        };
+        let restarting_json = serde_json::to_value(restarting).expect("serialize");
+        assert_eq!(restarting_json["status"], "restarting");
     }
 
     #[test]

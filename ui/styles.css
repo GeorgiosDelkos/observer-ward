@@ -1929,13 +1929,26 @@ input[type="number"] {
 
 .srow-actions {
   justify-content: flex-start;
+  flex-wrap: wrap;
   gap: 8px;
+  padding: 8px var(--pad);
 }
 
 .hint.inline,
 .form-error.inline {
   margin: 0;
   padding: 0 var(--pad) 10px;
+}
+
+.u-feedback {
+  display: grid;
+  gap: 8px;
+  padding: 10px var(--pad);
+}
+
+.u-feedback .hint.inline,
+.u-feedback .form-error.inline {
+  padding: 0;
 }
 
 .filter-bar {
@@ -1989,6 +2002,11 @@ input[type="number"] {
   box-shadow: inset 0 0 0 1px rgba(141, 155, 255, 0.24);
 }
 
+.update-banner.error {
+  background: linear-gradient(180deg, rgba(255, 92, 112, 0.09), rgba(255, 92, 112, 0.03));
+  box-shadow: inset 0 0 0 1px rgba(255, 92, 112, 0.22);
+}
+
 .u-head {
   display: flex;
   align-items: center;
@@ -2006,6 +2024,13 @@ input[type="number"] {
   background: var(--iris-bg);
   box-shadow: inset 0 0 0 1px var(--iris-line);
   color: #d4daff;
+}
+
+.u-ico.error {
+  background: rgba(255, 92, 112, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(255, 92, 112, 0.28);
+  color: var(--crit);
+  font: 600 12px var(--mono);
 }
 
 .u-ico svg {
@@ -2035,6 +2060,19 @@ input[type="number"] {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.u-txt span.u-err-msg {
+  font-family: var(--sans);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #ff9aa6;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  user-select: text;
 }
 
 .u-close {
@@ -2069,5 +2107,5 @@ input[type="number"] {
 }
 
 .u-settings-progress {
-  padding: 10px var(--pad);
+  padding: 2px 0;
 }

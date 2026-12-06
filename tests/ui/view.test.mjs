@@ -105,13 +105,14 @@ test("homeTop bell badge and footer bottom button carry disambiguating slots and
   assert.ok(footHtml.includes('aria-label="Notifications: 1 active issue"'));
 });
 
-test("homePage and bottom surface available updates and download progress", () => {
+test("homePage and bottom surface available updates, download/install/restart progress, and errors", () => {
   assert.equal(homePage().includes("update-banner"), false);
   assert.equal(bottom([], [], "home").includes("gear-dot"), false);
 
+  // Empty state (0 servers) still prepends the update banner cleanly.
+  setConfig({ servers: [], grafana: null });
   ingestUpdate({
     current_version: "0.1.0",
-    last_checked_ms: 1_700_000_000_000,
     state: {
       status: "available",
       version: "0.2.0",
@@ -122,6 +123,7 @@ test("homePage and bottom surface available updates and download progress", () =
 
   const availHome = homePage();
   assert.ok(availHome.includes("Update available"));
+  assert.ok(availHome.includes("Nothing to watch yet"));
   assert.ok(availHome.includes("v0.2.0 · 2026-12-06"));
   assert.ok(availHome.includes('data-action="install-update"'));
   assert.ok(availHome.includes('data-action="dismiss-update"'));
@@ -133,9 +135,17 @@ test("homePage and bottom surface available updates and download progress", () =
   // Footer gear dot stays visible so the user can still update from Settings.
   assert.ok(bottom([], [], "home").includes("gear-dot"));
 
+  // Unknown total shows indeterminate progress bar and clean initial text.
   ingestUpdate({
     current_version: "0.1.0",
-    last_checked_ms: 1_700_000_000_000,
+    state: { status: "downloading", version: "0.2.0", downloaded: 0, total: null },
+  });
+  const startingHtml = homePage();
+  assert.ok(startingHtml.includes("Starting download…"));
+  assert.ok(startingHtml.includes("indeterminate"));
+
+  ingestUpdate({
+    current_version: "0.1.0",
     state: {
       status: "downloading",
       version: "0.2.0",
@@ -145,5 +155,33 @@ test("homePage and bottom surface available updates and download progress", () =
   });
   const dlHome = homePage();
   assert.ok(dlHome.includes("Downloading v0.2.0"));
-  assert.ok(dlHome.includes("50%"));
+  assert.ok(dlHome.includes("50% · 5.0 MB / 10.0 MB"));
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    state: { status: "installing", version: "0.2.0" },
+  });
+  assert.ok(homePage().includes("Installing v0.2.0"));
+  assert.ok(homePage().includes("Replacing application bundle"));
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    state: { status: "restarting", version: "0.2.0" },
+  });
+  assert.ok(homePage().includes("Restarting…"));
+  assert.ok(homePage().includes("Launching Observer Ward v0.2.0"));
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    state: {
+      status: "error",
+      message: "Move Observer Ward to /Applications before updating.",
+      release_url: "https://github.com/GeorgiosDelkos/observer-ward/releases/tag/v0.2.0",
+    },
+  });
+  const errHome = homePage();
+  assert.ok(errHome.includes("Update failed"));
+  assert.ok(errHome.includes('data-action="dismiss-update-error"'));
+  assert.ok(errHome.includes("Open GitHub Releases"));
+  assert.equal(bottom([], [], "home").includes("gear-dot"), false);
 });

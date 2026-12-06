@@ -7,6 +7,7 @@ import {
   attention,
   dismissAllNotifications,
   dismissNotification,
+  dismissUpdateError,
   dismissUpdateVersion,
   displayName,
   errorOf,
@@ -97,6 +98,8 @@ let liveTimer = null;
 let lastFittedHeight = null;
 /** Live handle for syncing update progress into the open Settings form. */
 let settingsHandle = null;
+/** Prevents duplicate concurrent `install_update` clicks from the Overview banner. */
+let installingUpdate = false;
 
 function setPopoverVisible(visible) {
   popoverVisible = visible;
@@ -104,6 +107,9 @@ function setPopoverVisible(visible) {
   if (visible) {
     if (renderDirty) {
       renderDirty = false;
+      if (nav.page === "settings") {
+        settingsHandle?.syncUpdate(state.update, { skipResize: true });
+      }
       render();
     } else {
       updateLive();
@@ -555,6 +561,7 @@ const actions = {
   "open-url": (el) => invoke("open_url", { url: el.dataset.url }).catch(report),
   "install-update": () => installUpdate(),
   "dismiss-update": (el) => {
+    const keyboard = el.matches(":focus-visible");
     const version = el.dataset.version;
     dismissUpdateVersion(version);
     try {
@@ -565,6 +572,19 @@ const actions = {
       console.warn("failed to persist dismissed update version:", err);
     }
     render();
+    if (keyboard) {
+      (els.content.querySelector("button, [tabindex]") ?? els.top.querySelector("button"))
+        ?.focus({ preventScroll: true });
+    }
+  },
+  "dismiss-update-error": (el) => {
+    const keyboard = el.matches(":focus-visible");
+    dismissUpdateError();
+    render();
+    if (keyboard) {
+      (els.content.querySelector("button, [tabindex]") ?? els.top.querySelector("button"))
+        ?.focus({ preventScroll: true });
+    }
   },
   copy: (el) => copy(el.dataset.text),
   login: (el) => login(el.dataset.cluster),
@@ -631,10 +651,21 @@ function refreshNow() {
 }
 
 async function installUpdate() {
+  if (installingUpdate) {
+    return;
+  }
+  installingUpdate = true;
   try {
     await invoke("install_update");
   } catch (err) {
-    report(err);
+    // When the backend transitions into `UpdatePhase::Error`, the Overview
+    // error banner (and Settings status) already displays the full error with
+    // Retry + GitHub Releases actions; only toast if no error banner is shown.
+    if (state.update?.state?.status !== "error") {
+      report(err);
+    }
+  } finally {
+    installingUpdate = false;
   }
 }
 
@@ -1110,10 +1141,10 @@ async function init() {
   });
   await listen("update-status", (event) => {
     ingestUpdate(event.payload ?? null);
-    if (nav.page === "settings") {
-      settingsHandle?.syncUpdate(state.update);
-    }
     if (popoverVisible) {
+      if (nav.page === "settings") {
+        settingsHandle?.syncUpdate(state.update, { skipResize: true });
+      }
       render();
     } else {
       renderDirty = true;

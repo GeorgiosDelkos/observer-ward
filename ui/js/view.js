@@ -1,7 +1,7 @@
-// Renderers for the data pages: overview, cluster, namespace. Each returns
-// HTML for the window's three regions from the state and the navigation.
-// Interactive elements carry `data-action` (and the ids they act on);
-// app.js dispatches on it.
+// Renderers for the data pages: overview, notifications, cluster, namespace.
+// Each returns HTML for the window's three regions from the state and the
+// navigation. Interactive elements carry `data-action` (and the ids they
+// act on); app.js dispatches on it.
 
 import {
   age,
@@ -43,9 +43,6 @@ import {
   workloads,
 } from "./model.js";
 
-/** Attention rows shown before "Show more". */
-const ATTENTION_ROWS = 3;
-
 // ── Icons ───────────────────────────────────────
 
 const svg = (body, extra = "") =>
@@ -53,8 +50,14 @@ const svg = (body, extra = "") =>
 
 const ICONS = {
   chev: svg('<path d="M6 3.5 10.5 8 6 12.5" stroke-width="1.6"/>', 'class="chev"'),
+  external: svg('<path d="M6.5 3.5h6v6M12.5 3.5 5 11" stroke-width="1.5"/>', 'class="chev"'),
   back: svg('<path d="M10 3.5 5.5 8 10 12.5" stroke-width="1.8"/>'),
   plus: svg('<path d="M8 3v10M3 8h10" stroke-width="1.8"/>'),
+  bell: svg('<path d="M12 6.5a4 4 0 0 0-8 0c0 3.2-1.4 4.4-1.8 4.8h11.6c-.4-.4-1.8-1.6-1.8-4.8Z" stroke-width="1.5"/><path d="M6.6 13.3a1.6 1.6 0 0 0 2.8 0" stroke-width="1.5"/>'),
+  check: svg('<path d="M3.5 8.5 6.5 11.5 12.5 4.5" stroke-width="1.7"/>'),
+  checkAll: svg('<path d="M1.8 8.5 4.5 11.2 10 5" stroke-width="1.5"/><path d="M6.8 10.6 7.5 11.2 14.2 4.5" stroke-width="1.5"/>'),
+  restore: svg('<path d="M4.2 5.2H8.8a3.8 3.8 0 1 1 0 7.6H5.5" stroke-width="1.5"/><path d="M6.2 3 4 5.2l2.2 2.2" stroke-width="1.5"/>'),
+  search: svg('<circle cx="7.2" cy="7.2" r="4.2" stroke-width="1.5"/><path d="m10.5 10.5 3 3" stroke-width="1.6"/>'),
   more: svg('<circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none"/>'),
   gear: svg('<circle cx="8" cy="8" r="2.2" stroke-width="1.5"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1" stroke-width="1.5"/>'),
   power: svg('<path d="M8 2v5.5" stroke-width="1.6"/><path d="M4.6 4.4a5 5 0 1 0 6.8 0" stroke-width="1.6"/>'),
@@ -144,11 +147,34 @@ function moreButton(action, attrs) {
   return `<button class="round" data-action="${action}" ${attrs} aria-label="More actions">${ICONS.more}</button>`;
 }
 
-export function bottom(issues) {
+export function bottom(active, dismissed = [], currentPage = "home") {
   const sources = state.servers.length;
-  const count = issues.length;
-  const issuesText = count === 0 ? "all clear" : `${count} ${count === 1 ? "issue" : "issues"}`;
-  return `<span class="foot-text">${sources} ${sources === 1 ? "source" : "sources"} · ${issuesText}</span>
+  const sourcesText = `${sources} ${sources === 1 ? "source" : "sources"}`;
+  const count = active.length;
+  const tone = count === 0 ? "" : active.some((i) => i.level === "crit") ? " crit" : " warn";
+  const issuesText = count > 0
+    ? `${count} ${count === 1 ? "issue" : "issues"}`
+    : dismissed.length > 0
+      ? `all clear (${dismissed.length} ack)`
+      : "all clear";
+  const ariaLabel = count > 0
+    ? `Notifications: ${count} active ${count === 1 ? "issue" : "issues"}`
+    : dismissed.length > 0
+      ? `Notifications: all clear, ${dismissed.length} acknowledged`
+      : "Notifications: all clear";
+  const dotEl = count > 0 ? `<span class="foot-dot${tone}" aria-hidden="true"></span>` : "";
+  const isNotif = currentPage === "notifications";
+  const current = isNotif ? ' aria-current="page"' : "";
+  const title = isNotif
+    ? "Viewing notifications"
+    : count > 0
+      ? `Open notifications (${issuesText})`
+      : "Open notifications";
+  return `<span class="foot-left">
+      <span class="foot-text">${sourcesText}</span>
+      <span class="foot-sep" aria-hidden="true">·</span>
+      <button class="foot-issues${tone}" data-action="notifications" data-slot="bottom" aria-label="${ariaLabel}" title="${title}"${current}>${dotEl}${issuesText}</button>
+    </span>
     <span class="foot-actions">
       <button class="round" data-action="settings" aria-label="Settings" title="Settings">${ICONS.gear}</button>
       <button class="round" data-action="quit" aria-label="Quit Observer Ward" title="Quit">${ICONS.power}</button>
@@ -157,13 +183,25 @@ export function bottom(issues) {
 
 // ── Overview ────────────────────────────────────
 
-export function homeTop() {
+export function homeTop(active = []) {
   return `<span class="mark" aria-hidden="true"></span><span class="brand grow">Observer Ward</span>
     ${livePill()}
+    ${bellButton(active)}
     <button class="round" data-action="add" aria-label="Add a cluster or host" title="Add a cluster or host">${ICONS.plus}</button>`;
 }
 
-export function homePage(nav, issues) {
+function bellButton(active) {
+  const count = active.length;
+  const tone = count === 0 ? "" : active.some((i) => i.level === "crit") ? " crit" : " warn";
+  const badgeText = count > 99 ? "99+" : String(count);
+  const badge = count > 0 ? `<span class="bell-badge${tone}" aria-hidden="true">${badgeText}</span>` : "";
+  const label = count === 0
+    ? "Notifications (all clear)"
+    : `Notifications (${count} ${count === 1 ? "issue" : "issues"})`;
+  return `<button class="round bell${tone}" data-action="notifications" data-slot="top" aria-label="${label}" title="${label}">${ICONS.bell}${badge}</button>`;
+}
+
+export function homePage() {
   if (state.servers.length === 0) {
     return `<div class="empty">
       <span class="mark big" aria-hidden="true"></span>
@@ -172,7 +210,7 @@ export function homePage(nav, issues) {
       <button class="pill primary" data-action="add">Add a cluster or host</button>
     </div>`;
   }
-  const parts = [attentionCard(nav, issues)];
+  const parts = [];
   const k8s = clusters();
   if (k8s.length > 0) {
     parts.push(sectionLabel("Clusters", k8s.length), ...k8s.map(clusterCard));
@@ -184,32 +222,159 @@ export function homePage(nav, issues) {
   return parts.join("");
 }
 
-function sectionLabel(text, count) {
-  return `<div class="sec"><span class="label">${text}</span><span class="count">${count}</span></div>`;
+function sectionLabel(text, count, tone = "") {
+  const cls = tone ? ` ${tone}` : "";
+  return `<div class="sec"><span class="label${cls}">${text}</span><span class="count">${count}</span></div>`;
 }
 
-function attentionCard(nav, items) {
-  if (items.length === 0) {
-    return "";
+// ── Notifications ───────────────────────────────
+
+function matchesNotification(item, term) {
+  const severity = item.level === "crit" ? "critical" : "warning";
+  return (item.title ?? "").toLowerCase().includes(term)
+    || (item.detail ?? "").toLowerCase().includes(term)
+    || (item.category ?? "").toLowerCase().includes(term)
+    || severity.includes(term);
+}
+
+/**
+ * Filter active and acknowledged notifications using the active severity tab
+ * and inline search term. Shared by the page, header bulk controls, and actions.
+ */
+export function filterNotifications(nav, active, dismissed) {
+  const term = (nav.filter ?? "").trim().toLowerCase();
+  const sev = active.length > 0 ? (nav.notifFilter ?? "all") : "all";
+  const critAll = active.filter((i) => i.level === "crit");
+  const warnAll = active.filter((i) => i.level === "warn");
+  const byTerm = (list) => (term ? list.filter((i) => matchesNotification(i, term)) : list);
+  const crit = sev === "warn" ? [] : byTerm(critAll);
+  const warn = sev === "crit" ? [] : byTerm(warnAll);
+  const visibleActive = [...crit, ...warn];
+  const bySev = (list) => (sev === "all" ? list : list.filter((i) => i.level === sev));
+  const shownDismissed = byTerm(bySev(dismissed));
+  const filtered = Boolean(term) || sev !== "all";
+  return { term, sev, critAll, warnAll, crit, warn, visibleActive, shownDismissed, filtered };
+}
+
+export function notificationsTop(nav, active, dismissed) {
+  const { critAll, warnAll, visibleActive, filtered } = filterNotifications(nav, active, dismissed);
+  const subParts = [];
+  if (critAll.length > 0) {
+    subParts.push(`${critAll.length} critical`);
   }
-  const shown = nav.allIssues ? items : items.slice(0, ATTENTION_ROWS);
-  const rows = shown.map((item) => {
-    const go = item.go ? ` data-go='${escapeHtml(JSON.stringify(item.go))}'` : "";
-    const url = item.url ? ` data-url="${escapeHtml(item.url)}"` : "";
-    const clickable = item.go || item.url;
-    const tag = clickable ? "button" : "div";
-    const action = item.go ? ' data-action="go"' : item.url ? ' data-action="open-url"' : "";
-    return `<${tag} class="a-row"${action}${go}${url}>
-      <span class="a-ico ${item.level}">${item.icon}</span>
-      <span class="a-txt"><b>${escapeHtml(item.title)}</b><span>${escapeHtml(item.detail)}</span></span>
-      ${clickable ? ICONS.chev : ""}</${tag}>`;
-  });
-  const hidden = items.length - shown.length;
-  const more = hidden > 0
-    ? `<button class="a-more" data-action="all-issues">Show ${hidden} more</button>`
+  if (warnAll.length > 0) {
+    subParts.push(`${warnAll.length} ${warnAll.length === 1 ? "warning" : "warnings"}`);
+  }
+  if (subParts.length === 0) {
+    subParts.push("All clear");
+  }
+  if (dismissed.length > 0) {
+    subParts.push(`${dismissed.length} ack`);
+  }
+  const hasAny = active.length > 0 || dismissed.length > 0;
+  const filtering = hasAny && Boolean(nav.filterOpen || nav.filter);
+  const filterBtn = hasAny
+    ? `<button class="round${filtering ? " active" : ""}" data-action="toggle-filter" aria-label="Filter notifications" aria-pressed="${filtering}" title="Filter notifications (/)">${ICONS.search}</button>`
     : "";
-  const tone = items[0].level;
-  return `<div class="card alert ${tone}">${rows.join("")}${more}</div>`;
+  const ackLabel = filtered ? "Acknowledge shown notifications" : "Acknowledge all notifications";
+  const ackTitle = filtered ? "Acknowledge shown" : "Acknowledge all";
+  const bulkBtn = visibleActive.length > 0
+    ? `<button class="round" data-action="dismiss-all" aria-label="${ackLabel}" title="${ackTitle}">${ICONS.checkAll}</button>`
+    : "";
+  return subTop({
+    title: "Notifications",
+    sub: subParts.join(" · "),
+    action: `${filterBtn}${bulkBtn}`,
+  });
+}
+
+export function notificationsPage(nav, active, dismissed) {
+  if (active.length === 0 && dismissed.length === 0) {
+    return `<div class="card empty notif-empty">
+      <span class="clear-badge" aria-hidden="true">${ICONS.check}</span>
+      <b>All clear</b>
+      <p>Every watched cluster, node, pod, host, and alert is healthy.</p>
+    </div>`;
+  }
+
+  const { term, sev, critAll, warnAll, crit, warn, shownDismissed, filtered } =
+    filterNotifications(nav, active, dismissed);
+
+  const parts = [];
+  if (active.length > 0) {
+    parts.push(`<div class="seg" role="group" aria-label="Filter notifications by severity">
+      <button data-action="notif-filter" data-sev="all" aria-pressed="${sev === "all"}">All <span class="n">${active.length}</span></button>
+      <button data-action="notif-filter" data-sev="crit" aria-pressed="${sev === "crit"}">Critical <span class="n${critAll.length ? " crit" : ""}">${critAll.length}</span></button>
+      <button data-action="notif-filter" data-sev="warn" aria-pressed="${sev === "warn"}">Warning <span class="n${warnAll.length ? " warn" : ""}">${warnAll.length}</span></button>
+    </div>`);
+  }
+
+  if (crit.length > 0) {
+    parts.push(
+      sectionLabel("Critical", crit.length, "crit"),
+      `<div class="card alert crit">${crit.map((item) => notifRow(item, false)).join("")}</div>`,
+    );
+  }
+  if (warn.length > 0) {
+    parts.push(
+      sectionLabel("Warning", warn.length, "warn"),
+      `<div class="card alert warn">${warn.map((item) => notifRow(item, false)).join("")}</div>`,
+    );
+  }
+
+  if (active.length === 0 && dismissed.length > 0 && !term) {
+    parts.push(`<div class="card notif-caught-up">
+      <span class="clear-badge sm" aria-hidden="true">${ICONS.check}</span>
+      <span class="caught-up-txt"><b>All caught up</b><span>${dismissed.length} acknowledged ${dismissed.length === 1 ? "item" : "items"} below</span></span>
+    </div>`);
+  } else if (crit.length === 0 && warn.length === 0 && active.length > 0) {
+    const emptyMsg = term
+      ? `No active notifications match “${escapeHtml(term)}”.`
+      : sev === "crit"
+        ? "No critical notifications."
+        : "No warning notifications.";
+    parts.push(`<div class="card"><p class="wait">${emptyMsg}</p></div>`);
+  }
+
+  if (shownDismissed.length > 0) {
+    const restoreLabel = filtered ? "Restore shown" : "Restore all";
+    parts.push(
+      `<div class="sec"><span class="label">Acknowledged</span><button class="sec-action" data-action="restore-all">${restoreLabel}</button></div>`,
+      `<div class="card notif-muted">${shownDismissed.map((item) => notifRow(item, true)).join("")}</div>`,
+    );
+  } else if (term && crit.length === 0 && warn.length === 0 && active.length === 0) {
+    parts.push(`<div class="card"><p class="wait">No notifications match “${escapeHtml(term)}”.</p></div>`);
+  }
+
+  return parts.join("");
+}
+
+function notifRow(item, isAck) {
+  const go = item.go ? ` data-go='${escapeHtml(JSON.stringify(item.go))}'` : "";
+  const url = item.url ? ` data-url="${escapeHtml(item.url)}"` : "";
+  const clickable = Boolean(item.go || item.url);
+  const tag = clickable ? "button" : "div";
+  const action = item.go ? ' data-action="go"' : item.url ? ' data-action="open-url"' : "";
+  const idAttr = clickable ? ` data-id="${escapeHtml(item.id)}"` : "";
+  const externalAria = item.url && !item.go
+    ? ` aria-label="${escapeHtml(`${item.title} — ${item.detail} (opens in browser)`)}"`
+    : "";
+  const trail = item.go ? ICONS.chev : item.url ? ICONS.external : "";
+  const actAction = isAck ? "restore" : "dismiss";
+  const actLabel = isAck ? `Restore ${item.title}` : `Acknowledge ${item.title}`;
+  const actTitle = isAck ? "Restore" : "Acknowledge";
+  const actIcon = isAck ? ICONS.restore : ICONS.check;
+  return `<div class="n-row${isAck ? " ack" : ""}">
+    <${tag} class="n-main"${action}${idAttr}${go}${url}${externalAria}>
+      <span class="a-ico ${item.level}" aria-hidden="true">${item.icon}</span>
+      <span class="a-txt">
+        <b title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</b>
+        <span class="n-detail" title="${escapeHtml(item.detail)}">${escapeHtml(item.detail)}</span>
+      </span>
+      ${trail}
+    </${tag}>
+    <button class="n-act" data-action="${actAction}" data-id="${escapeHtml(item.id)}" aria-label="${escapeHtml(actLabel)}" title="${actTitle}">${actIcon}</button>
+  </div>`;
 }
 
 function clusterCard(server) {

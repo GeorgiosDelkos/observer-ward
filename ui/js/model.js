@@ -1,5 +1,5 @@
 // App state and everything derived from it: per-card history, restart
-// tracking, health levels, and the "needs attention" list. No DOM here.
+// tracking, health levels, and notifications. No DOM here.
 
 import { level, setThresholds, worse } from "./format.js";
 
@@ -34,6 +34,8 @@ export const state = {
   syncing: false,
   /** Clusters whose credential-plugin login is running. */
   loggingIn: new Set(),
+  /** Notification id -> scope ({ server?, grafanaAlert? }) acknowledged by the user. */
+  dismissed: new Map(),
 };
 
 export function setConfig(config) {
@@ -50,6 +52,7 @@ export function setConfig(config) {
     }
   }
   state.reports = reports;
+  pruneDismissed();
 }
 
 export function serverConfig(name) {
@@ -178,10 +181,12 @@ export function ingestMetrics(update) {
   }
   state.updatedAt = now;
   state.syncing = false;
+  pruneDismissed();
 }
 
 export function ingestAlerts(update) {
   state.alerts = update;
+  pruneDismissed();
 }
 
 /** A namespace whose pods could not be listed keeps its last pods. */
@@ -390,12 +395,13 @@ export function workloads(pods) {
   return list;
 }
 
-// ── Attention ───────────────────────────────────
+// ── Notifications ───────────────────────────────
 
 /**
  * Everything that needs a look, worst first: offline sources, unhealthy
  * nodes, failing or restarting pods, anything at a critical threshold,
- * and firing Grafana alerts. Each item says where to go to see it.
+ * and firing Grafana alerts. Each item carries a stable `id` for
+ * acknowledge/restore tracking and says where to go to see it.
  */
 export function attention() {
   const items = [];
@@ -404,6 +410,8 @@ export function attention() {
     const error = errorOf(server.name);
     if (error) {
       items.push({
+        id: `offline:${server.name}`,
+        category: server.type === "k8s" ? "Cluster" : "Host",
         level: "crit",
         icon: "!",
         title: `${label} is offline`,
@@ -423,22 +431,118 @@ export function attention() {
   return items.sort((a, b) => rank[a.level] - rank[b.level]);
 }
 
+function pruneDismissed() {
+  if (state.dismissed.size === 0) {
+    return;
+  }
+  const activeIds = new Set(attention().map((item) => item.id));
+  for (const [id, scope] of state.dismissed) {
+    if (activeIds.has(id)) {
+      continue;
+    }
+    // Keep acknowledgements across transient offline blips (mirroring history/restarts)
+    // and temporary Grafana fetch errors; prune immediately on removal or resolution.
+    if (scope?.server && serverConfig(scope.server) && state.reports.get(scope.server)?.status !== "online") {
+      continue;
+    }
+    if (scope?.grafanaAlert && state.grafanaEnabled && (!state.alerts || Boolean(state.alerts.source_error))) {
+      continue;
+    }
+    state.dismissed.delete(id);
+  }
+}
+
+export function dismissNotification(id, scope = null) {
+  if (!id) {
+    return;
+  }
+  const resolved = scope ?? attention().find((item) => item.id === id)?.scope ?? null;
+  state.dismissed.set(id, resolved);
+}
+
+export function dismissAllNotifications(items = attention()) {
+  for (const item of items) {
+    state.dismissed.set(item.id, item.scope ?? null);
+  }
+}
+
+export function restoreNotification(id) {
+  state.dismissed.delete(id);
+}
+
+export function restoreAllNotifications(items = null) {
+  if (Array.isArray(items)) {
+    for (const item of items) {
+      state.dismissed.delete(item.id);
+    }
+    return;
+  }
+  state.dismissed.clear();
+}
+
+export function isDismissed(id) {
+  return state.dismissed.has(id);
+}
+
+/** Split current issues into active (unacknowledged) and acknowledged lists. */
+export function splitNotifications(items = attention()) {
+  const active = [];
+  const dismissed = [];
+  for (const item of items) {
+    if (state.dismissed.has(item.id)) {
+      dismissed.push(item);
+    } else {
+      active.push(item);
+    }
+  }
+  return { active, dismissed };
+}
+
 function clusterAttention(cluster) {
   const metrics = metricsOf(cluster);
   if (!metrics) {
     return [];
   }
   const label = displayName(cluster);
+  const scope = { server: cluster };
   const items = [];
   for (const node of metrics.nodes ?? []) {
     const go = { page: "cluster", cluster, tab: "nodes", open: node.name };
     if (!node.ready) {
-      items.push({ level: "crit", icon: "!", title: `${node.name} is not ready`, detail: label, go });
+      items.push({
+        id: `node-ready:${cluster}/${node.name}`,
+        scope,
+        category: "Node",
+        level: "crit",
+        icon: "!",
+        title: `${node.name} is not ready`,
+        detail: label,
+        go,
+      });
     } else if (node.problems.length > 0) {
       const problems = node.problems.join(", ");
-      items.push({ level: "crit", icon: "!", title: `${node.name}: ${problems}`, detail: label, go });
+      const problemKey = [...node.problems].sort().join(",");
+      items.push({
+        id: `node-problems:${cluster}/${node.name}:${problemKey}`,
+        scope,
+        category: "Node",
+        level: "crit",
+        icon: "!",
+        title: `${node.name}: ${problems}`,
+        detail: label,
+        go,
+      });
     } else if (usageLevel(node.usage) === "crit") {
-      items.push({ level: "crit", icon: "▲", title: `${node.name} is near capacity`, detail: `${label} · ${hottest(node.usage)}`, go });
+      items.push({
+        id: `node-usage:${cluster}/${node.name}`,
+        scope,
+        category: "Node",
+        level: "crit",
+        icon: "▲",
+        title: `${node.name} is near capacity`,
+        detail: `${label} · ${hottest(node.usage)}`,
+        go,
+      });
     }
   }
   for (const ns of metrics.namespaces) {
@@ -459,12 +563,16 @@ function resourceAttention(cluster, ns) {
     return [];
   }
   const items = [];
+  const scope = { server: cluster };
   const where = `${displayName(cluster)} / ${ns.name}`;
   const go = { page: "namespace", cluster, namespace: ns.name, tab: "resources" };
   for (const pvc of res.pvcs ?? []) {
     const lvl = pvcLevel(pvc);
     if (lvl !== "ok") {
       items.push({
+        id: `pvc:${cluster}/${ns.name}/${pvc.name}:${pvc.phase}`,
+        scope,
+        category: "Volume",
         level: lvl,
         icon: "!",
         title: `PVC ${pvc.name} is ${pvc.phase.toLowerCase()}`,
@@ -476,6 +584,9 @@ function resourceAttention(cluster, ns) {
   for (const w of res.workloads ?? []) {
     if (workloadLevel(w) !== "ok") {
       items.push({
+        id: `workload:${cluster}/${ns.name}/${w.kind}/${w.name}`,
+        scope,
+        category: "Workload",
         level: "warn",
         icon: "!",
         title: `${w.name}: ${w.ready}/${w.desired} ready`,
@@ -490,16 +601,44 @@ function resourceAttention(cluster, ns) {
 function podAttention(cluster, namespace, pod) {
   const go = { page: "namespace", cluster, namespace, open: pod.name };
   const where = `${displayName(cluster)} / ${namespace}`;
+  const scope = { server: cluster };
   if (FAILED_STATUSES.has(pod.status)) {
-    return { level: "crit", icon: "!", title: `${pod.name}: ${pod.status}`, detail: where, go };
+    return {
+      id: `pod-status:${cluster}/${namespace}/${pod.name}:${pod.status}`,
+      scope,
+      category: "Pod",
+      level: "crit",
+      icon: "!",
+      title: `${pod.name}: ${pod.status}`,
+      detail: where,
+      go,
+    };
+  }
+  if (level(Math.max(pod.usage?.cpu_percent ?? 0, pod.usage?.memory_percent ?? 0)) === "crit") {
+    return {
+      id: `pod-usage:${cluster}/${namespace}/${pod.name}`,
+      scope,
+      category: "Pod",
+      level: "crit",
+      icon: "▲",
+      title: `${pod.name} is near its ceiling`,
+      detail: `${where} · ${hottest(pod.usage)}`,
+      go,
+    };
   }
   if (recentlyRestarted(podKey(cluster, namespace, pod.name))) {
     const times = pod.restart_count === 1 ? "once" : `${pod.restart_count} times`;
     const event = pod.last_event ? ` · ${pod.last_event}` : "";
-    return { level: "warn", icon: "↻", title: `${pod.name} restarted ${times}`, detail: `${where}${event}`, go };
-  }
-  if (level(Math.max(pod.usage?.cpu_percent ?? 0, pod.usage?.memory_percent ?? 0)) === "crit") {
-    return { level: "crit", icon: "▲", title: `${pod.name} is near its ceiling`, detail: `${where} · ${hottest(pod.usage)}`, go };
+    return {
+      id: `pod-restart:${cluster}/${namespace}/${pod.name}:${pod.restart_count}`,
+      scope,
+      category: "Pod",
+      level: "warn",
+      icon: "↻",
+      title: `${pod.name} restarted ${times}`,
+      detail: `${where}${event}`,
+      go,
+    };
   }
   return null;
 }
@@ -509,7 +648,16 @@ function hostAttention(name) {
   if (!metrics || usageLevel(metrics) !== "crit") {
     return [];
   }
-  return [{ level: "crit", icon: "▲", title: `${displayName(name)} is near capacity`, detail: hottest(metrics), go: null }];
+  return [{
+    id: `host-usage:${name}`,
+    scope: { server: name },
+    category: "Host",
+    level: "crit",
+    icon: "▲",
+    title: `${displayName(name)} is near capacity`,
+    detail: hottest(metrics),
+    go: null,
+  }];
 }
 
 function alertAttention() {
@@ -517,18 +665,37 @@ function alertAttention() {
     return [];
   }
   if (state.alerts.source_error) {
-    return [{ level: "warn", icon: "◌", title: "Grafana is unreachable", detail: state.alerts.source_error, go: null }];
+    return [{
+      id: "grafana-error",
+      category: "Grafana",
+      level: "warn",
+      icon: "◌",
+      title: "Grafana is unreachable",
+      detail: state.alerts.source_error,
+      go: null,
+    }];
   }
+  const seen = new Map();
   return (state.alerts.alerts ?? [])
     .filter((a) => a.state === "active" && (a.severity === "critical" || a.severity === "warning"))
-    .map((a) => ({
-      level: a.severity === "critical" ? "crit" : "warn",
-      icon: "◆",
-      title: a.name,
-      detail: a.summary || "Grafana alert",
-      url: a.generator_url ?? null,
-      go: null,
-    }));
+    .map((a) => {
+      const base = a.fingerprint
+        ? `grafana:${a.fingerprint}:${a.severity}`
+        : `grafana:${a.name}:${a.severity}:${a.summary ?? ""}:${a.generator_url ?? ""}`;
+      const dup = (seen.get(base) ?? 0) + 1;
+      seen.set(base, dup);
+      return {
+        id: dup === 1 ? base : `${base}#${dup}`,
+        scope: { grafanaAlert: true },
+        category: "Grafana",
+        level: a.severity === "critical" ? "crit" : "warn",
+        icon: "◆",
+        title: a.name,
+        detail: a.summary || "Grafana alert",
+        url: a.generator_url ?? null,
+        go: null,
+      };
+    });
 }
 
 function hottest(usage) {

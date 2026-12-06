@@ -25,12 +25,15 @@ use crate::metrics::{AlertsUpdate, MetricsUpdate};
 use crate::poller::RetryNow;
 use crate::terminal::{self, TerminalError};
 use crate::tray::NativeDialogGuard;
+use crate::updater::{UpdateError, UpdateManager, UpdateSnapshot};
 
 pub(crate) struct WakeState(pub(crate) Arc<Notify>);
 pub(crate) struct TokenEpochState(pub(crate) Arc<TokenEpoch>);
 pub(crate) struct RetryState(pub(crate) Arc<RetryNow>);
 pub(crate) struct LatestMetrics(pub(crate) Arc<Mutex<Option<Arc<MetricsUpdate>>>>);
 pub(crate) struct LatestAlerts(pub(crate) Arc<Mutex<Option<Arc<AlertsUpdate>>>>);
+pub(crate) struct UpdateState(pub(crate) Arc<UpdateManager>);
+pub(crate) struct UpdateWakeState(pub(crate) Arc<Notify>);
 
 /// Every way a command can fail. Typed up to the IPC boundary, where it
 /// serializes as its full cause chain, the string the frontend shows.
@@ -44,6 +47,8 @@ pub(crate) enum CommandError {
     Grafana(#[from] GrafanaError),
     #[error(transparent)]
     Terminal(#[from] TerminalError),
+    #[error(transparent)]
+    Update(#[from] UpdateError),
     #[error("server '{0}' not found")]
     UnknownServer(String),
     #[error("cluster '{server}' does not watch namespace '{namespace}'")]
@@ -104,6 +109,7 @@ pub(crate) async fn save_settings(
     app: tauri::AppHandle,
     store: State<'_, Arc<ConfigStore>>,
     wake: State<'_, WakeState>,
+    update_wake: State<'_, UpdateWakeState>,
     settings: Settings,
 ) -> CommandResult<AppConfig> {
     // A disabled connection is not polled, so its URL is not checked.
@@ -117,6 +123,7 @@ pub(crate) async fn save_settings(
     settings.clone().apply_to(&mut candidate);
     candidate.validate_change_from(&current)?;
 
+    let previous_auto_updates = current.auto_check_updates;
     let previous = current.global_shortcut;
     let next_shortcut = settings.global_shortcut.clone();
     if next_shortcut != previous {
@@ -138,6 +145,9 @@ pub(crate) async fn save_settings(
         }
     };
     wake.0.notify_one();
+    if !previous_auto_updates && next.auto_check_updates {
+        update_wake.0.notify_one();
+    }
     Ok(next)
 }
 
@@ -798,6 +808,34 @@ pub(crate) fn get_latest_alerts(state: State<'_, LatestAlerts>) -> Option<Arc<Al
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .map(Arc::clone)
+}
+
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro requires owned State parameters"
+)]
+pub(crate) fn get_update_status(state: State<'_, UpdateState>) -> UpdateSnapshot {
+    state.0.snapshot()
+}
+
+/// Manually check GitHub Releases for a newer signed version.
+#[tauri::command]
+pub(crate) async fn check_for_updates(
+    app: tauri::AppHandle,
+    state: State<'_, UpdateState>,
+) -> CommandResult<UpdateSnapshot> {
+    Ok(state.0.check(&app, true).await)
+}
+
+/// Download, verify, and install the available update, then restart the app.
+#[tauri::command]
+pub(crate) async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, UpdateState>,
+) -> CommandResult<()> {
+    state.0.install(&app).await?;
+    Ok(())
 }
 
 #[tauri::command]

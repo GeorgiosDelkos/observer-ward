@@ -1,8 +1,8 @@
 // The add and settings pages. Unlike the data pages they own their DOM
 // while open: a metrics update must not re-render a half-filled form.
 
-import { escapeHtml } from "./format.js";
-import { clusters, isAutoDiscover, serverConfig } from "./model.js";
+import { downloadSize, escapeHtml } from "./format.js";
+import { clusters, isAutoDiscover, serverConfig, updateProgressPercent } from "./model.js";
 
 const { invoke } = window.__TAURI__.core;
 
@@ -749,7 +749,7 @@ function editHtml(server, initialAuto = false) {
 // ── Settings ────────────────────────────────────
 
 /** Render the settings page into `root`; `onSaved()` runs after a save. */
-export function mountSettings(root, { onSaved, onResize }) {
+export function mountSettings(root, { onSaved, onResize, initialUpdate = null }) {
   root.innerHTML = settingsHtml();
   // Everything is looked up in this form, which outlives a page change
   // only as a detached node: late loads then write nowhere.
@@ -757,14 +757,140 @@ export function mountSettings(root, { onSaved, onResize }) {
   const $ = (id) => formEl.querySelector(`#${id}`);
   const error = $("s-error");
   const grafanaStatus = $("s-grafana-status");
+  const updateFeedback = $("s-update-feedback");
+  const updateStatus = $("s-update-status");
+  const updateProgress = $("s-update-progress");
+  const updateFill = $("s-update-fill");
+  const checkBtn = $("s-check-update");
+  const installBtn = $("s-install-update");
+  const releaseBtn = $("s-release-notes");
+  const versionLabel = $("s-version");
   let tokenStored = false;
   let clearPending = false;
+  let updateSyncSeq = 0;
+  let liveUpdateSeen = false;
 
   function setStatus(text, isError = false) {
     grafanaStatus.textContent = text;
     grafanaStatus.className = isError ? "form-error inline" : "hint inline";
     grafanaStatus.hidden = !text;
     if (formEl.isConnected) {
+      onResize();
+    }
+  }
+
+  function showUpdateError(message) {
+    updateProgress.hidden = true;
+    updateFill.classList.remove("indeterminate");
+    updateFill.style.width = "0%";
+    updateStatus.textContent = message;
+    updateStatus.className = "form-error inline";
+    updateStatus.hidden = false;
+    updateFeedback.hidden = false;
+    if (formEl.isConnected) {
+      onResize();
+    }
+  }
+
+  function syncUpdate(snapshot, { skipResize = false, fromEvent = false } = {}) {
+    if (!formEl.isConnected || !snapshot) {
+      return;
+    }
+    if (fromEvent) {
+      liveUpdateSeen = true;
+    }
+    updateSyncSeq += 1;
+    if (snapshot.current_version) {
+      versionLabel.textContent = `v${snapshot.current_version}`;
+    }
+    const phase = snapshot.state ?? { status: "idle" };
+    const status = phase.status;
+    const installing = status === "downloading" || status === "installing" || status === "restarting";
+    const busy = status === "checking" || installing;
+
+    checkBtn.disabled = busy;
+    checkBtn.hidden = installing;
+    checkBtn.textContent = status === "checking" ? "Checking…" : "Check for updates";
+
+    installBtn.hidden = status !== "available" && !installing;
+    installBtn.disabled = installing;
+    installBtn.textContent = status === "downloading"
+      ? "Downloading…"
+      : status === "installing"
+        ? "Installing…"
+        : status === "restarting"
+          ? "Restarting…"
+          : "Update & restart";
+
+    const hasUrl = Boolean(phase.release_url) && (status === "available" || status === "error");
+    releaseBtn.hidden = !hasUrl;
+    if (hasUrl) {
+      releaseBtn.dataset.url = phase.release_url;
+      releaseBtn.textContent = status === "error" ? "Open GitHub Releases" : "Release notes";
+    }
+
+    if (status === "downloading") {
+      const pct = updateProgressPercent(phase.downloaded, phase.total);
+      updateProgress.hidden = false;
+      updateFill.classList.toggle("indeterminate", pct == null);
+      updateFill.style.width = `${pct ?? 28}%`;
+      const detail = pct != null
+        ? `${pct}% · ${downloadSize(phase.downloaded)} / ${downloadSize(phase.total)}`
+        : phase.downloaded > 0
+          ? downloadSize(phase.downloaded)
+          : "starting…";
+      updateStatus.textContent = `Downloading v${phase.version}… ${detail}`;
+      updateStatus.className = "hint inline";
+      updateStatus.hidden = false;
+      updateFeedback.hidden = false;
+    } else if (status === "installing") {
+      updateProgress.hidden = false;
+      updateFill.classList.add("indeterminate");
+      updateFill.style.width = "36%";
+      updateStatus.textContent = `Installing v${phase.version}… Replacing application bundle.`;
+      updateStatus.className = "hint inline";
+      updateStatus.hidden = false;
+      updateFeedback.hidden = false;
+    } else if (status === "restarting") {
+      updateProgress.hidden = false;
+      updateFill.classList.remove("indeterminate");
+      updateFill.style.width = "100%";
+      updateStatus.textContent = `Restarting into Observer Ward v${phase.version}…`;
+      updateStatus.className = "hint inline";
+      updateStatus.hidden = false;
+      updateFeedback.hidden = false;
+    } else {
+      updateProgress.hidden = true;
+      updateFill.classList.remove("indeterminate");
+      updateFill.style.width = "0%";
+      if (status === "checking") {
+        updateStatus.textContent = "Checking GitHub Releases…";
+        updateStatus.className = "hint inline";
+        updateStatus.hidden = false;
+        updateFeedback.hidden = false;
+      } else if (status === "up_to_date") {
+        updateStatus.textContent = "You’re on the latest version.";
+        updateStatus.className = "hint inline";
+        updateStatus.hidden = false;
+        updateFeedback.hidden = false;
+      } else if (status === "available") {
+        const suffix = phase.pub_date ? ` (${phase.pub_date})` : "";
+        updateStatus.textContent = `Version v${phase.version} is available${suffix}.`;
+        updateStatus.className = "hint inline";
+        updateStatus.hidden = false;
+        updateFeedback.hidden = false;
+      } else if (status === "error") {
+        updateStatus.textContent = phase.message || "Update check failed.";
+        updateStatus.className = "form-error inline";
+        updateStatus.hidden = false;
+        updateFeedback.hidden = false;
+      } else {
+        updateStatus.textContent = "";
+        updateStatus.hidden = true;
+        updateFeedback.hidden = true;
+      }
+    }
+    if (!skipResize) {
       onResize();
     }
   }
@@ -824,6 +950,46 @@ export function mountSettings(root, { onSaved, onResize }) {
       clearPending = true;
       syncTokenControls();
       setStatus("Stored token will be removed when you Save.");
+      return;
+    }
+
+    if (e.target.closest("#s-check-update")) {
+      liveUpdateSeen = true;
+      checkBtn.disabled = true;
+      checkBtn.textContent = "Checking…";
+      try {
+        const snapshot = await invoke("check_for_updates");
+        syncUpdate(snapshot, { fromEvent: true });
+      } catch (err) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = "Check for updates";
+        showUpdateError(String(err));
+      }
+      return;
+    }
+
+    if (e.target.closest("#s-install-update")) {
+      liveUpdateSeen = true;
+      const beforeSeq = updateSyncSeq;
+      installBtn.disabled = true;
+      try {
+        await invoke("install_update");
+      } catch (err) {
+        // Only apply a local fallback if the backend rejected before emitting
+        // a new `update-status` event (e.g. `Busy` while another check ran).
+        if (formEl.isConnected && updateSyncSeq === beforeSeq) {
+          installBtn.disabled = false;
+          showUpdateError(String(err));
+        }
+      }
+      return;
+    }
+
+    const openReleaseBtn = e.target.closest("#s-release-notes");
+    if (openReleaseBtn?.dataset.url) {
+      invoke("open_url", { url: openReleaseBtn.dataset.url }).catch((err) => {
+        showUpdateError(String(err));
+      });
     }
   });
 
@@ -865,6 +1031,7 @@ export function mountSettings(root, { onSaved, onResize }) {
       terminal: $("s-terminal").value || "terminal",
       global_shortcut: $("s-shortcut").value.trim() || null,
       notifications_enabled: $("s-notify").checked,
+      auto_check_updates: $("s-auto-update").checked,
       grafana: url
         ? { name: GRAFANA_CONN_NAME, url, verify_tls: $("s-tls").checked, enabled: $("s-grafana").checked }
         : null,
@@ -905,6 +1072,21 @@ export function mountSettings(root, { onSaved, onResize }) {
       syncTokenControls();
     }
   });
+
+  if (initialUpdate) {
+    syncUpdate(initialUpdate, { skipResize: true });
+  }
+  invoke("get_update_status")
+    .then((snapshot) => {
+      if (!liveUpdateSeen) {
+        syncUpdate(snapshot);
+      }
+    })
+    .catch((err) => console.warn("get_update_status failed:", err));
+
+  return {
+    syncUpdate: (snapshot, opts = {}) => syncUpdate(snapshot, { ...opts, fromEvent: true }),
+  };
 }
 
 /** Fill the settings form from the config, the Keychain and autostart. */
@@ -919,6 +1101,7 @@ async function loadSettings($, error) {
     $("s-terminal").value = config.terminal ?? "terminal";
     $("s-shortcut").value = config.global_shortcut ?? "";
     $("s-notify").checked = config.notifications_enabled ?? false;
+    $("s-auto-update").checked = config.auto_check_updates !== false;
     const grafana = config.grafana ?? null;
     $("s-grafana").checked = Boolean(grafana?.enabled);
     $("s-url").value = grafana?.url ?? "";
@@ -977,6 +1160,21 @@ function settingsHtml() {
         <button type="button" class="pill danger" id="s-clear-token" hidden>Clear token</button>
       </div>
       <p class="hint inline" id="s-grafana-status" hidden></p>
+    </div>
+    <div class="sec"><span class="label">Updates</span><span class="count" id="s-version"></span></div>
+    <div class="card rows">
+      <div class="srow"><label for="s-auto-update">Check automatically</label>${toggle("s-auto-update")}</div>
+      <div class="srow srow-actions">
+        <button type="button" class="pill" id="s-check-update">Check for updates</button>
+        <button type="button" class="pill primary" id="s-install-update" hidden>Update &amp; restart</button>
+        <button type="button" class="pill" id="s-release-notes" hidden>Release notes</button>
+      </div>
+      <div class="u-feedback" id="s-update-feedback" hidden>
+        <div class="u-settings-progress" id="s-update-progress" hidden>
+          <span class="micro u-bar"><i class="iris" id="s-update-fill" style="width:0%"></i></span>
+        </div>
+        <p class="hint inline" id="s-update-status" hidden></p>
+      </div>
     </div>
     <p class="form-error" id="s-error" role="alert" hidden></p>
     <button type="submit" class="pill primary wide">Save</button>

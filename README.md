@@ -54,9 +54,24 @@ Colour only ever means state: green below 60%, amber from 60%, red from 85%.
 - **Notifications:** dedicated in-app Notifications view (opened from the header bell badge or the footer issues pill) with severity grouping, quick filtering, and acknowledge/restore, plus optional native macOS notifications when a cluster, node, pod or host crosses a threshold.
 - **Hide noise:** hide a workload (Deployment, StatefulSet, DaemonSet, CronJob, Argo Rollout) so its pods leave the list, the tray icon and notifications. It stays hidden across restarts and rollouts.
 - **Two poll rates:** fast while the popover is open, slow while it is hidden. Unreachable targets back off instead of being retried every poll, and connections are reused across polls.
+- **In-app updates:** checks GitHub Releases automatically on launch and daily, verifies minisign signatures (including the signed version), and installs updates with one click from the Overview banner or **Settings → Updates**.
 - **Open at login**, if you want it.
 
 ## Install
+
+### Download a release (Apple Silicon)
+
+Download the latest `.dmg` from [GitHub Releases](https://github.com/GeorgiosDelkos/observer-ward/releases/latest) and drag **Observer Ward.app** to Applications.
+
+Releases are currently ad-hoc signed. On first launch, Control-click the app and choose **Open**, or run:
+
+```sh
+xattr -cr "/Applications/Observer Ward.app"
+```
+
+Once installed, Observer Ward checks for new releases automatically (and on demand in **Settings → Updates**) and can download, verify, and apply updates in-app without rebuilding from source.
+
+### Build from source
 
 You need macOS (Apple Silicon or Intel), [Rust](https://rustup.rs/) (this repo pins 1.99.1 via `rust-toolchain.toml`), the Xcode Command Line Tools (`xcode-select --install`), and the Tauri CLI.
 
@@ -68,12 +83,6 @@ cargo tauri build --bundles dmg
 ```
 
 The disk image is written to `src-tauri/target/release/bundle/dmg/`. Drag **Observer Ward.app** to Applications.
-
-The build is ad-hoc signed. On first launch, Control-click the app and choose **Open**, or run:
-
-```sh
-xattr -cr "/Applications/Observer Ward.app"
-```
 
 For development, `cargo tauri dev` runs the app from source. Edits under `ui/` are picked up on the next window load; there is no hot reload.
 
@@ -128,6 +137,7 @@ The gear in the footer opens Settings:
 - **Open at login.**
 - **Notify at thresholds:** native notifications when a metric turns amber or red.
 - **Grafana alerts:** on or off, URL, API token, TLS verification.
+- **Updates:** current version, automatic daily check toggle, manual **Check for updates**, and one-click **Update & restart**.
 
 Double-click a cluster or host name to give it a display name. The **⋯** menus hold the copy, terminal and remove actions. To remove a cluster or host, use **⋯ → Remove** and confirm. This cannot be undone, but you can add the target again.
 
@@ -140,6 +150,7 @@ Double-click a cluster or host name to give it a display name. The **⋯** menus
   "foreground_poll_secs": 10,
   "background_poll_secs": 300,
   "notifications_enabled": false,
+  "auto_check_updates": true,
   "grafana": {
     "name": "default",
     "url": "https://grafana.internal",
@@ -191,7 +202,8 @@ observer-ward/
 │       ├── poller.rs           # Poll loop, backoff, tray icon
 │       ├── k8s.rs / k8s/       # Per-cluster collector: nodes, requests, pods per namespace
 │       ├── ssh.rs / ssh/       # SSH session, TOFU, command parsers
-│       └── grafana.rs          # Grafana Alertmanager alerts
+│       ├── grafana.rs          # Grafana Alertmanager alerts
+│       └── updater.rs          # Signed GitHub Releases update checker and installer
 ├── tests/ui/               # Node tests for the UI model, views and formatting
 └── ui/                     # Vanilla JS / HTML / CSS, native ES modules
     ├── index.html
@@ -219,6 +231,18 @@ cd .. && node --test tests/ui/*.test.mjs   # UI model and formatting
 ```
 
 Clippy denies `unwrap`, `panic`, `todo`, and `dbg!` in production code. Logging uses `tracing`.
+
+### Releasing
+
+1. Bump the version in both `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, and add a matching `## [X.Y.Z]` section to `CHANGELOG.md`.
+2. Commit the bump and push a matching tag:
+   ```sh
+   git tag vX.Y.Z
+   git push origin main vX.Y.Z
+   ```
+3. `.github/workflows/release.yml` verifies version parity, formatting, clippy, and tests, then builds the Apple Silicon `.dmg`, signs the `.app.tar.gz` updater bundle with `TAURI_SIGNING_PRIVATE_KEY`, and publishes the GitHub Release with `latest.json`.
+
+To enable Apple Developer notarization on releases, add `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` to the repository's Actions secrets.
 
 ## Security
 

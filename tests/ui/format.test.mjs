@@ -5,6 +5,7 @@ import {
   bytesShort,
   capacity,
   cores,
+  downloadSize,
   kindBadge,
   level,
   middle,
@@ -74,4 +75,13 @@ test("workload kinds get short badges", () => {
 test("a pod's usage reads against its ceiling and where it comes from", () => {
   assert.equal(ofCeiling(1600, { amount: 16000, source: "node" }, cores), "1.6c of 16.0c · node");
   assert.equal(ofCeiling(2 * GiB, { amount: 8 * GiB, source: "limit" }, bytesShort), "2.0G of 8.0G · limit");
+});
+
+test("downloadSize formats bytes, KB, MB, and GB cleanly", () => {
+  assert.equal(downloadSize(0), "0 B");
+  assert.equal(downloadSize(-5), "0 B");
+  assert.equal(downloadSize(512), "512 B");
+  assert.equal(downloadSize(420 * 1024), "420 KB");
+  assert.equal(downloadSize(4.8 * 1024 * 1024), "4.8 MB");
+  assert.equal(downloadSize(1.5 * GiB), "1.5 GB");
 });

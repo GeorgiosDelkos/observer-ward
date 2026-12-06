@@ -82,6 +82,24 @@ export function bytesShort(bytes) {
   return `${Math.round(bytes / KIB ** 2)}M`;
 }
 
+/** Human-readable transfer size for update downloads: "0 B", "420 KB", "4.8 MB". */
+export function downloadSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const mib = KIB ** 2;
+  if (bytes >= GIB) {
+    return `${(bytes / GIB).toFixed(1)} GB`;
+  }
+  if (bytes >= mib) {
+    return `${(bytes / mib).toFixed(1)} MB`;
+  }
+  if (bytes >= KIB) {
+    return `${Math.round(bytes / KIB)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
 /** "4.5 / 7.2 TiB" when both sides share a unit, else "651 GiB / 1.8 TiB". */
 export function capacity(used, total) {
   const [u, uUnit] = sized(used);

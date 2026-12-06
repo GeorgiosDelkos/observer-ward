@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create as a draft release instead of publishing immediately"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify:
+    name: verify tag / fmt / clippy / test
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify version parity
+        working-directory: .
+        run: |
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"])')"
+          TAURI_VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          echo "Cargo.toml version: $CARGO_VERSION"
+          echo "tauri.conf.json version: $TAURI_VERSION"
+          if [ "$CARGO_VERSION" != "$TAURI_VERSION" ]; then
+            echo "::error::Version mismatch between src-tauri/Cargo.toml ($CARGO_VERSION) and src-tauri/tauri.conf.json ($TAURI_VERSION)"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            echo "Git tag version: $TAG_VERSION"
+            if [ "$TAG_VERSION" != "$TAURI_VERSION" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match app version $TAURI_VERSION"
+              exit 1
+            fi
+          fi
+
+      - name: Install pinned toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: UI tests
+        working-directory: .
+        run: node --test tests/ui/*.test.mjs
+
+  audit:
+    name: supply-chain (advisories, licenses, bans, sources)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo deny
+        run: cargo deny check
+
+  release:
+    name: build & publish (macOS Apple Silicon)
+    needs: [verify, audit]
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify updater signing secret
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            echo "::error::Missing repository secret TAURI_SIGNING_PRIVATE_KEY. Generate a Tauri updater keypair and add the private key to GitHub Actions secrets."
+            exit 1
+          fi
+
+      - name: Install pinned toolchain
+        working-directory: src-tauri
+        run: |
+          rustup show
+          rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Install pinned Tauri CLI
+        # Pin the exact CLI release so updater signatures always include the
+        # signed version field required by `requireSignedVersion: true`.
+        run: npm install -g @tauri-apps/cli@2.13.0
+
+      - name: Extract release metadata and notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Prevent manual workflow_dispatch from colliding with an already
+          # published release for the current version.
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            if gh release view "v$VERSION" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
+              echo "::error::Release v$VERSION is already published. Bump src-tauri/Cargo.toml and src-tauri/tauri.conf.json before running a manual release."
+              exit 1
+            fi
+          fi
+
+          NOTES="$(node -e '
+            const fs = require("fs");
+            const version = process.argv[1];
+            const text = fs.readFileSync("CHANGELOG.md", "utf8");
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m");
+            const match = text.match(re);
+            if (match && match[1].trim()) {
+              console.log(match[1].trim());
+            }
+          ' "$VERSION")"
+
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -z "$NOTES" ]; then
+            echo "::error::CHANGELOG.md is missing a non-empty ## [$VERSION] section for tagged release v$VERSION."
+            exit 1
+          fi
+
+          {
+            echo "body<<RELEASE_NOTES_EOF"
+            if [ -n "$NOTES" ]; then
+              printf "%s\n" "$NOTES"
+            else
+              printf "Observer Ward v%s (macOS Apple Silicon).\n" "$VERSION"
+            fi
+            echo "RELEASE_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, and publish release
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional Apple Developer code signing & notarization hooks.
+          # Leave unset to produce ad-hoc signed bundles; populate in repository
+          # secrets when an Apple Developer ID certificate is available.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tauriScript: tauri
+          tagName: v__VERSION__
+          releaseName: Observer Ward v__VERSION__
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          prerelease: ${{ contains(steps.notes.outputs.version, '-') }}
+          uploadUpdaterJson: true
+          uploadUpdaterSignatures: true
+          args: --target aarch64-apple-darwin --bundles app,dmg --config src-tauri/tauri.release.conf.json
+          retryAttempts: 1

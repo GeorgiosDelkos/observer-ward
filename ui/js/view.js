@@ -9,6 +9,7 @@ import {
   capacity,
   cores,
   cpuCapacity,
+  downloadSize,
   escapeHtml,
   kindBadge,
   middle,
@@ -24,6 +25,7 @@ import {
   errorOf,
   hasCapacity,
   hasResources,
+  hasAvailableUpdate,
   hiddenOf,
   hostLevel,
   hosts,
@@ -38,7 +40,10 @@ import {
   recentlyRestarted,
   resourceCount,
   serverConfig,
+  showUpdateBanner,
   state,
+  updatePhase,
+  updateProgressPercent,
   workloadLevel,
   workloads,
 } from "./model.js";
@@ -61,6 +66,7 @@ const ICONS = {
   more: svg('<circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none"/>'),
   gear: svg('<circle cx="8" cy="8" r="2.2" stroke-width="1.5"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1" stroke-width="1.5"/>'),
   power: svg('<path d="M8 2v5.5" stroke-width="1.6"/><path d="M4.6 4.4a5 5 0 1 0 6.8 0" stroke-width="1.6"/>'),
+  update: svg('<path d="M8 12.5v-8M4.5 7.5 8 4l3.5 3.5" stroke-width="1.6"/>'),
 };
 
 // ── Shared pieces ───────────────────────────────
@@ -170,13 +176,16 @@ export function bottom(active, dismissed = [], currentPage = "home") {
     : count > 0
       ? `Open notifications (${issuesText})`
       : "Open notifications";
+  const updateReady = hasAvailableUpdate();
+  const settingsLabel = updateReady ? "Settings (update available)" : "Settings";
+  const settingsDot = updateReady ? '<span class="gear-dot" aria-hidden="true"></span>' : "";
   return `<span class="foot-left">
       <span class="foot-text">${sourcesText}</span>
       <span class="foot-sep" aria-hidden="true">·</span>
       <button class="foot-issues${tone}" data-action="notifications" data-slot="bottom" aria-label="${ariaLabel}" title="${title}"${current}>${dotEl}${issuesText}</button>
     </span>
     <span class="foot-actions">
-      <button class="round" data-action="settings" aria-label="Settings" title="Settings">${ICONS.gear}</button>
+      <button class="round${updateReady ? " has-update" : ""}" data-action="settings" aria-label="${settingsLabel}" title="${settingsLabel}">${ICONS.gear}${settingsDot}</button>
       <button class="round" data-action="quit" aria-label="Quit Observer Ward" title="Quit">${ICONS.power}</button>
     </span>`;
 }
@@ -201,9 +210,93 @@ function bellButton(active) {
   return `<button class="round bell${tone}" data-action="notifications" data-slot="top" aria-label="${label}" title="${label}">${ICONS.bell}${badge}</button>`;
 }
 
+function updateBanner() {
+  if (!showUpdateBanner()) {
+    return "";
+  }
+  const phase = updatePhase();
+  if (phase.status === "downloading") {
+    const pct = updateProgressPercent(phase.downloaded, phase.total);
+    const detail = pct != null
+      ? `${pct}% · ${downloadSize(phase.downloaded)} / ${downloadSize(phase.total)}`
+      : phase.downloaded > 0
+        ? downloadSize(phase.downloaded)
+        : "Starting download…";
+    const width = pct ?? 28;
+    return `<section class="card update-banner" aria-label="Downloading update">
+      <div class="u-head">
+        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
+        <span class="u-txt">
+          <b>Downloading v${escapeHtml(phase.version)}…</b>
+          <span>${escapeHtml(detail)}</span>
+        </span>
+      </div>
+      <span class="micro u-bar"><i class="iris${pct == null ? " indeterminate" : ""}" style="width:${width}%"></i></span>
+    </section>`;
+  }
+  if (phase.status === "installing") {
+    return `<section class="card update-banner" aria-label="Installing update">
+      <div class="u-head">
+        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
+        <span class="u-txt">
+          <b>Installing v${escapeHtml(phase.version)}…</b>
+          <span>Replacing application bundle…</span>
+        </span>
+      </div>
+      <span class="micro u-bar"><i class="iris indeterminate" style="width:36%"></i></span>
+    </section>`;
+  }
+  if (phase.status === "restarting") {
+    return `<section class="card update-banner" aria-label="Restarting Observer Ward">
+      <div class="u-head">
+        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
+        <span class="u-txt">
+          <b>Restarting…</b>
+          <span>Launching Observer Ward v${escapeHtml(phase.version)}.</span>
+        </span>
+      </div>
+      <span class="micro u-bar"><i class="iris" style="width:100%"></i></span>
+    </section>`;
+  }
+  if (phase.status === "error") {
+    return `<section class="card update-banner error" aria-label="Update failed">
+      <div class="u-head">
+        <span class="u-ico error" aria-hidden="true">!</span>
+        <span class="u-txt">
+          <b>Update failed</b>
+          <span class="u-err-msg">${escapeHtml(phase.message || "Could not complete update.")}</span>
+        </span>
+        <button class="u-close" data-action="dismiss-update-error" title="Dismiss" aria-label="Dismiss update error">×</button>
+      </div>
+      <div class="u-actions">
+        <button class="pill primary" data-action="install-update">Retry</button>
+        <button class="pill" data-action="open-url" data-url="${escapeHtml(phase.release_url)}">Open GitHub Releases</button>
+      </div>
+    </section>`;
+  }
+  const subtitle = phase.pub_date
+    ? `v${phase.version} · ${phase.pub_date}`
+    : `v${phase.version}`;
+  return `<section class="card update-banner" aria-label="Update available">
+    <div class="u-head">
+      <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
+      <span class="u-txt">
+        <b>Update available</b>
+        <span>${escapeHtml(subtitle)}</span>
+      </span>
+      <button class="u-close" data-action="dismiss-update" data-version="${escapeHtml(phase.version)}" title="Remind me later" aria-label="Dismiss update banner">×</button>
+    </div>
+    <div class="u-actions">
+      <button class="pill primary" data-action="install-update">Update &amp; restart</button>
+      <button class="pill" data-action="open-url" data-url="${escapeHtml(phase.release_url)}">Release notes</button>
+    </div>
+  </section>`;
+}
+
 export function homePage() {
+  const banner = updateBanner();
   if (state.servers.length === 0) {
-    return `<div class="empty">
+    return `${banner}<div class="empty">
       <span class="mark big" aria-hidden="true"></span>
       <b>Nothing to watch yet</b>
       <p>Add a Kubernetes cluster or an SSH host to see its health here.</p>
@@ -211,6 +304,9 @@ export function homePage() {
     </div>`;
   }
   const parts = [];
+  if (banner) {
+    parts.push(banner);
+  }
   const k8s = clusters();
   if (k8s.length > 0) {
     parts.push(sectionLabel("Clusters", k8s.length), ...k8s.map(clusterCard));

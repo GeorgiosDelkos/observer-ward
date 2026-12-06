@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
 ### Added
 
 - End-to-end signed releases and in-app auto-updater (`tauri-plugin-updater` + `.github/workflows/release.yml`): automatic launch & daily update checks (`auto_check_updates` config toggle, default on), Overview update banner with live download progress and dismiss-per-version, **Settings → Updates** section with current version, manual **Check for updates**, **Update & restart**, and GitHub Release notes fallback, plus automated Apple Silicon `.dmg` + minisign-signed `.app.tar.gz` + `latest.json` publishing with `requireSignedVersion` enabled

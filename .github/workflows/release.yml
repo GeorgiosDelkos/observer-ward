@@ -126,7 +126,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
           # Prevent manual workflow_dispatch from colliding with an already
@@ -138,16 +138,25 @@ jobs:
             fi
           fi
 
-          NOTES="$(node -e '
-            const fs = require("fs");
-            const version = process.argv[1];
-            const text = fs.readFileSync("CHANGELOG.md", "utf8");
-            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const re = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m");
-            const match = text.match(re);
-            if (match && match[1].trim()) {
-              console.log(match[1].trim());
-            }
+          NOTES="$(python3 -c '
+          import sys
+          version = sys.argv[1]
+          lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+          prefix = f"## [{version}]"
+          out = []
+          capturing = False
+          for line in lines:
+              if line.startswith("## ["):
+                  if capturing:
+                      break
+                  if line.startswith(prefix):
+                      capturing = True
+                  continue
+              if capturing:
+                  out.append(line)
+          notes = "\n".join(out).strip()
+          if notes:
+              print(notes)
           ' "$VERSION")"
 
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ -z "$NOTES" ]; then

@@ -91,6 +91,8 @@ pub(crate) struct AppConfig {
     pub(crate) servers: Vec<ServerConfig>,
     #[serde(default)]
     pub(crate) notifications_enabled: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub(crate) auto_check_updates: bool,
     #[serde(default)]
     pub(crate) grafana: Option<GrafanaConfig>,
 }
@@ -111,6 +113,10 @@ fn default_crit_threshold() -> u8 {
     85
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -122,6 +128,7 @@ impl Default for AppConfig {
             global_shortcut: None,
             servers: Vec::new(),
             notifications_enabled: false,
+            auto_check_updates: default_auto_check_updates(),
             grafana: None,
         }
     }
@@ -916,6 +923,8 @@ pub(crate) struct Settings {
     #[serde(default, deserialize_with = "deserialize_trimmed_option")]
     pub(crate) global_shortcut: Option<String>,
     pub(crate) notifications_enabled: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub(crate) auto_check_updates: bool,
     pub(crate) grafana: Option<GrafanaConfig>,
 }
 
@@ -928,6 +937,7 @@ impl Settings {
         config.terminal = self.terminal;
         config.global_shortcut = self.global_shortcut;
         config.notifications_enabled = self.notifications_enabled;
+        config.auto_check_updates = self.auto_check_updates;
         config.grafana = self.grafana;
     }
 }
@@ -1792,6 +1802,7 @@ mod tests {
             terminal: TerminalApp::ITerm2,
             global_shortcut: Some("CmdOrCtrl+Shift+O".to_string()),
             notifications_enabled: true,
+            auto_check_updates: false,
             grafana: None,
         };
 
@@ -1802,6 +1813,7 @@ mod tests {
         assert_eq!(config.crit_threshold, 90);
         assert_eq!(config.terminal, TerminalApp::ITerm2);
         assert!(config.notifications_enabled);
+        assert!(!config.auto_check_updates);
         assert_eq!(config.servers.len(), 1);
     }
 

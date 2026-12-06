@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
-import { setConfig, state } from "../../ui/js/model.js";
+import { dismissUpdateVersion, ingestUpdate, setConfig, state } from "../../ui/js/model.js";
 import {
   bottom,
   filterNotifications,
+  homePage,
   homeTop,
   notificationsPage,
   notificationsTop,
@@ -47,6 +48,8 @@ beforeEach(() => {
   state.history.clear();
   state.restarts.clear();
   state.dismissed.clear();
+  ingestUpdate(null);
+  dismissUpdateVersion(null);
   setConfig({
     servers: [
       { type: "k8s", name: "prod", context: "prod", kubeconfig: null, namespaces: [{ name: "storage" }] },
@@ -100,4 +103,47 @@ test("homeTop bell badge and footer bottom button carry disambiguating slots and
   assert.ok(footHtml.includes('data-slot="bottom"'));
   assert.ok(footHtml.includes('aria-current="page"'));
   assert.ok(footHtml.includes('aria-label="Notifications: 1 active issue"'));
+});
+
+test("homePage and bottom surface available updates and download progress", () => {
+  assert.equal(homePage().includes("update-banner"), false);
+  assert.equal(bottom([], [], "home").includes("gear-dot"), false);
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    last_checked_ms: 1_700_000_000_000,
+    state: {
+      status: "available",
+      version: "0.2.0",
+      pub_date: "2026-12-06",
+      release_url: "https://github.com/GeorgiosDelkos/observer-ward/releases/tag/v0.2.0",
+    },
+  });
+
+  const availHome = homePage();
+  assert.ok(availHome.includes("Update available"));
+  assert.ok(availHome.includes("v0.2.0 · 2026-12-06"));
+  assert.ok(availHome.includes('data-action="install-update"'));
+  assert.ok(availHome.includes('data-action="dismiss-update"'));
+  assert.ok(bottom([], [], "home").includes("gear-dot"));
+  assert.ok(bottom([], [], "home").includes("Settings (update available)"));
+
+  dismissUpdateVersion("0.2.0");
+  assert.equal(homePage().includes("update-banner"), false);
+  // Footer gear dot stays visible so the user can still update from Settings.
+  assert.ok(bottom([], [], "home").includes("gear-dot"));
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    last_checked_ms: 1_700_000_000_000,
+    state: {
+      status: "downloading",
+      version: "0.2.0",
+      downloaded: 5 * 1024 * 1024,
+      total: 10 * 1024 * 1024,
+    },
+  });
+  const dlHome = homePage();
+  assert.ok(dlHome.includes("Downloading v0.2.0"));
+  assert.ok(dlHome.includes("50%"));
 });

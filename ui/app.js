@@ -7,6 +7,7 @@ import {
   attention,
   dismissAllNotifications,
   dismissNotification,
+  dismissUpdateVersion,
   displayName,
   errorOf,
   hasCapacity,
@@ -14,6 +15,7 @@ import {
   hiddenOf,
   ingestAlerts,
   ingestMetrics,
+  ingestUpdate,
   isAutoDiscover,
   metricsOf,
   restoreAllNotifications,
@@ -46,6 +48,7 @@ const MIN_HEIGHT = 160;
 const MAX_HEIGHT = 720;
 /** Room around a sheet taller than the page it covers. */
 const SHEET_MARGIN = 24;
+const DISMISSED_UPDATE_KEY = "observer-ward.dismissed-update";
 
 const els = {
   win: document.getElementById("win"),
@@ -92,6 +95,8 @@ let renderDirty = false;
 let liveTimer = null;
 /** Last fitted window height sent over IPC to avoid redundant resizes. */
 let lastFittedHeight = null;
+/** Live handle for syncing update progress into the open Settings form. */
+let settingsHandle = null;
 
 function setPopoverVisible(visible) {
   popoverVisible = visible;
@@ -375,6 +380,9 @@ function go(next, { direction: forcedDirection = null, preserveTab = false } = {
   }
   Object.assign(nav, resets, next);
   closeMenu();
+  if (nav.page !== "settings") {
+    settingsHandle = null;
+  }
   const direction = forcedDirection ?? (DEPTH[nav.page] >= DEPTH[from] ? "enter" : "back");
   if (nav.page === "add") {
     els.top.innerHTML = subTop({
@@ -404,13 +412,17 @@ function go(next, { direction: forcedDirection = null, preserveTab = false } = {
       onResize: resize,
     });
   } else if (nav.page === "settings") {
-    els.top.innerHTML = subTop({ title: "Settings", sub: "Observer Ward" });
-    mountSettings(els.content, {
+    els.top.innerHTML = subTop({
+      title: "Settings",
+      sub: state.update?.current_version ? `Observer Ward · v${state.update.current_version}` : "Observer Ward",
+    });
+    settingsHandle = mountSettings(els.content, {
       onSaved: (config) => {
         setConfig(config);
         goBack();
       },
       onResize: resize,
+      initialUpdate: state.update,
     });
   }
   render({ direction });
@@ -541,6 +553,19 @@ const actions = {
     render();
   },
   "open-url": (el) => invoke("open_url", { url: el.dataset.url }).catch(report),
+  "install-update": () => installUpdate(),
+  "dismiss-update": (el) => {
+    const version = el.dataset.version;
+    dismissUpdateVersion(version);
+    try {
+      if (version) {
+        localStorage.setItem(DISMISSED_UPDATE_KEY, version);
+      }
+    } catch (err) {
+      console.warn("failed to persist dismissed update version:", err);
+    }
+    render();
+  },
   copy: (el) => copy(el.dataset.text),
   login: (el) => login(el.dataset.cluster),
   logs: (el) => invoke("open_pod_logs", {
@@ -603,6 +628,14 @@ function refreshNow() {
     updateLive();
     report(err);
   });
+}
+
+async function installUpdate() {
+  try {
+    await invoke("install_update");
+  } catch (err) {
+    report(err);
+  }
 }
 
 /** Sign in through the cluster's credential plugin; the backend then polls it at once. */
@@ -1026,6 +1059,11 @@ els.overlay.addEventListener("keydown", (e) => {
 
 async function init() {
   els.win.classList.add("window-hidden");
+  try {
+    dismissUpdateVersion(localStorage.getItem(DISMISSED_UPDATE_KEY));
+  } catch (err) {
+    console.warn("failed to read dismissed update version:", err);
+  }
   // Register before any await so a tray click during startup is never missed.
   window.addEventListener("focus", () => {
     if (!popoverVisible) {
@@ -1070,6 +1108,17 @@ async function init() {
       renderDirty = true;
     }
   });
+  await listen("update-status", (event) => {
+    ingestUpdate(event.payload ?? null);
+    if (nav.page === "settings") {
+      settingsHandle?.syncUpdate(state.update);
+    }
+    if (popoverVisible) {
+      render();
+    } else {
+      renderDirty = true;
+    }
+  });
 
   try {
     const latest = await invoke("get_latest_metrics");
@@ -1079,6 +1128,10 @@ async function init() {
     const alerts = await invoke("get_latest_alerts");
     if (alerts) {
       ingestAlerts(alerts);
+    }
+    const update = await invoke("get_update_status");
+    if (update) {
+      ingestUpdate(update);
     }
   } catch (err) {
     console.error("Failed to load cached results:", err);

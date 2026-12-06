@@ -10,6 +10,7 @@ mod poller;
 mod ssh;
 mod terminal;
 mod tray;
+mod updater;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -18,17 +19,19 @@ use tauri_plugin_autostart::MacosLauncher;
 use tokio::sync::Notify;
 
 use commands::{
-    LatestAlerts, LatestMetrics, RetryState, TokenEpochState, WakeState, add_server,
-    copy_to_clipboard, delete_grafana_token, get_config, get_latest_alerts, get_latest_metrics,
-    has_grafana_token, hide_workload, inspect_kubeconfig, k8s_login, list_namespaces,
-    open_pod_logs, open_ssh_terminal, open_url, pick_kubeconfig, pick_ssh_key, quit_app,
-    refresh_now, remove_server, rename_server, resize_window, save_settings, set_grafana_token,
-    set_prometheus, show_workload, test_grafana_connection, unwatch_namespace, update_server,
+    LatestAlerts, LatestMetrics, RetryState, TokenEpochState, UpdateState, WakeState, add_server,
+    check_for_updates, copy_to_clipboard, delete_grafana_token, get_config, get_latest_alerts,
+    get_latest_metrics, get_update_status, has_grafana_token, hide_workload, inspect_kubeconfig,
+    install_update, k8s_login, list_namespaces, open_pod_logs, open_ssh_terminal, open_url,
+    pick_kubeconfig, pick_ssh_key, quit_app, refresh_now, remove_server, rename_server,
+    resize_window, save_settings, set_grafana_token, set_prometheus, show_workload,
+    test_grafana_connection, unwatch_namespace, update_server,
 };
 use config::ConfigStore;
 use grafana::TokenEpoch;
 use poller::{Poller, PollerHandles, RetryNow};
 use tray::setup_tray_and_window;
+use updater::UpdateManager;
 
 /// Run the Observer Ward application.
 ///
@@ -58,6 +61,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let retry = Arc::new(RetryNow::default());
     let latest_metrics = Arc::new(Mutex::new(None));
     let latest_alerts = Arc::new(Mutex::new(None));
+    let updater = Arc::new(UpdateManager::new(env!("CARGO_PKG_VERSION").to_string()));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
@@ -75,12 +79,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Arc::clone(&config))
         .manage(WakeState(Arc::clone(&poll_wake)))
         .manage(TokenEpochState(Arc::clone(&token_epoch)))
         .manage(RetryState(Arc::clone(&retry)))
         .manage(LatestMetrics(Arc::clone(&latest_metrics)))
         .manage(LatestAlerts(Arc::clone(&latest_alerts)))
+        .manage(UpdateState(Arc::clone(&updater)))
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_settings,
@@ -107,6 +113,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             test_grafana_connection,
             get_latest_metrics,
             get_latest_alerts,
+            get_update_status,
+            check_for_updates,
+            install_update,
             open_url,
             refresh_now,
             quit_app,
@@ -121,6 +130,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            updater::spawn_background_loop(app.handle().clone(), Arc::clone(&config), updater);
 
             let mut poller = Poller::new(PollerHandles {
                 app_handle: app.handle().clone(),

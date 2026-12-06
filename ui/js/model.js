@@ -36,6 +36,10 @@ export const state = {
   loggingIn: new Set(),
   /** Notification id -> scope ({ server?, grafanaAlert? }) acknowledged by the user. */
   dismissed: new Map(),
+  /** Latest `update-status` snapshot from the backend, or null before init. */
+  update: null,
+  /** Version whose overview update banner was dismissed via "Later". */
+  dismissedUpdateVersion: null,
 };
 
 export function setConfig(config) {
@@ -187,6 +191,46 @@ export function ingestMetrics(update) {
 export function ingestAlerts(update) {
   state.alerts = update;
   pruneDismissed();
+}
+
+// ── Updates ─────────────────────────────────────
+
+export function ingestUpdate(snapshot) {
+  state.update = snapshot ?? null;
+}
+
+export function dismissUpdateVersion(version) {
+  state.dismissedUpdateVersion = version || null;
+}
+
+export function updatePhase() {
+  return state.update?.state ?? null;
+}
+
+/** Whether a newer release is available, downloading, or installing. */
+export function hasAvailableUpdate() {
+  const status = updatePhase()?.status;
+  return status === "available" || status === "downloading" || status === "installing";
+}
+
+/** Whether the overview update banner should be visible. */
+export function showUpdateBanner() {
+  const phase = updatePhase();
+  if (!phase) {
+    return false;
+  }
+  if (phase.status === "downloading" || phase.status === "installing") {
+    return true;
+  }
+  return phase.status === "available" && phase.version !== state.dismissedUpdateVersion;
+}
+
+/** Download completion percentage (0–100) when total size is known, else null. */
+export function updateProgressPercent(downloaded, total) {
+  if (!Number.isFinite(total) || total <= 0) {
+    return null;
+  }
+  return Math.max(0, Math.min(100, Math.round(((downloaded ?? 0) / total) * 100)));
 }
 
 /** A namespace whose pods could not be listed keeps its last pods. */

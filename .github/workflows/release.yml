@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create as a draft release instead of publishing immediately"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify:
+    name: verify tag / fmt / clippy / test
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify version parity
+        working-directory: .
+        run: |
+          CARGO_VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          TAURI_VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          echo "Cargo.toml version: $CARGO_VERSION"
+          echo "tauri.conf.json version: $TAURI_VERSION"
+          if [ "$CARGO_VERSION" != "$TAURI_VERSION" ]; then
+            echo "::error::Version mismatch between src-tauri/Cargo.toml ($CARGO_VERSION) and src-tauri/tauri.conf.json ($TAURI_VERSION)"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            echo "Git tag version: $TAG_VERSION"
+            if [ "$TAG_VERSION" != "$TAURI_VERSION" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match app version $TAURI_VERSION"
+              exit 1
+            fi
+          fi
+
+      - name: Install pinned toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: UI tests
+        working-directory: .
+        run: node --test tests/ui/*.test.mjs
+
+  release:
+    name: build & publish (macOS Apple Silicon)
+    needs: verify
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify updater signing secret
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            echo "::error::Missing repository secret TAURI_SIGNING_PRIVATE_KEY. Generate a Tauri updater keypair and add the private key to GitHub Actions secrets."
+            exit 1
+          fi
+
+      - name: Install pinned toolchain
+        working-directory: src-tauri
+        run: |
+          rustup show
+          rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      - name: Extract release notes
+        id: notes
+        run: |
+          VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json", "utf8")).version)')"
+          NOTES="$(node -e '
+            const fs = require("fs");
+            const version = process.argv[1];
+            const text = fs.readFileSync("CHANGELOG.md", "utf8");
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m");
+            const match = text.match(re);
+            if (match && match[1].trim()) {
+              console.log(match[1].trim());
+            }
+          ' "$VERSION")"
+          {
+            echo "body<<RELEASE_NOTES_EOF"
+            if [ -n "$NOTES" ]; then
+              printf "%s\n\n" "$NOTES"
+            fi
+            cat <<'INSTALL_EOF'
+          ### Install (macOS Apple Silicon)
+
+          1. Download the `.dmg` below and drag **Observer Ward.app** into `/Applications`.
+          2. While builds are ad-hoc signed, clear the quarantine attribute on first install:
+             ```sh
+             xattr -cr "/Applications/Observer Ward.app"
+             ```
+          3. Future releases update automatically in-app (**Settings → Updates**).
+          INSTALL_EOF
+            echo "RELEASE_NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, and publish release
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional Apple Developer code signing & notarization hooks.
+          # Leave unset to produce ad-hoc signed bundles; populate in repository
+          # secrets when an Apple Developer ID certificate is available.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Observer Ward v__VERSION__
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          prerelease: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-') }}
+          uploadUpdaterJson: true
+          uploadUpdaterSignatures: true
+          args: --target aarch64-apple-darwin --bundles app,dmg --config src-tauri/tauri.release.conf.json
+          retryAttempts: 1

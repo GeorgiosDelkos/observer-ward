@@ -40,5 +40,14 @@
       "icons/icon.png",
       "icons/icon-128.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVGMzBBMDA1MDlDRkM2RDIKUldUU3hzOEpCYUF3NzdCRXdpWW5ZclJmU3JkcCtiNWY5NnVpd1ZEU1g3UlA1Zm1taW1DZWw1bEcK",
+      "endpoints": [
+        "https://github.com/GeorgiosDelkos/observer-ward/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }

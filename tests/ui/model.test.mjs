@@ -6,10 +6,13 @@ import {
   clusterLevel,
   dismissAllNotifications,
   dismissNotification,
+  dismissUpdateVersion,
   displayName,
+  hasAvailableUpdate,
   hasResources,
   ingestAlerts,
   ingestMetrics,
+  ingestUpdate,
   isAutoDiscover,
   isDismissed,
   metricsOf,
@@ -19,8 +22,10 @@ import {
   restoreAllNotifications,
   restoreNotification,
   setConfig,
+  showUpdateBanner,
   splitNotifications,
   state,
+  updateProgressPercent,
   workloads,
 } from "../../ui/js/model.js";
 
@@ -518,4 +523,51 @@ test("fingerprint-less duplicate Grafana alerts receive distinct ids", () => {
   });
   const ids = attention().map((i) => i.id);
   assert.equal(new Set(ids).size, 3);
+});
+
+test("update banner visibility respects dismissed version and always shows while downloading", () => {
+  ingestUpdate(null);
+  dismissUpdateVersion(null);
+  assert.equal(hasAvailableUpdate(), false);
+  assert.equal(showUpdateBanner(), false);
+
+  ingestUpdate({
+    current_version: "0.1.0",
+    last_checked_ms: 1_700_000_000_000,
+    state: {
+      status: "available",
+      version: "0.2.0",
+      pub_date: "2026-12-06",
+      release_url: "https://github.com/GeorgiosDelkos/observer-ward/releases/tag/v0.2.0",
+    },
+  });
+  assert.equal(hasAvailableUpdate(), true);
+  assert.equal(showUpdateBanner(), true);
+
+  dismissUpdateVersion("0.2.0");
+  assert.equal(hasAvailableUpdate(), true);
+  assert.equal(showUpdateBanner(), false);
+
+  // A newer version re-shows the banner.
+  ingestUpdate({
+    current_version: "0.1.0",
+    last_checked_ms: 1_700_000_000_000,
+    state: {
+      status: "available",
+      version: "0.3.0",
+      release_url: "https://github.com/GeorgiosDelkos/observer-ward/releases/tag/v0.3.0",
+    },
+  });
+  assert.equal(showUpdateBanner(), true);
+
+  // Downloading/installing always shows even if that version was dismissed.
+  dismissUpdateVersion("0.3.0");
+  ingestUpdate({
+    current_version: "0.1.0",
+    last_checked_ms: 1_700_000_000_000,
+    state: { status: "downloading", version: "0.3.0", downloaded: 500, total: 1000 },
+  });
+  assert.equal(showUpdateBanner(), true);
+  assert.equal(updateProgressPercent(500, 1000), 50);
+  assert.equal(updateProgressPercent(500, null), null);
 });

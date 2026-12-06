@@ -174,21 +174,41 @@ jobs:
             echo "RELEASE_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Configure optional signing environment
+        # `tauri-bundler` checks for the presence (not non-emptiness) of
+        # `APPLE_CERTIFICATE`, so only export optional signing/notarization
+        # variables into GITHUB_ENV when the corresponding secrets are set.
+        env:
+          _TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$_TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$_TAURI_SIGNING_PRIVATE_KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$_APPLE_CERTIFICATE" ]; then
+            {
+              printf "APPLE_CERTIFICATE<<APPLE_CERT_EOF\n%s\nAPPLE_CERT_EOF\n" "$_APPLE_CERTIFICATE"
+              [ -n "$_APPLE_CERTIFICATE_PASSWORD" ] && printf "APPLE_CERTIFICATE_PASSWORD=%s\n" "$_APPLE_CERTIFICATE_PASSWORD"
+              [ -n "$_APPLE_SIGNING_IDENTITY" ] && printf "APPLE_SIGNING_IDENTITY=%s\n" "$_APPLE_SIGNING_IDENTITY"
+              [ -n "$_APPLE_ID" ] && printf "APPLE_ID=%s\n" "$_APPLE_ID"
+              [ -n "$_APPLE_PASSWORD" ] && printf "APPLE_PASSWORD=%s\n" "$_APPLE_PASSWORD"
+              [ -n "$_APPLE_TEAM_ID" ] && printf "APPLE_TEAM_ID=%s\n" "$_APPLE_TEAM_ID"
+            } >> "$GITHUB_ENV"
+            echo "Apple Developer code signing configured."
+          else
+            echo "No APPLE_CERTIFICATE secret set; building ad-hoc signed bundle."
+          fi
+
       - name: Build, sign, and publish release
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Optional Apple Developer code signing & notarization hooks.
-          # Leave unset to produce ad-hoc signed bundles; populate in repository
-          # secrets when an Apple Developer ID certificate is available.
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tauriScript: tauri
           tagName: v__VERSION__

@@ -42,8 +42,23 @@ dirs = "7.0"
 # process: exec credential plugins and the login shell (k8s/exec_auth.rs).
 tokio = { version = "1.54", features = ["rt", "macros", "time", "sync", "process"] }
 # default-features = false drops `flate2` (SSH zlib compression, unused for
-# tiny metrics commands) while keeping aws-lc-rs and rsa key support.
-russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "rsa"] }
+# tiny metrics commands) and the legacy algorithms the client never offers
+# (AES-CBC, SHA-1 MACs). Since 0.66 every algorithm is a feature, so a
+# missing one silently narrows what is offered: `kex-mlkem` is the
+# post-quantum key exchange, `key-ecdsa` the ECDSA host and user keys, and
+# `key-encryption` also carries PuTTY `.ppk` parsing.
+# `ssh::tests::offers_post_quantum_kex_first` guards the list.
+russh = { version = "0.66.1", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-mldsa",
+    "key-rsa",
+] }
 # `aws-lc-rs` makes kube install aws-lc-rs as rustls' process default before
 # it builds a TLS config. Without it, kube's default `ring` and reqwest's
 # aws-lc-rs leave rustls with two providers and no default, and

@@ -459,7 +459,41 @@ async fn read_channel_output(channel: &mut Channel<client::Msg>) -> Result<Strin
     reason = "panicking on failure is standard in tests"
 )]
 mod tests {
+    use russh::keys::{Algorithm, EcdsaCurve};
+    use russh::{cipher, kex};
+
     use super::*;
+
+    /// russh compiles an algorithm in only when its Cargo feature is on, so
+    /// a dependency bump can drop one without a build error.
+    #[test]
+    fn offers_post_quantum_kex_first() {
+        let offered = client::Config::default().preferred;
+
+        assert_eq!(offered.kex.first(), Some(&kex::MLKEM768X25519_SHA256));
+        for classical in [kex::CURVE25519, kex::DH_G16_SHA512] {
+            assert!(offered.kex.contains(&classical), "{classical:?}");
+        }
+        for cipher in [
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_256_CTR,
+        ] {
+            assert!(offered.cipher.contains(&cipher), "{cipher:?}");
+        }
+        for key in [
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            Algorithm::MlDsa44Ed25519,
+        ] {
+            assert!(offered.key.contains(&key), "{key:?}");
+        }
+    }
 
     #[test]
     fn ssh_connect_addr_ipv4_and_hostname() {

@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `metrics-update` payload: a pod has `volumes` (each `{ claim, usage }`) instead of `pvc`, and each entry of the namespace's `pvcs` has `usage`
 - A volume that nothing measured shows "–" instead of 0%
+- The app uses one font, Inter, instead of Geist and Geist Mono
+- The logo in the popover is the tray icon
 - Clusters get fewer requests. Node and pod status, CPU and memory are read on every poll as before; disk, network and volume figures at most every 30 s; events, requested capacity and other resources at most every 60 s. A pod that starts failing has its events read at once, and a disk or network reading that failed is repeated on the next polls. Refresh now reads everything
 - The cluster-wide pod lists are made on every poll only when more than 4 namespaces are watched; below that each namespace is listed on its own
 - Lists that show current state are answered from the API server's cache instead of etcd

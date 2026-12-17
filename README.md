@@ -195,6 +195,7 @@ observer-ward/
 ├── src-tauri/              # Rust / Tauri
 │   └── src/
 │       ├── lib.rs              # Crate root: Tauri builder, run()
+│       ├── clock.rs            # Elapsed time that counts sleep
 │       ├── commands.rs         # IPC commands
 │       ├── tray.rs             # Tray icon, popover show/hide
 │       ├── terminal.rs         # Open ssh/kubectl in Warp or Terminal
@@ -212,7 +213,7 @@ observer-ward/
     ├── index.html
     ├── app.js              # Navigation, actions, menus, sheets, Tauri events
     ├── styles.css          # Night Glass: 22px text edge, concentric corners, glass and glow
-    ├── fonts/              # Geist and Geist Mono (OFL), bundled for the CSP
+    ├── fonts/              # Inter (OFL), bundled for the CSP
     └── js/
         ├── format.js       # Number, size, age and name formatting
         ├── model.js        # State, history, restarts, health, notifications

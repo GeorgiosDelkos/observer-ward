@@ -100,6 +100,7 @@ test("homeTop bell badge and footer bottom button carry disambiguating slots and
   const topHtml = homeTop(many);
   assert.ok(topHtml.includes('data-slot="top"'));
   assert.ok(topHtml.includes(">99+<"));
+  assert.ok(topHtml.includes('class="mark" aria-hidden="true"><svg'), "the tray icon as logo");
 
   const footHtml = bottom([CRIT_NODE], [], "notifications");
   assert.ok(footHtml.includes('data-slot="bottom"'));

@@ -75,6 +75,13 @@ const ICONS = {
   update: svg('<path d="M8 12.5v-8M4.5 7.5 8 4l3.5 3.5" stroke-width="1.6"/>'),
 };
 
+/** The tray icon (`src-tauri/icons/tray-default.png`) as a vector. */
+const mark = (extra = "") => `<span class="mark${extra}" aria-hidden="true"><svg viewBox="4 4 56 56" fill="none" stroke="currentColor">
+  <path d="M48.97 11.78A26.4 26.4 0 1 1 15.03 11.78" stroke-width="2.5"/>
+  <path d="M29.17 48.05A16.3 16.3 0 1 1 44.49 21.52" stroke-width="2.2"/>
+  <circle cx="32" cy="32" r="4.6" fill="currentColor" stroke="none"/>
+</svg></span>`;
+
 // ── Shared pieces ───────────────────────────────
 
 const dot = (lvl) => `<span class="dot ${lvl}"></span>`;
@@ -243,7 +250,7 @@ export function bottom(active, dismissed = [], currentPage = "home") {
 // ── Overview ────────────────────────────────────
 
 export function homeTop(active = []) {
-  return `<span class="mark" aria-hidden="true"></span><span class="brand grow">Observer Ward</span>
+  return `${mark()}<span class="brand grow">Observer Ward</span>
     ${livePill()}
     ${bellButton(active)}
     <button class="round" data-action="add" aria-label="Add a cluster or host" title="Add a cluster or host">${ICONS.plus}</button>`;
@@ -321,7 +328,7 @@ export function homePage() {
   const banner = updateBanner();
   if (state.servers.length === 0) {
     return `${banner}<div class="empty">
-      <span class="mark big" aria-hidden="true"></span>
+      ${mark(" big")}
       <b>Nothing to watch yet</b>
       <p>Add a Kubernetes cluster or an SSH host to see its health here.</p>
       <button class="pill primary" data-action="add">Add a cluster or host</button>

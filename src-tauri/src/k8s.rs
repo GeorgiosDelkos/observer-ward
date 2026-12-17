@@ -1148,12 +1148,17 @@ impl K8sBackend {
             pods,
             samples,
             events,
+            unexplained,
             resources,
         } = listing;
         let cluster = &self.target.name;
         let state = self.namespaces.entry(name.clone()).or_default();
 
-        if let Ok(pods) = &pods {
+        // Trouble not explained yet stays new, so the next poll asks again,
+        // until a details poll reads the events anyway.
+        if let Ok(pods) = &pods
+            && !unexplained
+        {
             state.troubles = troubles(pods);
         }
         if !auto_discover {
@@ -2184,8 +2189,12 @@ current-context: "local"
 
         let dir = tempfile::tempdir().expect("tempdir");
         let crashed = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&crashed);
+        let etcd_down = Arc::new(AtomicBool::new(false));
+        let (flag, down) = (Arc::clone(&crashed), Arc::clone(&etcd_down));
         let (mut backend, asked) = watched_cluster_but(&dir, 1, move |request| {
+            if request.contains("/events?") && down.load(Ordering::Relaxed) {
+                return Some(failure("500 Internal Server Error"));
+            }
             let pods = request.contains("/pods?") && !request.contains("metrics.k8s.io");
             (pods && flag.load(Ordering::Relaxed)).then(|| list(CRASHED_POD))
         });
@@ -2197,8 +2206,11 @@ current-context: "local"
         assert!(reads_events().await, "the first poll reads everything");
         assert!(!reads_events().await);
         crashed.store(true, Ordering::Relaxed);
+        etcd_down.store(true, Ordering::Relaxed);
         assert!(reads_events().await, "web just failed");
-        assert!(!reads_events().await, "and still does");
+        etcd_down.store(false, Ordering::Relaxed);
+        assert!(reads_events().await, "nothing explained it yet");
+        assert!(!reads_events().await, "and it fails as before");
     }
 
     #[tokio::test]
@@ -2483,6 +2495,7 @@ current-context: "local"
             pods: Ok(specs),
             samples: None,
             events: None,
+            unexplained: false,
             resources: None,
         }
     }

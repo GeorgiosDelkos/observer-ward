@@ -36,6 +36,11 @@ const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// logging in does not read as the host's load.
 const LOGIN_SETTLE: Duration = Duration::from_secs(3);
 
+/// A new session whose first sample took longer than this, the login included,
+/// does without the second until the next poll: the host must not run out of
+/// the poll's time on every attempt.
+const SLOW_START: Duration = Duration::from_secs(10);
+
 /// Time between the two samples a new session starts with.
 const BASELINE_GAP: Duration = Duration::from_secs(2);
 
@@ -114,6 +119,7 @@ impl SshBackend {
     }
 
     async fn try_collect(&mut self) -> Result<HostMetrics, SshError> {
+        let started = Moment::now();
         if self.session.is_none() {
             self.session = Some(self.connect().await?);
         }
@@ -125,6 +131,10 @@ impl SshBackend {
         } else {
             tokio::time::sleep(LOGIN_SETTLE).await;
             let first = self.sample().await?;
+            if started.elapsed() > SLOW_START {
+                self.prev = Some(first);
+                return Ok(first_metrics(&first.0));
+            }
             tokio::time::sleep(BASELINE_GAP).await;
             first
         };
@@ -412,6 +422,11 @@ impl MetricsSample {
     }
 }
 
+/// What a single sample tells: the average CPU since boot, and no network rate.
+fn first_metrics(sample: &MetricsSample) -> HostMetrics {
+    host_metrics(sample, sample, Duration::ZERO)
+}
+
 /// The host's figures at `now`, with CPU and network measured over the
 /// `elapsed` time since `prev`.
 fn host_metrics(prev: &MetricsSample, now: &MetricsSample, elapsed: Duration) -> HostMetrics {
@@ -573,6 +588,10 @@ mod tests {
         assert!((busy.usage.cpu_percent - 50.0).abs() < 1e-9);
         assert!((busy.usage.memory_percent - 25.0).abs() < 1e-9);
         assert_eq!(busy.net.map(|n| n.rx_bytes_per_sec), Some(2_000));
+
+        let alone = first_metrics(&sample(100, 75, 10));
+        assert!((alone.usage.cpu_percent - 25.0).abs() < 1e-9, "since boot");
+        assert_eq!(alone.net, None);
 
         // A reboot resets the counters: only the time since boot is known.
         let rebooted = host_metrics(

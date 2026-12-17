@@ -22,13 +22,13 @@ impl CpuSample {
         busy_percent(self.total, self.idle)
     }
 
-    /// CPU percentage since `prev`. `None` when a counter went backwards (a
-    /// reboot, or a kernel `iowait` glitch) so the caller can fall back
-    /// instead of reporting a bogus 100% spike.
+    /// CPU percentage since `prev`. `None` when no time passed or a counter
+    /// went backwards (a reboot, or a kernel `iowait` glitch) so the caller
+    /// can fall back instead of reporting a bogus idle or 100% spike.
     pub(super) fn percent_since(self, prev: CpuSample) -> Option<f64> {
         let total = self.total.checked_sub(prev.total)?;
         let idle = self.idle.checked_sub(prev.idle)?;
-        (idle <= total).then(|| busy_percent(total, idle))
+        (total > 0 && idle <= total).then(|| busy_percent(total, idle))
     }
 }
 
@@ -230,7 +230,7 @@ mod tests {
             total: 1000,
             idle: 800,
         };
-        assert_f64_near(s1.percent_since(s1).expect("same"), 0.0, 1e-9);
+        assert_eq!(s1.percent_since(s1), None, "no time passed");
 
         let after_reboot = CpuSample {
             total: 200,

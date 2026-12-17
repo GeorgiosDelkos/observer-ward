@@ -31,9 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A pod's volumes were added together, so a full WAL volume could stay green. The fullest volume now decides
 - A full volume or node disk now colours the pod or node in the popover, as it already did the tray, also when the metrics API has no CPU and memory sample
 - Offline notifications for clusters use the display name
-- Network rates count each byte once: the traffic of a host's or node's uplinks, not also that of the bridges, VLANs and container interfaces it passes through
+- Network rates count each byte once: the traffic of a host's or node's uplinks, not also that of the bridges, VLANs and container interfaces it passes through. On EKS the pods' `eni*` interfaces are left out, also when Prometheus is the source
 - Network rates from kubelet stats are measured between the kubelet's own sample times, not between polls, so a sample read twice no longer shows as 0 or as a spike
-- An SSH host has CPU and network figures from the first poll after it connects, measured once the login has settled (about 5 s)
+- An SSH host has CPU and network figures from the first poll after it connects, measured once the login has settled (about 5 s). A host slow to log in shows its average CPU since boot first, and its current figures from the next poll
 - Opening the popover after the computer slept reads everything again
 - A namespace whose pods or metrics cannot be read shows "–" for CPU and memory instead of 0
 

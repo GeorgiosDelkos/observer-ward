@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use kube::api::Api;
 use kube::{Client, Resource};
@@ -21,6 +22,11 @@ use super::{METRICS_API_BUDGET, PODS_BUDGET};
 /// with dozens of auto-discovered namespaces stay lightweight on sockets and
 /// API server load.
 const MAX_CONCURRENT_NAMESPACES: usize = 8;
+
+/// Time allowed for events read because of new trouble. They come after the
+/// namespace's other requests, and an incident must not take the cluster
+/// offline by making them slow.
+const TROUBLE_EVENTS_BUDGET: Duration = Duration::from_secs(3);
 
 /// When to read a namespace's events.
 pub(super) enum ReadEvents {
@@ -53,6 +59,8 @@ pub(super) struct NamespaceListing {
     pub(super) samples: Option<Result<Vec<PodMetricsSample>, ListError>>,
     /// Latest event per pod, `None` when not read this poll.
     pub(super) events: Option<Result<HashMap<String, String>, K8sError>>,
+    /// A pod is in new trouble and the events that explain it could not be read.
+    pub(super) unexplained: bool,
     pub(super) resources: Option<NamespaceFound>,
 }
 
@@ -89,6 +97,7 @@ pub(super) async fn fetch_namespaces(
         })),
         samples: None,
         events: None,
+        unexplained: false,
         resources: None,
     })
     .await
@@ -145,16 +154,20 @@ async fn fetch_namespace(
         )
     };
     let (pods, samples, mut events, resources) = tokio::join!(pods, samples, events, resources);
+    let mut unexplained = false;
     if let (ReadEvents::OnNewTrouble(before), Ok(pods)) = (&read_events, &pods)
         && has_new_trouble(before, &troubles(pods))
     {
-        events = Some(list_events(client, &name, limit).await);
+        let read = list_events(client, &name, limit);
+        events = tokio::time::timeout(TROUBLE_EVENTS_BUDGET, read).await.ok();
+        unexplained = !matches!(events, Some(Ok(_)));
     }
     NamespaceListing {
         name,
         pods,
         samples,
         events,
+        unexplained,
         resources,
     }
 }

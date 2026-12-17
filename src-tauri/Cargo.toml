@@ -140,6 +140,8 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# `test-util` pauses the clock, so waiting for a poll interval takes no time.
+tokio = { version = "1.54", features = ["test-util"] }
 tempfile = "3.25"
 # default-features = false drops `fork`, `timeout`, and `bit-set`
 # (rusty-fork, wait-timeout, quick-error, borsh/borsh-derive) while keeping

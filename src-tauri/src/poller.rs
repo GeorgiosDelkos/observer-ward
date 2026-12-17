@@ -2,13 +2,12 @@
 //! the results to the frontend, and update notifications and the tray.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::{Id, JoinSet};
 
 use crate::config::{AppConfig, ConfigStore, ServerConfig, ServerName, Thresholds};
@@ -118,9 +117,9 @@ struct RetryPending {
     /// Servers whose backoff AND cached backend should be reset (e.g. after
     /// `k8s_login` renews credentials).
     reconnect: HashSet<ServerName>,
-    /// Manual refresh: clear non-login backoff across all servers without
-    /// dropping healthy connections or RBAC caches.
-    clear_all_backoff: bool,
+    /// Manual refresh: clear non-login backoff across all servers and read
+    /// everything again, without dropping healthy connections or RBAC caches.
+    refresh_all: bool,
 }
 
 /// Servers to contact on the next poll even when held in backoff. Shared by
@@ -137,7 +136,7 @@ impl RetryNow {
 
     pub(crate) fn request_all(&self) {
         let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.clear_all_backoff = true;
+        pending.refresh_all = true;
     }
 
     fn take(&self) -> RetryPending {
@@ -188,24 +187,22 @@ impl Backend {
                 name,
                 health: match backend.collect().await {
                     Ok(metrics) => Health::Online { metrics },
-                    Err(e) => Health::Offline {
-                        error: error_chain(&e),
-                        needs_login: false,
-                    },
+                    Err(e) => offline_health(error_chain(&e), false),
                 },
             },
             Backend::K8s(backend) => ServerReport::K8s {
                 name,
                 health: match backend.collect().await {
                     Ok(metrics) => Health::Online { metrics },
-                    Err(e) => Health::Offline {
-                        error: error_chain(&e),
-                        needs_login: e.needs_login(),
-                    },
+                    Err(e) => offline_health(error_chain(&e), e.needs_login()),
                 },
             },
         }
     }
+}
+
+fn offline_health<T>(error: String, needs_login: bool) -> Health<T> {
+    Health::Offline { error, needs_login }
 }
 
 /// An offline report of the right kind for `server`, for a failure no
@@ -215,17 +212,11 @@ fn offline_report(server: &ServerConfig, error: String) -> ServerReport {
     match server {
         ServerConfig::Ssh(_) => ServerReport::Ssh {
             name,
-            health: Health::Offline {
-                error,
-                needs_login: false,
-            },
+            health: offline_health(error, false),
         },
         ServerConfig::K8s(_) => ServerReport::K8s {
             name,
-            health: Health::Offline {
-                error,
-                needs_login: false,
-            },
+            health: offline_health(error, false),
         },
     }
 }
@@ -309,9 +300,15 @@ impl ServerPool {
     /// plugins waiting for a login do not open unexpected browser windows.
     fn retry_now(&mut self, retry: &RetryNow) {
         let pending = retry.take();
-        if pending.clear_all_backoff {
+        if pending.refresh_all {
             self.failures
                 .retain(|_, state| needs_login(&state.last_report));
+            for backend in self.backends.values_mut() {
+                match backend {
+                    Backend::K8s(k8s) => k8s.expire_readings(),
+                    Backend::Ssh(_) => {}
+                }
+            }
         }
         for name in pending.reconnect {
             self.failures.remove(&name);
@@ -419,10 +416,10 @@ fn timeout_report(server: &ServerConfig, backend: &Backend) -> ServerReport {
     match backend {
         Backend::K8s(k8s) if k8s.uses_credential_plugin() => ServerReport::K8s {
             name: server.name().clone(),
-            health: Health::Offline {
-                error: format!("{error}; its credential plugin may be waiting for a sign-in"),
-                needs_login: true,
-            },
+            health: offline_health(
+                format!("{error}; its credential plugin may be waiting for a sign-in"),
+                true,
+            ),
         },
         Backend::K8s(_) | Backend::Ssh(_) => offline_report(server, error),
     }
@@ -878,7 +875,7 @@ fn display_name_map(config: &AppConfig) -> HashMap<&str, &str> {
 pub(crate) struct PollerHandles {
     pub(crate) app_handle: AppHandle,
     pub(crate) config: Arc<ConfigStore>,
-    pub(crate) is_visible: Arc<AtomicBool>,
+    pub(crate) is_visible: watch::Receiver<bool>,
     pub(crate) wake: Arc<Notify>,
     pub(crate) token_epoch: Arc<TokenEpoch>,
     pub(crate) retry: Arc<RetryNow>,
@@ -887,7 +884,7 @@ pub(crate) struct PollerHandles {
 }
 
 pub(crate) struct Poller {
-    is_visible: Arc<AtomicBool>,
+    is_visible: watch::Receiver<bool>,
     wake: Arc<Notify>,
     retry: Arc<RetryNow>,
     servers: ServerPool,
@@ -938,11 +935,8 @@ impl Poller {
 
     pub(crate) async fn run(&mut self) {
         loop {
-            let interval = self.cycle().await;
-            tokio::select! {
-                () = tokio::time::sleep(interval) => {}
-                () = self.wake.notified() => {}
-            }
+            let pace = self.cycle().await;
+            wait_for_next(pace, &mut self.is_visible, &self.wake).await;
         }
     }
 
@@ -952,7 +946,7 @@ impl Poller {
     /// it finishes, and if one server stalls past [`PARTIAL_PUBLISH_DELAY`],
     /// already-completed servers are flushed immediately rather than waiting
     /// up to [`COLLECT_TIMEOUT`] for the slowest server.
-    async fn cycle(&mut self) -> Duration {
+    async fn cycle(&mut self) -> Pace {
         let config = self.publisher.config.snapshot().await;
         self.servers.retain(&config.servers);
         let removed_any = self.publisher.retain_reports(&config.servers);
@@ -1042,10 +1036,38 @@ impl Poller {
                 .await;
         }
 
-        if self.is_visible.load(Ordering::Acquire) {
-            config.foreground_interval()
+        Pace {
+            open: config.foreground_interval(),
+            hidden: config.background_interval(),
+        }
+    }
+}
+
+/// How long to wait between polls while the popover is open, and while it is
+/// hidden.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    open: Duration,
+    hidden: Duration,
+}
+
+/// Return when the next poll is due after one that ended now: after the
+/// interval for the popover as it is then, or at once on `wake`. Opening the
+/// popover polls at once when the figures are older than its interval, and
+/// hiding it only slows the pace down: nobody is looking, so it is no reason
+/// to ask every server again.
+async fn wait_for_next(pace: Pace, visible: &mut watch::Receiver<bool>, wake: &Notify) {
+    let polled = tokio::time::Instant::now();
+    loop {
+        let interval = if *visible.borrow_and_update() {
+            pace.open
         } else {
-            config.background_interval()
+            pace.hidden
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(polled + interval) => return,
+            () = wake.notified() => return,
+            Ok(()) = visible.changed() => {}
         }
     }
 }
@@ -1213,6 +1235,59 @@ mod tests {
     use crate::metrics::{AlertSeverity, AlertState, NamespaceMetrics, PodMetrics, Usage};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
+
+    const PACE: Pace = Pace {
+        open: Duration::from_secs(10),
+        hidden: Duration::from_mins(5),
+    };
+
+    /// How many seconds [`wait_for_next`] takes when the popover is `open` and
+    /// `then` happens meanwhile.
+    async fn seconds_to_next(open: bool, then: impl AsyncFn(&watch::Sender<bool>, &Notify)) -> u64 {
+        let (visible, mut is_visible) = watch::channel(open);
+        let wake = Notify::new();
+        let start = tokio::time::Instant::now();
+        tokio::join!(
+            wait_for_next(PACE, &mut is_visible, &wake),
+            then(&visible, &wake),
+        );
+        start.elapsed().as_secs()
+    }
+
+    async fn pass(seconds: u64) {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_popover_sets_the_pace_and_closing_it_polls_nothing() {
+        let idle = async |_: &watch::Sender<bool>, _: &Notify| {};
+        assert_eq!(seconds_to_next(true, idle).await, 10);
+        assert_eq!(seconds_to_next(false, idle).await, 300);
+
+        let close = async |visible: &watch::Sender<bool>, _: &Notify| {
+            pass(4).await;
+            visible.send_replace(false);
+        };
+        assert_eq!(seconds_to_next(true, close).await, 300);
+
+        let reopen = async |visible: &watch::Sender<bool>, _: &Notify| {
+            pass(4).await;
+            visible.send_replace(true);
+        };
+        assert_eq!(seconds_to_next(false, reopen).await, 10, "still fresh");
+
+        let open_later = async |visible: &watch::Sender<bool>, _: &Notify| {
+            pass(100).await;
+            visible.send_replace(true);
+        };
+        assert_eq!(seconds_to_next(false, open_later).await, 100, "at once");
+
+        let refresh = async |_: &watch::Sender<bool>, wake: &Notify| {
+            pass(2).await;
+            wake.notify_one();
+        };
+        assert_eq!(seconds_to_next(false, refresh).await, 2);
+    }
 
     #[test]
     fn backoff_ready_below_threshold() {

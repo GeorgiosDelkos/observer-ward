@@ -31,6 +31,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 /// dead agent socket or unanswered hardware touch never blocks the whole poll.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Time between the two samples a new session starts with.
+const BASELINE_GAP: Duration = Duration::from_secs(1);
+
 /// How long a channel close may take before it is abandoned.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -73,8 +76,8 @@ const METRICS_COMMAND: &str = "\
 pub(crate) struct SshBackend {
     target: SshTarget,
     session: Option<client::Handle<SshHandler>>,
-    prev_cpu: Option<CpuSample>,
-    prev_net: Option<NetSample>,
+    /// The last sample on this session and when it arrived.
+    prev: Option<(MetricsSample, Instant)>,
 }
 
 impl SshBackend {
@@ -82,8 +85,7 @@ impl SshBackend {
         Self {
             target,
             session: None,
-            prev_cpu: None,
-            prev_net: None,
+            prev: None,
         }
     }
 
@@ -110,31 +112,28 @@ impl SshBackend {
         if self.session.is_none() {
             self.session = Some(self.connect().await?);
         }
-        let output = self.exec_command(METRICS_COMMAND).await?;
-        let sample = parse_metrics_output(&output)?;
-
-        let cpu_percent = self
-            .prev_cpu
-            .and_then(|prev| sample.cpu.percent_since(prev))
-            .unwrap_or_else(|| sample.cpu.boot_percent());
-        self.prev_cpu = Some(sample.cpu);
-
-        let now = NetSample {
-            rx_bytes: sample.rx_bytes,
-            tx_bytes: sample.tx_bytes,
-            at: Instant::now(),
+        // CPU and network are counters, so a figure needs two samples. On a
+        // new session take the first now: the average since boot says nothing
+        // about the host's load today.
+        let (prev, prev_at) = if let Some(prev) = self.prev {
+            prev
+        } else {
+            let first = self.sample().await?;
+            tokio::time::sleep(BASELINE_GAP).await;
+            first
         };
-        let net = self.prev_net.and_then(|prev| now.rate_since(&prev));
-        self.prev_net = Some(now);
+        let (now, now_at) = self.sample().await?;
+        self.prev = Some((now, now_at));
+        Ok(host_metrics(
+            &prev,
+            &now,
+            now_at.saturating_duration_since(prev_at),
+        ))
+    }
 
-        Ok(HostMetrics {
-            usage: Usage {
-                cpu_percent,
-                memory_percent: sample.memory_percent,
-                disk_percent: sample.disk_percent,
-            },
-            net,
-        })
+    async fn sample(&self) -> Result<(MetricsSample, Instant), SshError> {
+        let output = self.exec_command(METRICS_COMMAND).await?;
+        Ok((parse_metrics_output(&output)?, Instant::now()))
     }
 
     /// Establish an SSH connection and authenticate with either an unencrypted
@@ -213,7 +212,8 @@ impl SshBackend {
     }
 
     async fn disconnect(&mut self) {
-        self.prev_cpu = None;
+        // A later session must not average over the time in between.
+        self.prev = None;
         let Some(session) = self.session.take() else {
             return;
         };
@@ -391,13 +391,39 @@ async fn authenticate_with_agent(
 
 /// Parsed output of [`METRICS_COMMAND`]: CPU jiffies, memory and disk
 /// percentages, plus cumulative network counters a rate is computed from.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct MetricsSample {
     cpu: CpuSample,
     memory_percent: f64,
     disk_percent: f64,
     rx_bytes: u64,
     tx_bytes: u64,
+}
+
+impl MetricsSample {
+    fn net_at(&self, at: Duration) -> NetSample {
+        NetSample {
+            rx_bytes: self.rx_bytes,
+            tx_bytes: self.tx_bytes,
+            at,
+        }
+    }
+}
+
+/// The host's figures at `now`, with CPU and network measured over the
+/// `elapsed` time since `prev`.
+fn host_metrics(prev: &MetricsSample, now: &MetricsSample, elapsed: Duration) -> HostMetrics {
+    HostMetrics {
+        usage: Usage {
+            cpu_percent: now
+                .cpu
+                .percent_since(prev.cpu)
+                .unwrap_or_else(|| now.cpu.boot_percent()),
+            memory_percent: now.memory_percent,
+            disk_percent: now.disk_percent,
+        },
+        net: now.net_at(elapsed).rate_since(&prev.net_at(Duration::ZERO)),
+    }
 }
 
 fn parse_metrics_output(output: &str) -> Result<MetricsSample, MetricsParseError> {
@@ -524,6 +550,36 @@ mod tests {
         assert!((sample.memory_percent - 25.0).abs() < 1e-9);
         assert!((sample.disk_percent - 42.0).abs() < 1e-9);
         assert_eq!((sample.rx_bytes, sample.tx_bytes), (100, 200));
+    }
+
+    #[test]
+    fn cpu_and_network_are_measured_between_two_samples() {
+        let sample = |total, idle, rx_bytes| MetricsSample {
+            cpu: CpuSample { total, idle },
+            memory_percent: 25.0,
+            disk_percent: 42.0,
+            rx_bytes,
+            tx_bytes: 0,
+        };
+
+        // Idle since boot, half busy over the last two seconds.
+        let busy = host_metrics(
+            &sample(1_000_000, 999_000, 5_000),
+            &sample(1_000_200, 999_100, 9_000),
+            Duration::from_secs(2),
+        );
+        assert!((busy.usage.cpu_percent - 50.0).abs() < 1e-9);
+        assert!((busy.usage.memory_percent - 25.0).abs() < 1e-9);
+        assert_eq!(busy.net.map(|n| n.rx_bytes_per_sec), Some(2_000));
+
+        // A reboot resets the counters: only the time since boot is known.
+        let rebooted = host_metrics(
+            &sample(1_000_000, 999_000, 5_000),
+            &sample(100, 75, 10),
+            Duration::from_secs(60),
+        );
+        assert!((rebooted.usage.cpu_percent - 25.0).abs() < 1e-9);
+        assert_eq!(rebooted.net.map(|n| n.rx_bytes_per_sec), Some(0));
     }
 
     #[test]

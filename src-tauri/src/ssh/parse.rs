@@ -1,6 +1,8 @@
 //! Parsers for `/proc/stat`, `/proc/meminfo`, `df`, and `/proc/net/dev`.
 
 use super::error::MetricsParseError;
+use crate::interfaces::{self, Interface, uplink_bytes};
+use crate::metrics::percent;
 
 /// Cumulative CPU jiffy counters from the aggregate `cpu` line of `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,38 +16,28 @@ pub(super) struct CpuSample {
 }
 
 impl CpuSample {
-    /// Boot-average CPU percentage for the initial poll before a delta exists.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "CPU jiffy counters fit comfortably in f64 for a percentage"
-    )]
+    /// Average CPU percentage since boot, for when there is no earlier sample
+    /// to compare with.
     pub(super) fn boot_percent(self) -> f64 {
-        if self.total == 0 {
-            return 0.0;
-        }
-        let busy = self.total.saturating_sub(self.idle);
-        (busy as f64 / self.total as f64 * 100.0).clamp(0.0, 100.0)
+        busy_percent(self.total, self.idle)
     }
 
-    /// Interval CPU percentage since `prev`. Returns `None` when counters went
-    /// backwards (host reboot, or Linux `iowait` counter jitter) so the caller
-    /// can fall back cleanly instead of reporting a bogus 100% spike.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "CPU jiffy deltas fit comfortably in f64 for a percentage"
-    )]
+    /// CPU percentage since `prev`. `None` when a counter went backwards (a
+    /// reboot, or a kernel `iowait` glitch) so the caller can fall back
+    /// instead of reporting a bogus 100% spike.
     pub(super) fn percent_since(self, prev: CpuSample) -> Option<f64> {
-        let total_delta = self.total.checked_sub(prev.total)?;
-        if total_delta == 0 {
-            return Some(0.0);
-        }
-        let idle_delta = self.idle.checked_sub(prev.idle)?;
-        if idle_delta > total_delta {
-            return None;
-        }
-        let busy_delta = total_delta - idle_delta;
-        Some((busy_delta as f64 / total_delta as f64 * 100.0).clamp(0.0, 100.0))
+        let total = self.total.checked_sub(prev.total)?;
+        let idle = self.idle.checked_sub(prev.idle)?;
+        (idle <= total).then(|| busy_percent(total, idle))
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "CPU jiffies fit comfortably in f64 for a percentage"
+)]
+fn busy_percent(total: u64, idle: u64) -> f64 {
+    percent(total.saturating_sub(idle) as f64, total as f64)
 }
 
 /// Keep a parsed percentage in 0..=100. `f64::from_str` accepts `NaN`
@@ -100,77 +92,33 @@ pub(super) fn parse_cpu_stat(proc_stat: &str) -> Result<CpuSample, MetricsParseE
 
 /// Parse memory utilization percentage from `/proc/meminfo`.
 ///
-/// Prefers `MemAvailable` (Linux 3.14+); only parses pre-3.14 fallback fields
-/// (`MemFree + Buffers + Cached + SReclaimable - Shmem`) when `MemAvailable`
-/// is absent, so a malformed unused field never fails a modern host.
+/// Prefers `MemAvailable` (Linux 3.14+); older fields (`MemFree + Buffers +
+/// Cached + SReclaimable - Shmem`) are only read without it, so a malformed
+/// unused field never fails a modern host.
 pub(super) fn parse_meminfo(meminfo: &str) -> Result<f64, MetricsParseError> {
-    let mut mem_total_raw: Option<&str> = None;
-    let mut mem_available_raw: Option<&str> = None;
-    let mut mem_free_raw: Option<&str> = None;
-    let mut buffers_raw: Option<&str> = None;
-    let mut cached_raw: Option<&str> = None;
-    let mut sreclaimable_raw: Option<&str> = None;
-    let mut shmem_raw: Option<&str> = None;
-
-    for line in meminfo.lines() {
-        let Some((key, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let Some(raw) = rest.split_whitespace().next() else {
-            continue;
-        };
-        match key.trim() {
-            "MemTotal" => mem_total_raw = Some(raw),
-            "MemAvailable" => mem_available_raw = Some(raw),
-            "MemFree" => mem_free_raw = Some(raw),
-            "Buffers" => buffers_raw = Some(raw),
-            "Cached" => cached_raw = Some(raw),
-            "SReclaimable" => sreclaimable_raw = Some(raw),
-            "Shmem" => shmem_raw = Some(raw),
-            _ => {}
-        }
-    }
-
-    let parse_field = |raw: &str, field: &'static str| -> Result<u64, MetricsParseError> {
-        raw.parse::<u64>()
+    let field = |field: &'static str| -> Result<Option<u64>, MetricsParseError> {
+        meminfo
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == field)
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .map(str::parse)
+            .transpose()
             .map_err(|source| MetricsParseError::MemValue { field, source })
     };
 
-    let total = parse_field(
-        mem_total_raw.ok_or(MetricsParseError::NoMemTotal)?,
-        "MemTotal",
-    )?;
+    let total = field("MemTotal")?.ok_or(MetricsParseError::NoMemTotal)?;
     if total == 0 {
         return Err(MetricsParseError::MemTotalZero);
     }
-
-    let available = if let Some(raw) = mem_available_raw {
-        parse_field(raw, "MemAvailable")?
+    let available = if let Some(available) = field("MemAvailable")? {
+        available
     } else {
-        let free = parse_field(
-            mem_free_raw.ok_or(MetricsParseError::NoMemAvailable)?,
-            "MemFree",
-        )?;
-        let buffers = buffers_raw
-            .map(|r| parse_field(r, "Buffers"))
-            .transpose()?
-            .unwrap_or(0);
-        let cached = cached_raw
-            .map(|r| parse_field(r, "Cached"))
-            .transpose()?
-            .unwrap_or(0);
-        let sreclaimable = sreclaimable_raw
-            .map(|r| parse_field(r, "SReclaimable"))
-            .transpose()?
-            .unwrap_or(0);
-        let shmem = shmem_raw
-            .map(|r| parse_field(r, "Shmem"))
-            .transpose()?
-            .unwrap_or(0);
-        free.saturating_add(buffers)
-            .saturating_add(cached)
-            .saturating_add(sreclaimable)
-            .saturating_sub(shmem)
+        let mut free = field("MemFree")?.ok_or(MetricsParseError::NoMemAvailable)?;
+        for cache in ["Buffers", "Cached", "SReclaimable"] {
+            free = free.saturating_add(field(cache)?.unwrap_or(0));
+        }
+        free.saturating_sub(field("Shmem")?.unwrap_or(0))
     };
 
     let used = total.saturating_sub(available);
@@ -199,58 +147,44 @@ pub(super) fn parse_disk(df_output: &str) -> Result<f64, MetricsParseError> {
     Err(MetricsParseError::DiskNoPercent)
 }
 
-/// Extract total (rx, tx) byte counts from `/proc/net/dev`.
-///
-/// Sums `rx_bytes` (col 1) and `tx_bytes` (col 9) across
-/// all non-loopback interfaces.
+/// Received and sent bytes over the host's uplinks from `/proc/net/dev`, or
+/// over all its non-loopback interfaces when none is a known kind of uplink
+/// (a container with a `venet0`).
 pub(super) fn parse_network(proc_net_dev: &str) -> Result<(u64, u64), MetricsParseError> {
-    let mut total_rx: u64 = 0;
-    let mut total_tx: u64 = 0;
-    let mut found_interface = false;
-
+    let mut interfaces = Vec::new();
     for line in proc_net_dev.lines() {
-        let trimmed = line.trim();
-        let Some((iface, rest)) = trimmed.split_once(':') else {
+        let Some((name, rest)) = line.split_once(':') else {
             continue;
         };
-
-        let iface = iface.trim();
-        if iface == "lo" {
+        let name = name.trim();
+        if name == "lo" {
             continue;
         }
 
-        // /proc/net/dev columns after `<iface>:`: rx_bytes is col 0, tx_bytes
-        // is col 8, and a well-formed line has at least 10 numeric fields.
+        // After `<iface>:`, rx_bytes is column 0 and tx_bytes column 8, and a
+        // well-formed line has at least 10 numeric fields.
         let mut cols = rest.split_whitespace();
-        let (Some(rx_col), Some(tx_col), Some(_)) = (cols.next(), cols.nth(7), cols.next()) else {
+        let (Some(rx), Some(tx), Some(_)) = (cols.next(), cols.nth(7), cols.next()) else {
             continue;
         };
-
-        let rx: u64 = rx_col
-            .parse()
-            .map_err(|source| MetricsParseError::NetValue {
-                what: "rx",
-                iface: iface.to_string(),
-                source,
-            })?;
-        let tx: u64 = tx_col
-            .parse()
-            .map_err(|source| MetricsParseError::NetValue {
-                what: "tx",
-                iface: iface.to_string(),
-                source,
-            })?;
-
-        total_rx = total_rx.saturating_add(rx);
-        total_tx = total_tx.saturating_add(tx);
-        found_interface = true;
+        let bytes = |what, col: &str| {
+            col.parse::<u64>()
+                .map_err(|source| MetricsParseError::NetValue {
+                    what,
+                    iface: name.to_string(),
+                    source,
+                })
+        };
+        interfaces.push(Interface {
+            name,
+            rx_bytes: bytes("rx", rx)?,
+            tx_bytes: bytes("tx", tx)?,
+        });
     }
 
-    if !found_interface {
-        return Err(MetricsParseError::NoInterfaces);
-    }
-
-    Ok((total_rx, total_tx))
+    uplink_bytes(&interfaces)
+        .or_else(|| interfaces::sum(&interfaces))
+        .ok_or(MetricsParseError::NoInterfaces)
 }
 
 #[cfg(test)]
@@ -472,8 +406,8 @@ docker0: 100000    1000    0    0    0     0          0         0    50000     5
 veth123: 100000    1000    0    0    0     0          0         0    50000     500    0    0    0     0       0          0";
 
         let (rx, tx) = parse_network(input).expect("parse_network");
-        assert_eq!(rx, 5_200_000);
-        assert_eq!(tx, 2_100_000);
+        assert_eq!(rx, 5_000_000, "containers' traffic is already on eth0");
+        assert_eq!(tx, 2_000_000);
     }
 
     #[test]

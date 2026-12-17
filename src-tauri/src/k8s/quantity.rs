@@ -11,6 +11,7 @@
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 
 use super::error::QuantityParseError;
+use crate::metrics::Resources;
 
 /// How a suffix scales the number in front of it.
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +99,17 @@ fn parse_quantity(q: &Quantity) -> Result<f64, QuantityParseError> {
         return Err(QuantityParseError::Overflow { value: q.0.clone() });
     }
     Ok(value)
+}
+
+/// A `cpu` and a `memory` quantity together.
+pub(super) fn parse_resources(
+    cpu: &Quantity,
+    memory: &Quantity,
+) -> Result<Resources, QuantityParseError> {
+    Ok(Resources {
+        cpu_millicores: parse_cpu_quantity(cpu)? * 1000.0,
+        memory_bytes: parse_memory_quantity(memory)?,
+    })
 }
 
 /// Parse a CPU quantity to fractional cores (`250m` -> 0.25).

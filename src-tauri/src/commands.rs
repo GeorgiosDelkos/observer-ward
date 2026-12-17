@@ -99,6 +99,17 @@ where
     tokio::task::spawn_blocking(work).await?.map_err(Into::into)
 }
 
+/// Save the `edit` to the config and poll with the result at once.
+async fn update_and_poll(
+    store: &ConfigStore,
+    wake: &WakeState,
+    edit: impl FnOnce(&mut AppConfig) -> CommandResult<()>,
+) -> CommandResult<AppConfig> {
+    let next = store.update(edit).await?;
+    wake.0.notify_one();
+    Ok(next)
+}
+
 #[tauri::command]
 pub(crate) async fn get_config(store: State<'_, Arc<ConfigStore>>) -> CommandResult<AppConfig> {
     Ok(store.snapshot().await)
@@ -169,11 +180,10 @@ pub(crate) async fn update_server(
     {
         validate_new_server(&server).await?;
     }
-    let next = store
-        .update(|config| apply_server_edit(config, &original_name, server))
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| {
+        apply_server_edit(config, &original_name, server)
+    })
+    .await
 }
 
 fn apply_server_edit(
@@ -206,11 +216,7 @@ fn apply_server_edit(
             .into());
         }
     }
-    let Some(slot) = config
-        .servers
-        .iter_mut()
-        .find(|s| s.name().as_str() == original_name)
-    else {
+    let Some(slot) = config.server_mut(original_name) else {
         return Err(CommandError::UnknownServer(original_name.to_string()));
     };
     match (&*slot, &mut updated) {
@@ -265,9 +271,7 @@ pub(crate) async fn rename_server(
     store
         .update(|config| {
             let server = config
-                .servers
-                .iter_mut()
-                .find(|s| s.name().as_str() == name)
+                .server_mut(&name)
                 .ok_or_else(|| CommandError::UnknownServer(name.clone()))?;
             server.set_display_name(display_name);
             Ok(())
@@ -296,11 +300,7 @@ pub(crate) async fn add_server(
     server: ServerConfig,
 ) -> CommandResult<AppConfig> {
     validate_new_server(&server).await?;
-    let next = store
-        .update(|config| config.add_server(server).map_err(CommandError::from))
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| Ok(config.add_server(server)?)).await
 }
 
 /// Stop watching `namespace` of cluster `server`, with its hidden
@@ -313,11 +313,7 @@ pub(crate) async fn unwatch_namespace(
     server: String,
     namespace: String,
 ) -> CommandResult<AppConfig> {
-    let next = store
-        .update(|config| unwatch(config, server, &namespace))
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| unwatch(config, server, &namespace)).await
 }
 
 fn unwatch(config: &mut AppConfig, server: String, namespace: &str) -> CommandResult<()> {
@@ -351,18 +347,15 @@ pub(crate) async fn remove_server(
     wake: State<'_, WakeState>,
     name: String,
 ) -> CommandResult<AppConfig> {
-    let next = store
-        .update(|config| {
-            let before = config.servers.len();
-            config.servers.retain(|s| s.name().as_str() != name);
-            if config.servers.len() == before {
-                return Err(CommandError::UnknownServer(name));
-            }
-            Ok(())
-        })
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| {
+        let before = config.servers.len();
+        config.servers.retain(|s| s.name().as_str() != name);
+        if config.servers.len() == before {
+            return Err(CommandError::UnknownServer(name));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Stop showing, counting, and raising threshold notifications for the
@@ -378,14 +371,11 @@ pub(crate) async fn hide_workload(
     workload: WorkloadRef,
 ) -> CommandResult<AppConfig> {
     let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
-    let next = store
-        .update(|config| {
-            hidden_mut(config, server, &namespace, allow_dynamic)?.insert(workload);
-            Ok::<_, CommandError>(())
-        })
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| {
+        hidden_mut(config, server, &namespace, allow_dynamic)?.insert(workload);
+        Ok(())
+    })
+    .await
 }
 
 /// Undo [`hide_workload`]. Showing a workload that is not hidden is a
@@ -400,11 +390,10 @@ pub(crate) async fn show_workload(
     workload: WorkloadRef,
 ) -> CommandResult<AppConfig> {
     let allow_dynamic = discovered_namespace(&latest, &server, &namespace);
-    let next = store
-        .update(|config| unhide_workload(config, server, &namespace, &workload, allow_dynamic))
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| {
+        unhide_workload(config, server, &namespace, &workload, allow_dynamic)
+    })
+    .await
 }
 
 /// Remove `workload` from `namespace`'s hidden set. In `auto_discover` mode,
@@ -442,14 +431,11 @@ pub(crate) async fn set_prometheus(
     service: Option<String>,
 ) -> CommandResult<AppConfig> {
     let service = prometheus_field(service)?;
-    let next = store
-        .update(|config| {
-            k8s_target_mut(config, &server)?.prometheus = service;
-            Ok::<_, CommandError>(())
-        })
-        .await?;
-    wake.0.notify_one();
-    Ok(next)
+    update_and_poll(&store, &wake, |config| {
+        k8s_target_mut(config, &server)?.prometheus = service;
+        Ok(())
+    })
+    .await
 }
 
 /// The Prometheus service a form field names: `None` when blank.
@@ -464,8 +450,7 @@ fn prometheus_field(
 
 /// Whether `namespace` appeared in the latest auto-discovered poll for `server`.
 fn discovered_namespace(latest: &LatestMetrics, server: &str, namespace: &str) -> bool {
-    let guard = latest.0.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.as_deref().is_some_and(|update| {
+    self::latest(&latest.0).is_some_and(|update| {
         update.servers.iter().any(|report| match report {
             crate::metrics::ServerReport::K8s {
                 name,
@@ -510,11 +495,7 @@ fn hidden_mut<'a>(
 }
 
 fn k8s_target_mut<'a>(config: &'a mut AppConfig, server: &str) -> CommandResult<&'a mut K8sTarget> {
-    match config
-        .servers
-        .iter_mut()
-        .find(|s| s.name().as_str() == server)
-    {
+    match config.server_mut(server) {
         Some(ServerConfig::K8s(target)) => Ok(target),
         Some(ServerConfig::Ssh(_)) => Err(wrong_kind(server.to_string(), "a Kubernetes")),
         None => Err(CommandError::UnknownServer(server.to_string())),
@@ -778,9 +759,11 @@ pub(crate) async fn delete_grafana_token(
     Ok(())
 }
 
-// The snapshot mutexes guard a plain value that is replaced wholesale, so
-// a panic elsewhere cannot leave it half-written: recovering from poison
-// is safe.
+/// The last published value. It is replaced wholesale, so a panic elsewhere
+/// cannot leave it half-written: recovering from poison is safe.
+fn latest<T>(slot: &Mutex<Option<Arc<T>>>) -> Option<Arc<T>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 #[tauri::command]
 #[expect(
@@ -788,12 +771,7 @@ pub(crate) async fn delete_grafana_token(
     reason = "tauri::command macro requires owned State parameters"
 )]
 pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<Arc<MetricsUpdate>> {
-    state
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(Arc::clone)
+    latest(&state.0)
 }
 
 #[tauri::command]
@@ -802,12 +780,7 @@ pub(crate) fn get_latest_metrics(state: State<'_, LatestMetrics>) -> Option<Arc<
     reason = "tauri::command macro requires owned State parameters"
 )]
 pub(crate) fn get_latest_alerts(state: State<'_, LatestAlerts>) -> Option<Arc<AlertsUpdate>> {
-    state
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .map(Arc::clone)
+    latest(&state.0)
 }
 
 #[tauri::command]

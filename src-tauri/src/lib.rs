@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod error;
 mod grafana;
+mod interfaces;
 mod k8s;
 mod metrics;
 mod poller;
@@ -12,11 +13,10 @@ mod terminal;
 mod tray;
 mod updater;
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use tauri_plugin_autostart::MacosLauncher;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use commands::{
     LatestAlerts, LatestMetrics, RetryState, TokenEpochState, UpdateState, UpdateWakeState,
@@ -75,7 +75,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let initial_config = config::load_config_or_default(&config_path);
     let initial_shortcut = initial_config.global_shortcut.clone();
     let config = Arc::new(ConfigStore::new(config_path, initial_config));
-    let is_window_visible = Arc::new(AtomicBool::new(false));
+    let (popover_visible, is_visible) = watch::channel(false);
     let poll_wake = Arc::new(Notify::new());
     let token_epoch = Arc::new(TokenEpoch::default());
     let retry = Arc::new(RetryNow::default());
@@ -127,7 +127,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             quit_app,
         ])
         .setup(move |app| {
-            setup_tray_and_window(app, &is_window_visible, &poll_wake)?;
+            setup_tray_and_window(app, popover_visible)?;
             if let Some(hotkey) = initial_shortcut.as_deref()
                 && let Err(e) = tray::apply_global_shortcut(app.handle(), Some(hotkey), None)
             {
@@ -147,7 +147,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut poller = Poller::new(PollerHandles {
                 app_handle: app.handle().clone(),
                 config,
-                is_visible: is_window_visible,
+                is_visible,
                 wake: poll_wake,
                 token_epoch,
                 retry,

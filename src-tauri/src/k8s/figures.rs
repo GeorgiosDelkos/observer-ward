@@ -49,19 +49,44 @@ pub(super) fn total_rate(rates: &HashMap<String, NetRate>) -> Option<NetRate> {
     })
 }
 
-/// Throughput per key between two sets of cumulative counters. A key
-/// missing from `prev` has no rate; one whose counters went backwards (a
-/// restart) reads 0 for that poll, as `NetSample::rate_since` gives.
-pub(super) fn rates_since(
-    now: &HashMap<String, NetSample>,
-    prev: &HashMap<String, NetSample>,
-) -> HashMap<String, NetRate> {
-    now.iter()
-        .filter_map(|(key, sample)| {
-            let rate = sample.rate_since(prev.get(key)?)?;
-            Some((key.clone(), rate))
-        })
-        .collect()
+/// The last cumulative counters of each node or pod, with the rate they gave.
+#[derive(Debug, Default)]
+pub(super) struct NetCounters(HashMap<String, (NetSample, Option<NetRate>)>);
+
+impl NetCounters {
+    /// Replace the counters with `now` and return the throughput per key
+    /// since the previous ones. A key that was not there has no rate yet; one
+    /// whose counters went backwards (a restart) reads 0 for that poll, as
+    /// `NetSample::rate_since` gives. The kubelet measures every 10-15 s, so
+    /// two polls can read the same sample: the rate it gave still holds.
+    pub(super) fn advance(&mut self, now: HashMap<String, NetSample>) -> HashMap<String, NetRate> {
+        let prev = std::mem::take(&mut self.0);
+        self.0 = now
+            .into_iter()
+            .map(|(key, sample)| {
+                let rate = prev.get(&key).and_then(|(prev, rate)| {
+                    if prev.at == sample.at {
+                        *rate
+                    } else {
+                        sample.rate_since(prev)
+                    }
+                });
+                (key, (sample, rate))
+            })
+            .collect();
+        self.0
+            .iter()
+            .filter_map(|(key, (_, rate))| Some((key.clone(), (*rate)?)))
+            .collect()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -70,33 +95,46 @@ pub(super) fn rates_since(
     reason = "panicking on failure is standard in tests"
 )]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
 
-    fn sample(rx_bytes: u64, tx_bytes: u64, at: Instant) -> NetSample {
-        NetSample {
-            rx_bytes,
-            tx_bytes,
-            at,
-        }
+    fn samples(rows: &[(&str, u64, u64)], at: u64) -> HashMap<String, NetSample> {
+        let sample = |&(key, rx_bytes, tx_bytes): &(&str, u64, u64)| {
+            let at = Duration::from_secs(at);
+            let sample = NetSample {
+                rx_bytes,
+                tx_bytes,
+                at,
+            };
+            (key.to_string(), sample)
+        };
+        rows.iter().map(sample).collect()
     }
 
     #[test]
     fn rates_need_a_previous_sample_per_key() {
-        let start = Instant::now();
-        let later = start + Duration::from_secs(1);
-        let prev = HashMap::from([("web".to_string(), sample(0, 0, start))]);
-        let now = HashMap::from([
-            ("web".to_string(), sample(2_000, 1_000, later)),
-            ("new".to_string(), sample(5_000, 5_000, later)),
-        ]);
+        let mut counters = NetCounters::default();
+        assert!(counters.advance(samples(&[("web", 0, 0)], 5)).is_empty());
 
-        let rates = rates_since(&now, &prev);
+        let rates = counters.advance(samples(&[("web", 2_000, 1_000), ("new", 5_000, 5_000)], 6));
 
         let web = rates.get("web").expect("two samples");
         assert_eq!((web.rx_bytes_per_sec, web.tx_bytes_per_sec), (2_000, 1_000));
         assert!(!rates.contains_key("new"), "one sample has no rate");
+    }
+
+    #[test]
+    fn a_sample_read_twice_keeps_its_rate() {
+        let mut counters = NetCounters::default();
+        counters.advance(samples(&[("web", 0, 0)], 0));
+        let first = counters.advance(samples(&[("web", 1_000, 0)], 10));
+        let again = counters.advance(samples(&[("web", 1_000, 0)], 10));
+        let next = counters.advance(samples(&[("web", 4_000, 0)], 20));
+
+        assert_eq!(first["web"].rx_bytes_per_sec, 100);
+        assert_eq!(again, first, "nothing was measured in between");
+        assert_eq!(next["web"].rx_bytes_per_sec, 300, "over 10 s, not 20");
     }
 
     #[test]

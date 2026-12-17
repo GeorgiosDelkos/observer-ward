@@ -1,19 +1,18 @@
 //! Latest event per pod, shown on each pod card.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, Time};
 use k8s_openapi::jiff::Timestamp;
+use kube::Client;
 use kube::api::{Api, ListParams, ObjectMeta};
-use kube::core::NamespaceResourceScope;
-use kube::{Client, Resource};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::error::K8sError;
+use super::list::lean_resource;
 
 /// Lean deserialization view of `core/v1 Event`: skips `source`,
 /// `reportingComponent`, and extra `involvedObject` fields that are never read.
@@ -55,29 +54,13 @@ struct EventSeries {
     last_observed_time: Option<MicroTime>,
 }
 
-impl Resource for PodEvent {
-    type DynamicType = ();
-    type Scope = NamespaceResourceScope;
-
-    fn kind(_dt: &()) -> Cow<'_, str> {
-        "Event".into()
-    }
-    fn group(_dt: &()) -> Cow<'_, str> {
-        "".into()
-    }
-    fn version(_dt: &()) -> Cow<'_, str> {
-        "v1".into()
-    }
-    fn plural(_dt: &()) -> Cow<'_, str> {
-        "events".into()
-    }
-    fn meta(&self) -> &ObjectMeta {
-        &self.metadata
-    }
-    fn meta_mut(&mut self) -> &mut ObjectMeta {
-        &mut self.metadata
-    }
-}
+lean_resource!(
+    PodEvent,
+    NamespaceResourceScope,
+    "" / "v1",
+    "Event",
+    "events"
+);
 
 /// Page size for the event list.
 const EVENT_PAGE_SIZE: u32 = 500;

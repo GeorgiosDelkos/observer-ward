@@ -4,19 +4,16 @@
 //! reports, so a node's allocatable is parsed once, with one rule for a
 //! malformed value.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::Resource;
 use kube::api::ObjectMeta;
-use kube::core::ClusterResourceScope;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{Capacity, NodeMetrics, NodeProblem, ResourceUsage, Resources, Usage};
 
-use super::CpuMem;
-use super::quantity::{parse_cpu_quantity, parse_memory_quantity};
+use super::list::lean_resource;
+use super::quantity::parse_resources;
 
 /// Lean deserialization view of `core/v1 Node`: skips `status.images` (often
 /// 50-100 KB per node), `status.addresses`, `status.volumes*`, and `spec.taints`.
@@ -65,29 +62,7 @@ pub(super) struct NodeSystemInfoItem {
     pub(super) kubelet_version: String,
 }
 
-impl Resource for NodeItem {
-    type DynamicType = ();
-    type Scope = ClusterResourceScope;
-
-    fn kind(_dt: &()) -> Cow<'_, str> {
-        "Node".into()
-    }
-    fn group(_dt: &()) -> Cow<'_, str> {
-        "".into()
-    }
-    fn version(_dt: &()) -> Cow<'_, str> {
-        "v1".into()
-    }
-    fn plural(_dt: &()) -> Cow<'_, str> {
-        "nodes".into()
-    }
-    fn meta(&self) -> &ObjectMeta {
-        &self.metadata
-    }
-    fn meta_mut(&mut self) -> &mut ObjectMeta {
-        &mut self.metadata
-    }
-}
+lean_resource!(NodeItem, ClusterResourceScope, "" / "v1", "Node", "nodes");
 
 /// Prefix of the labels that give a node its roles; the role is the rest.
 const ROLE_LABEL: &str = "node-role.kubernetes.io/";
@@ -112,11 +87,11 @@ pub(super) fn node_totals(nodes: &[NodeMetrics]) -> NodeTotals {
         let Some(node_allocatable) = node.allocatable else {
             continue;
         };
-        allocatable.add(node_allocatable);
+        allocatable = allocatable.plus(node_allocatable);
         // `usage` is only set alongside `allocatable`; see `node_metrics`.
         if let Some(usage) = node.usage {
-            sampled_allocatable.add(node_allocatable);
-            used.add(usage.used);
+            sampled_allocatable = sampled_allocatable.plus(node_allocatable);
+            used = used.plus(usage.used);
         }
     }
     NodeTotals {
@@ -131,7 +106,7 @@ pub(super) fn node_totals(nodes: &[NodeMetrics]) -> NodeTotals {
 /// without allocatable gets no usage: there is nothing to measure it by.
 pub(super) fn node_metrics(
     nodes: &[NodeItem],
-    usage: &HashMap<String, CpuMem>,
+    usage: &HashMap<String, Resources>,
     disks: &HashMap<String, Capacity>,
 ) -> Vec<NodeMetrics> {
     let mut reports: Vec<NodeMetrics> = nodes
@@ -159,7 +134,7 @@ pub(super) fn node_metrics(
                 usage: usage
                     .get(name)
                     .zip(allocatable)
-                    .map(|(used, base)| node_usage(used.resources(), &base, disk)),
+                    .map(|(&used, base)| node_usage(used, &base, disk)),
                 disk,
             })
         })
@@ -173,19 +148,15 @@ pub(super) fn node_metrics(
 /// must not hide the others.
 fn allocatable(node: &NodeItem) -> Option<Resources> {
     let allocatable = node.status.as_ref()?.allocatable.as_ref()?;
-    let cpu = parse_cpu_quantity(allocatable.get("cpu")?);
-    let mem = parse_memory_quantity(allocatable.get("memory")?);
-    match (cpu, mem) {
-        (Ok(cpu), Ok(mem)) => Some(CpuMem { cpu, mem }.resources()),
-        (Err(e), _) | (_, Err(e)) => {
+    parse_resources(allocatable.get("cpu")?, allocatable.get("memory")?)
+        .inspect_err(|e| {
             tracing::warn!(
                 "ignoring allocatable of node {}: {}",
                 node.metadata.name.as_deref().unwrap_or("unknown"),
-                crate::error::error_chain(&e)
+                crate::error::error_chain(e)
             );
-            None
-        }
-    }
+        })
+        .ok()
 }
 
 fn node_usage(used: Resources, allocatable: &Resources, disk: Option<Capacity>) -> ResourceUsage {
@@ -303,9 +274,9 @@ mod tests {
         ];
         let usage = HashMap::from([(
             "b".to_string(),
-            CpuMem {
-                cpu: 1.0,
-                mem: 2 * 1024 * 1024 * 1024,
+            Resources {
+                cpu_millicores: 1000.0,
+                memory_bytes: 2 * 1024 * 1024 * 1024,
             },
         )]);
         let disks = HashMap::from([(
@@ -350,7 +321,13 @@ mod tests {
         if let Some(allocatable) = bad.status.as_mut().and_then(|s| s.allocatable.as_mut()) {
             allocatable.insert("cpu".to_string(), Quantity("lots".to_string()));
         }
-        let sampled = HashMap::from([("a".to_string(), CpuMem { cpu: 3.0, mem: 1 })]);
+        let sampled = HashMap::from([(
+            "a".to_string(),
+            Resources {
+                cpu_millicores: 3000.0,
+                memory_bytes: 1,
+            },
+        )]);
 
         let reports = node_metrics(&[bad], &sampled, &HashMap::new());
 
@@ -374,12 +351,18 @@ mod tests {
         let sampled = HashMap::from([
             (
                 "sampled".to_string(),
-                CpuMem {
-                    cpu: 1.0,
-                    mem: 2 * gib,
+                Resources {
+                    cpu_millicores: 1000.0,
+                    memory_bytes: 2 * gib,
                 },
             ),
-            ("no-allocatable".to_string(), CpuMem { cpu: 9.0, mem: 9 }),
+            (
+                "no-allocatable".to_string(),
+                Resources {
+                    cpu_millicores: 9000.0,
+                    memory_bytes: 9,
+                },
+            ),
         ]);
 
         let totals = node_totals(&node_metrics(&nodes, &sampled, &HashMap::new()));

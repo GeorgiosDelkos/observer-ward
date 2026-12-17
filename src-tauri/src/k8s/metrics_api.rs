@@ -1,56 +1,42 @@
 //! Kubernetes Metrics API types that are not in k8s-openapi.
 
-use std::borrow::Cow;
-
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::Resource;
 use kube::api::ObjectMeta;
-use kube::core::{ClusterResourceScope, NamespaceResourceScope};
 use serde::{Deserialize, Serialize};
 
-// -- Custom types for Metrics API (not in k8s-openapi) --
+use super::error::QuantityParseError;
+use super::list::lean_resource;
+use super::quantity::parse_resources;
+use crate::metrics::Resources;
+
+/// What a node or a container is using now.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub(super) struct UsageSample {
+    cpu: Quantity,
+    memory: Quantity,
+}
+
+impl UsageSample {
+    pub(super) fn resources(&self) -> Result<Resources, QuantityParseError> {
+        parse_resources(&self.cpu, &self.memory)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(cpu: &str, memory: &str) -> Self {
+        Self {
+            cpu: Quantity(cpu.to_string()),
+            memory: Quantity(memory.to_string()),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct NodeMetrics {
     pub(super) metadata: ObjectMeta,
-    pub(super) usage: NodeMetricsUsage,
+    pub(super) usage: UsageSample,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub(super) struct NodeMetricsUsage {
-    pub(super) cpu: Quantity,
-    pub(super) memory: Quantity,
-}
-
-impl Resource for NodeMetrics {
-    type DynamicType = ();
-    type Scope = ClusterResourceScope;
-
-    fn kind(_dt: &()) -> Cow<'_, str> {
-        "NodeMetrics".into()
-    }
-    fn group(_dt: &()) -> Cow<'_, str> {
-        "metrics.k8s.io".into()
-    }
-    fn version(_dt: &()) -> Cow<'_, str> {
-        "v1beta1".into()
-    }
-    fn plural(_dt: &()) -> Cow<'_, str> {
-        "nodes".into()
-    }
-    fn meta(&self) -> &ObjectMeta {
-        &self.metadata
-    }
-    fn meta_mut(&mut self) -> &mut ObjectMeta {
-        &mut self.metadata
-    }
-}
-
-// -- Pod metrics API types --
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct PodMetrics {
     pub(super) metadata: ObjectMeta,
     pub(super) containers: Vec<ContainerMetrics>,
@@ -58,38 +44,23 @@ pub(super) struct PodMetrics {
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub(super) struct ContainerMetrics {
-    pub(super) usage: ContainerMetricsUsage,
+    pub(super) usage: UsageSample,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub(super) struct ContainerMetricsUsage {
-    pub(super) cpu: Quantity,
-    pub(super) memory: Quantity,
-}
-
-impl Resource for PodMetrics {
-    type DynamicType = ();
-    type Scope = NamespaceResourceScope;
-
-    fn kind(_dt: &()) -> Cow<'_, str> {
-        "PodMetrics".into()
-    }
-    fn group(_dt: &()) -> Cow<'_, str> {
-        "metrics.k8s.io".into()
-    }
-    fn version(_dt: &()) -> Cow<'_, str> {
-        "v1beta1".into()
-    }
-    fn plural(_dt: &()) -> Cow<'_, str> {
-        "pods".into()
-    }
-    fn meta(&self) -> &ObjectMeta {
-        &self.metadata
-    }
-    fn meta_mut(&mut self) -> &mut ObjectMeta {
-        &mut self.metadata
-    }
-}
+lean_resource!(
+    NodeMetrics,
+    ClusterResourceScope,
+    "metrics.k8s.io" / "v1beta1",
+    "NodeMetrics",
+    "nodes"
+);
+lean_resource!(
+    PodMetrics,
+    NamespaceResourceScope,
+    "metrics.k8s.io" / "v1beta1",
+    "PodMetrics",
+    "pods"
+);
 
 #[cfg(test)]
 #[expect(

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
-use std::time::Instant;
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -100,12 +100,14 @@ pub(crate) struct NetRate {
     pub(crate) tx_bytes_per_sec: u64,
 }
 
-/// Cumulative byte counters at one instant.
+/// Cumulative byte counters at one moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NetSample {
     pub(crate) rx_bytes: u64,
     pub(crate) tx_bytes: u64,
-    pub(crate) at: Instant,
+    /// When the counters were read, on the clock of whoever read them: only
+    /// the time between two samples of one source means anything.
+    pub(crate) at: Duration,
 }
 
 impl NetSample {
@@ -113,7 +115,7 @@ impl NetSample {
     /// (reboot, interface reset) reads as zero rather than wrapping.
     #[must_use]
     pub(crate) fn rate_since(&self, prev: &NetSample) -> Option<NetRate> {
-        let elapsed = self.at.checked_duration_since(prev.at)?.as_secs_f64();
+        let elapsed = self.at.checked_sub(prev.at)?.as_secs_f64();
         if elapsed <= 0.0 {
             return None;
         }
@@ -214,7 +216,8 @@ pub(crate) struct ClusterCapacity {
     /// What the cluster's pods reserve, as a share of allocatable. `None`
     /// when pods cannot be listed across all namespaces.
     pub(crate) requested: Option<Requested>,
-
+    /// Summed over the nodes that report it; zero when none does.
+    pub(crate) allocatable: Resources,
     /// Sorted by name.
     pub(crate) nodes: Vec<NodeMetrics>,
 }
@@ -280,9 +283,21 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
-    pub(crate) fn add(&mut self, other: Resources) {
-        self.cpu_millicores += other.cpu_millicores;
-        self.memory_bytes = self.memory_bytes.saturating_add(other.memory_bytes);
+    #[must_use]
+    pub(crate) fn plus(self, other: Resources) -> Resources {
+        Resources {
+            cpu_millicores: self.cpu_millicores + other.cpu_millicores,
+            memory_bytes: self.memory_bytes.saturating_add(other.memory_bytes),
+        }
+    }
+
+    /// The larger of both, per resource.
+    #[must_use]
+    pub(crate) fn max(self, other: Resources) -> Resources {
+        Resources {
+            cpu_millicores: self.cpu_millicores.max(other.cpu_millicores),
+            memory_bytes: self.memory_bytes.max(other.memory_bytes),
+        }
     }
 
     /// CPU and memory percentages of `self` against `whole`; disk is left
@@ -1043,6 +1058,7 @@ pub(crate) mod tests {
                         net: None,
                         disk: Capacity::default(),
                         requested: None,
+                        allocatable: Resources::default(),
                         nodes: Vec::new(),
                     }),
                     namespaces: vec![NamespaceMetrics {
@@ -1343,16 +1359,15 @@ pub(crate) mod tests {
 
     #[test]
     fn net_rate_from_two_samples() {
-        let start = Instant::now();
         let prev = NetSample {
             rx_bytes: 1_000,
             tx_bytes: 5_000,
-            at: start,
+            at: Duration::ZERO,
         };
         let now = NetSample {
             rx_bytes: 3_000,
             tx_bytes: 4_000,
-            at: start + Duration::from_secs(2),
+            at: Duration::from_secs(2),
         };
 
         assert_eq!(

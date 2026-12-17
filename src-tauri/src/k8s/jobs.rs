@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
 use kube::Client;
-use kube::api::{Api, ListParams, ObjectMeta};
+use kube::api::{Api, ObjectMeta};
+use tokio::sync::Semaphore;
+
+use super::list::{ListError, cached, list_within};
 
 /// The `Job` kind, as it appears in a pod's controller reference.
 pub(super) const JOB: &str = "Job";
@@ -26,52 +29,30 @@ const JOB_LIST_BUDGET: Duration = Duration::from_secs(5);
 /// Keyed by Job name, within the target's namespace.
 pub(super) type JobOwners = HashMap<String, Option<String>>;
 
-/// The outcome of listing the namespace's Jobs.
-#[derive(Debug, PartialEq)]
-pub(super) enum JobList {
-    /// Every Job in `wanted`, with its cron job. A wanted Job the list did
-    /// not have (deleted meanwhile) maps to `None`, so it is not listed
-    /// again for as long as its pods linger.
-    Owners(JobOwners),
-    /// Reading Jobs is not allowed; asking again will not help.
-    Forbidden,
-    /// A transient failure or timeout, already logged; retry next poll.
-    Failed,
-}
-
-/// List the Jobs in `namespace` within [`JOB_LIST_BUDGET`] and map each to
-/// its cron job.
+/// List the Jobs in `namespace` and map each to its cron job. A Job in
+/// `wanted` that the list does not have (deleted meanwhile) maps to `None`,
+/// so it is not listed again for as long as its pods linger.
 pub(super) async fn list_job_owners(
     client: &Client,
     namespace: &str,
-    wanted: &HashSet<&str>,
-) -> JobList {
+    wanted: &HashSet<String>,
+    limit: &Semaphore,
+) -> Result<JobOwners, ListError> {
     let api: Api<Job> = Api::namespaced(client.clone(), namespace);
-    let params = ListParams::default().match_any();
-    let list = api.list_metadata(&params);
-    let Ok(listed) = tokio::time::timeout(JOB_LIST_BUDGET, list).await else {
-        tracing::warn!("listing jobs in {namespace} ran out of time; retrying next poll");
-        return JobList::Failed;
-    };
-    match listed {
-        Ok(list) => JobList::Owners(owners_of(list.items.iter().map(|j| &j.metadata), wanted)),
-        Err(kube::Error::Api(status)) if status.is_forbidden() => JobList::Forbidden,
-        Err(e) => {
-            tracing::warn!(
-                "cannot list jobs in {namespace}, retrying next poll: {}",
-                crate::error::error_chain(&e)
-            );
-            JobList::Failed
-        }
-    }
+    let params = cached();
+    let jobs = list_within(JOB_LIST_BUDGET, limit, api.list_metadata(&params)).await?;
+    Ok(owners_of(jobs.iter().map(|j| &j.metadata), wanted))
 }
 
-fn owners_of<'a>(jobs: impl Iterator<Item = &'a ObjectMeta>, wanted: &HashSet<&str>) -> JobOwners {
+fn owners_of<'a>(
+    jobs: impl Iterator<Item = &'a ObjectMeta>,
+    wanted: &HashSet<String>,
+) -> JobOwners {
     let mut owners: JobOwners = jobs
         .filter_map(|job| Some((job.name.clone()?, cron_job_of(job))))
         .collect();
     for name in wanted {
-        owners.entry((*name).to_string()).or_insert(None);
+        owners.entry(name.clone()).or_insert(None);
     }
     owners
 }
@@ -123,7 +104,10 @@ mod tests {
             job("manual", "Workflow", true),
         ];
 
-        let owners = owners_of(listed.iter(), &HashSet::from(["backup-1", "deleted"]));
+        let owners = owners_of(
+            listed.iter(),
+            &HashSet::from(["backup-1".to_string(), "deleted".to_string()]),
+        );
 
         assert_eq!(
             owners,

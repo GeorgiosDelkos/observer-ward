@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
-use kube::api::{Api, ListParams};
+use kube::api::Api;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::config::PrometheusService;
 
+use super::list::{ListError, cached, list_names, list_within};
 use super::prometheus;
 use super::resources::{ServiceItem, ServicePortItem};
 
@@ -33,49 +34,13 @@ const MAX_PROM_PROBES: usize = 3;
 /// forbidden.
 const MAX_SERVICE_NAMESPACES: usize = 12;
 
-/// Outcome of listing cluster namespaces for auto-discovery.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum NamespaceDiscovery {
-    Listed(Vec<String>),
-    /// Credentials cannot list cluster-scoped `Namespace` objects.
-    Forbidden,
-    /// Transient error or timeout (already logged).
-    Failed,
-}
-
-/// List all namespaces visible to `client`, sorted alphabetically, from the
-/// API server watch cache (`resourceVersion=0`).
+/// All namespaces visible to `client`, sorted.
 pub(super) async fn discover_namespaces(
     client: &Client,
-    limit: &Arc<Semaphore>,
-) -> NamespaceDiscovery {
-    let _permit = limit.acquire().await.ok();
+    limit: &Semaphore,
+) -> Result<Vec<String>, ListError> {
     let api: Api<Namespace> = Api::all(client.clone());
-    let params = ListParams::default().match_any();
-    let list = api.list_metadata(&params);
-    let Ok(listed) = tokio::time::timeout(DISCOVER_NS_BUDGET, list).await else {
-        tracing::warn!("listing namespaces for auto-discovery timed out");
-        return NamespaceDiscovery::Failed;
-    };
-    match listed {
-        Ok(list) => {
-            let mut names: Vec<String> = list
-                .items
-                .into_iter()
-                .filter_map(|ns| ns.metadata.name)
-                .collect();
-            names.sort();
-            NamespaceDiscovery::Listed(names)
-        }
-        Err(kube::Error::Api(status)) if status.is_forbidden() => NamespaceDiscovery::Forbidden,
-        Err(e) => {
-            tracing::warn!(
-                "cannot list namespaces for auto-discovery: {}",
-                crate::error::error_chain(&e)
-            );
-            NamespaceDiscovery::Failed
-        }
-    }
+    list_names(DISCOVER_NS_BUDGET, limit, &api).await
 }
 
 /// Combine discovered, configured, and kubeconfig-default namespaces while
@@ -182,27 +147,19 @@ async fn list_candidate_services(
     namespaces: &[String],
     limit: &Arc<Semaphore>,
 ) -> Vec<ServiceItem> {
-    let params = ListParams::default().match_any();
-    {
-        let _permit = limit.acquire().await.ok();
-        let all: Api<ServiceItem> = Api::all(client.clone());
-        match tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, all.list(&params)).await {
-            Ok(Ok(list)) => return list.items,
-            Ok(Err(kube::Error::Api(status))) if status.is_forbidden() => {
-                // Only fall back to per-namespace service listing on 403; on a
-                // timeout or 5xx, fanning out 12 more requests makes load worse.
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(
-                    "skipping Prometheus service discovery after list failure: {}",
-                    crate::error::error_chain(&e)
-                );
-                return Vec::new();
-            }
-            Err(_) => {
-                tracing::debug!("skipping Prometheus service discovery after list timeout");
-                return Vec::new();
-            }
+    let params = cached();
+    let all: Api<ServiceItem> = Api::all(client.clone());
+    match list_within(DISCOVER_PROM_LIST_BUDGET, limit, all.list(&params)).await {
+        Ok(services) => return services,
+        // Only a refusal falls back to listing per namespace: after a timeout
+        // or 5xx, a dozen more requests would make the load worse.
+        Err(ListError::Forbidden) => {}
+        Err(e) => {
+            tracing::debug!(
+                "skipping Prometheus service discovery: {}",
+                crate::error::error_chain(&e)
+            );
+            return Vec::new();
         }
     }
 
@@ -221,12 +178,8 @@ async fn list_candidate_services(
         let params = params.clone();
         let limit = Arc::clone(limit);
         tasks.spawn(async move {
-            let _permit = limit.acquire_owned().await.ok();
-            tokio::time::timeout(DISCOVER_PROM_LIST_BUDGET, api.list(&params))
+            list_within(DISCOVER_PROM_LIST_BUDGET, &limit, api.list(&params))
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|list| list.items)
                 .unwrap_or_default()
         });
     }

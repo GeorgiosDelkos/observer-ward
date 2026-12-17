@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "observer-ward"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "apple-native-keyring-store",
  "dirs 7.0.0",

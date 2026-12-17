@@ -2,28 +2,24 @@
 //! Deployments, `StatefulSets`, `DaemonSets`, `CronJobs`, Services, PVCs, and
 //! metadata-only `ConfigMap` counts.
 //!
-//! Every list runs from the API server watch cache (`resourceVersion=0`)
-//! within a tight budget using lean deserialization types that skip heavy
-//! fields like `PodTemplateSpec`. When watching multiple namespaces, cluster-wide
-//! `Api::all` lists are tried first and grouped by namespace; any kind that
-//! returns `403 Forbidden` at cluster scope is remembered for the client and
-//! falls back to per-namespace listing, where per-namespace `403`s are also
-//! remembered.
+//! Every list uses lean deserialization types that skip heavy fields like
+//! `PodTemplateSpec`. When watching several namespaces, each kind is listed
+//! across the cluster first and grouped by namespace; a kind that is refused
+//! there is remembered for the client and listed per namespace instead,
+//! where refusals are also remembered.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::api::{Api, ListParams, ObjectList, ObjectMeta};
-use kube::core::NamespaceResourceScope;
-use kube::core::PartialObjectMeta;
+use kube::api::{Api, ObjectMeta};
+use kube::core::{NamespaceResourceScope, PartialObjectMeta};
 use kube::{Client, Resource};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use super::list::{ListError, cached, lean_resource, list_within, namespace_of};
 use crate::metrics::{
     NamespaceResources, PvcPhase, PvcSummary, ServiceSummary, WorkloadKind, WorkloadSummary,
 };
@@ -182,398 +178,344 @@ struct PvcStatusItem {
     capacity: Option<BTreeMap<String, Quantity>>,
 }
 
-macro_rules! impl_namespaced_resource {
-    ($ty:ty, $kind:literal, $group:literal, $version:literal, $plural:literal) => {
-        impl Resource for $ty {
-            type DynamicType = ();
-            type Scope = NamespaceResourceScope;
-
-            fn kind(_dt: &()) -> Cow<'_, str> {
-                $kind.into()
-            }
-            fn group(_dt: &()) -> Cow<'_, str> {
-                $group.into()
-            }
-            fn version(_dt: &()) -> Cow<'_, str> {
-                $version.into()
-            }
-            fn plural(_dt: &()) -> Cow<'_, str> {
-                $plural.into()
-            }
-            fn meta(&self) -> &ObjectMeta {
-                &self.metadata
-            }
-            fn meta_mut(&mut self) -> &mut ObjectMeta {
-                &mut self.metadata
-            }
-        }
-    };
-}
-
-impl_namespaced_resource!(DeploymentItem, "Deployment", "apps", "v1", "deployments");
-impl_namespaced_resource!(StatefulSetItem, "StatefulSet", "apps", "v1", "statefulsets");
-impl_namespaced_resource!(DaemonSetItem, "DaemonSet", "apps", "v1", "daemonsets");
-impl_namespaced_resource!(CronJobItem, "CronJob", "batch", "v1", "cronjobs");
-impl_namespaced_resource!(ServiceItem, "Service", "", "v1", "services");
-impl_namespaced_resource!(
+lean_resource!(
+    DeploymentItem,
+    NamespaceResourceScope,
+    "apps" / "v1",
+    "Deployment",
+    "deployments"
+);
+lean_resource!(
+    StatefulSetItem,
+    NamespaceResourceScope,
+    "apps" / "v1",
+    "StatefulSet",
+    "statefulsets"
+);
+lean_resource!(
+    DaemonSetItem,
+    NamespaceResourceScope,
+    "apps" / "v1",
+    "DaemonSet",
+    "daemonsets"
+);
+lean_resource!(
+    CronJobItem,
+    NamespaceResourceScope,
+    "batch" / "v1",
+    "CronJob",
+    "cronjobs"
+);
+lean_resource!(
+    ServiceItem,
+    NamespaceResourceScope,
+    "" / "v1",
+    "Service",
+    "services"
+);
+lean_resource!(
     PvcItem,
+    NamespaceResourceScope,
+    "" / "v1",
     "PersistentVolumeClaim",
-    "",
-    "v1",
     "persistentvolumeclaims"
 );
 
-/// Resource kinds already refused (`403 Forbidden`) for one namespace or at
-/// cluster scope under the current client.
+/// A set of the resource kinds read here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "one refusal flag per independent Kubernetes API resource kind"
-)]
-pub(super) struct ResourceRefusals {
-    pub(super) deployments: bool,
-    pub(super) statefulsets: bool,
-    pub(super) daemonsets: bool,
-    pub(super) cronjobs: bool,
-    pub(super) services: bool,
-    pub(super) pvcs: bool,
-    pub(super) configmaps: bool,
-}
+pub(super) struct Kinds(u8);
 
-impl ResourceRefusals {
-    /// True only when every single auxiliary resource kind returned `403`.
-    pub(super) const fn all_forbidden(self) -> bool {
-        self.deployments
-            && self.statefulsets
-            && self.daemonsets
-            && self.cronjobs
-            && self.services
-            && self.pvcs
-            && self.configmaps
+impl Kinds {
+    const DEPLOYMENTS: Self = Self(1 << 0);
+    const STATEFULSETS: Self = Self(1 << 1);
+    const DAEMONSETS: Self = Self(1 << 2);
+    const CRONJOBS: Self = Self(1 << 3);
+    const SERVICES: Self = Self(1 << 4);
+    const PVCS: Self = Self(1 << 5);
+    const CONFIGMAPS: Self = Self(1 << 6);
+    pub(super) const ALL: Self = Self((1 << 7) - 1);
+
+    const fn of(workload: WorkloadKind) -> Self {
+        match workload {
+            WorkloadKind::Deployment => Self::DEPLOYMENTS,
+            WorkloadKind::StatefulSet => Self::STATEFULSETS,
+            WorkloadKind::DaemonSet => Self::DAEMONSETS,
+            WorkloadKind::CronJob => Self::CRONJOBS,
+        }
     }
 
-    /// The kinds set in either.
-    const fn or(self, other: Self) -> Self {
-        Self {
-            deployments: self.deployments || other.deployments,
-            statefulsets: self.statefulsets || other.statefulsets,
-            daemonsets: self.daemonsets || other.daemonsets,
-            cronjobs: self.cronjobs || other.cronjobs,
-            services: self.services || other.services,
-            pvcs: self.pvcs || other.pvcs,
-            configmaps: self.configmaps || other.configmaps,
+    const fn has(self, kind: Self) -> bool {
+        self.0 & kind.0 != 0
+    }
+
+    #[must_use]
+    const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+/// What one round of lists found, in one namespace or across the cluster.
+#[derive(Default)]
+pub(super) struct Found {
+    by_namespace: HashMap<String, NamespaceResources>,
+    /// Kinds the credentials may not list, the ones skipped for that reason
+    /// included.
+    pub(super) refused: Kinds,
+    /// Kinds whose list failed some other way, so nothing is known of them.
+    failed: Kinds,
+    /// Every Service listed, also those in unwatched namespaces, so finding
+    /// Prometheus does not list them again.
+    pub(super) services: Option<Vec<ServiceItem>>,
+}
+
+impl Found {
+    /// Add one kind's list. Items outside `watched` are left out.
+    fn add<K: Resource>(
+        &mut self,
+        kind: Kinds,
+        listed: Option<Result<Vec<K>, ListError>>,
+        scope: Scope<'_>,
+        add: impl Fn(&mut NamespaceResources, &K),
+    ) -> Option<Vec<K>> {
+        match listed? {
+            Ok(items) => {
+                for item in &items {
+                    let namespace = scope.namespace.unwrap_or_else(|| namespace_of(item.meta()));
+                    if scope.watched.contains(namespace) {
+                        add(
+                            self.by_namespace.entry(namespace.to_string()).or_default(),
+                            item,
+                        );
+                    }
+                }
+                Some(items)
+            }
+            Err(ListError::Forbidden) => {
+                self.refused = self.refused.with(kind);
+                None
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "skipping a resource list in {}: {}",
+                    scope.namespace.unwrap_or("all namespaces"),
+                    crate::error::error_chain(&e)
+                );
+                self.failed = self.failed.with(kind);
+                None
+            }
         }
     }
 }
 
-/// Output of cluster-wide (`Api::all`) auxiliary resource collection.
-#[derive(Default)]
-pub(super) struct ClusterResources {
-    /// Resources collected at cluster scope, grouped by watched namespace.
-    pub(super) by_namespace: HashMap<String, NamespaceResources>,
-    /// Updated cluster-scope `403 Forbidden` flags.
-    pub(super) cluster_refused: ResourceRefusals,
-    /// Kinds that succeeded at cluster scope and do not need per-namespace
-    /// fallback queries.
-    pub(super) covered: ResourceRefusals,
-    /// Raw cluster-wide services when `Api::<ServiceItem>::all` succeeded,
-    /// available for Prometheus auto-discovery without re-listing services.
-    pub(super) services: Option<Vec<ServiceItem>>,
+/// Where to list: in `namespace`, or across the cluster when `None`.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    namespace: Option<&'a str>,
+    watched: &'a HashSet<&'a str>,
 }
 
-enum ResourceOutcome<T> {
-    Ok(T),
-    Forbidden,
-    /// Not attempted because it was already skipped/refused.
-    Skipped,
-    /// Attempted and hit a timeout or non-403 error; do not fan out
-    /// per-namespace retries on the same poll.
-    Failed,
-}
-
-/// List one kind in `namespace`, or across the cluster when `None`.
+/// List one kind, `unless` told not to.
 async fn list_kind<K>(
     client: &Client,
-    namespace: Option<&str>,
-    skip: bool,
-    limit: &Arc<Semaphore>,
-) -> ResourceOutcome<Vec<K>>
+    scope: Scope<'_>,
+    unless: bool,
+    limit: &Semaphore,
+) -> Option<Result<Vec<K>, ListError>>
 where
     K: Resource<DynamicType = (), Scope = NamespaceResourceScope>
         + Clone
         + serde::de::DeserializeOwned
         + std::fmt::Debug,
 {
-    let api: Api<K> = api_in(client, namespace);
-    let params = ListParams::default().match_any();
-    list_outcome(&K::kind(&()), namespace, skip, limit, api.list(&params)).await
+    if unless {
+        return None;
+    }
+    let api: Api<K> = api_in(client, scope);
+    Some(list_within(RESOURCES_BUDGET, limit, api.list(&cached())).await)
 }
 
 /// [`list_kind`] for `ConfigMap`s, metadata only: their data payloads are
 /// never transferred.
 async fn list_configmaps(
     client: &Client,
-    namespace: Option<&str>,
-    skip: bool,
-    limit: &Arc<Semaphore>,
-) -> ResourceOutcome<Vec<PartialObjectMeta<ConfigMap>>> {
-    let api: Api<ConfigMap> = api_in(client, namespace);
-    let params = ListParams::default().match_any();
-    let list = api.list_metadata(&params);
-    list_outcome("ConfigMap", namespace, skip, limit, list).await
+    scope: Scope<'_>,
+    unless: bool,
+    limit: &Semaphore,
+) -> Option<Result<Vec<PartialObjectMeta<ConfigMap>>, ListError>> {
+    if unless {
+        return None;
+    }
+    let api: Api<ConfigMap> = api_in(client, scope);
+    Some(list_within(RESOURCES_BUDGET, limit, api.list_metadata(&cached())).await)
 }
 
-fn api_in<K>(client: &Client, namespace: Option<&str>) -> Api<K>
+fn api_in<K>(client: &Client, scope: Scope<'_>) -> Api<K>
 where
     K: Resource<DynamicType = (), Scope = NamespaceResourceScope>,
 {
-    match namespace {
+    match scope.namespace {
         Some(namespace) => Api::namespaced(client.clone(), namespace),
         None => Api::all(client.clone()),
     }
 }
 
-/// Run `list` within [`RESOURCES_BUDGET`] unless `skip`.
-async fn list_outcome<T: Clone>(
-    kind: &str,
-    namespace: Option<&str>,
-    skip: bool,
-    limit: &Arc<Semaphore>,
-    list: impl Future<Output = kube::Result<ObjectList<T>>>,
-) -> ResourceOutcome<Vec<T>> {
-    if skip {
-        return ResourceOutcome::Skipped;
-    }
-    let _permit = limit.acquire().await.ok();
-    let Ok(listed) = tokio::time::timeout(RESOURCES_BUDGET, list).await else {
-        return ResourceOutcome::Failed;
-    };
-    match listed {
-        Ok(list) => ResourceOutcome::Ok(list.items),
-        Err(kube::Error::Api(status)) if status.is_forbidden() => ResourceOutcome::Forbidden,
-        Err(e) => {
-            tracing::debug!(
-                "skipping {kind} list in {}: {}",
-                namespace.unwrap_or("all namespaces"),
-                crate::error::error_chain(&e)
-            );
-            ResourceOutcome::Failed
-        }
-    }
+/// List every kind not in `skip` concurrently.
+async fn fetch(client: &Client, scope: Scope<'_>, skip: Kinds, limit: &Semaphore) -> Found {
+    let (deployments, statefulsets, daemonsets, cronjobs, services, pvcs, configmaps) = tokio::join!(
+        list_kind::<DeploymentItem>(client, scope, skip.has(Kinds::DEPLOYMENTS), limit),
+        list_kind::<StatefulSetItem>(client, scope, skip.has(Kinds::STATEFULSETS), limit),
+        list_kind::<DaemonSetItem>(client, scope, skip.has(Kinds::DAEMONSETS), limit),
+        list_kind::<CronJobItem>(client, scope, skip.has(Kinds::CRONJOBS), limit),
+        list_kind::<ServiceItem>(client, scope, skip.has(Kinds::SERVICES), limit),
+        list_kind::<PvcItem>(client, scope, skip.has(Kinds::PVCS), limit),
+        list_configmaps(client, scope, skip.has(Kinds::CONFIGMAPS), limit),
+    );
+
+    let mut found = Found::default();
+    found.add(Kinds::DEPLOYMENTS, deployments, scope, |to, item| {
+        to.workloads.extend(summarize_deployment(item));
+    });
+    found.add(Kinds::STATEFULSETS, statefulsets, scope, |to, item| {
+        to.workloads.extend(summarize_statefulset(item));
+    });
+    found.add(Kinds::DAEMONSETS, daemonsets, scope, |to, item| {
+        to.workloads.extend(summarize_daemonset(item));
+    });
+    found.add(Kinds::CRONJOBS, cronjobs, scope, |to, item| {
+        to.workloads.extend(summarize_cronjob(item));
+    });
+    found.services = found.add(Kinds::SERVICES, services, scope, |to, item| {
+        to.services.extend(summarize_service(item));
+    });
+    found.add(Kinds::PVCS, pvcs, scope, |to, item| {
+        to.pvcs.extend(summarize_pvc(item));
+    });
+    found.add(Kinds::CONFIGMAPS, configmaps, scope, |to, _| {
+        to.configmaps = Some(to.configmaps.unwrap_or(0).saturating_add(1));
+    });
+    found
 }
 
-/// Group one cluster-wide list outcome into `by_namespace` for watched
-/// namespaces, updating `covered` or `refused`.
-fn fold_cluster_items<T>(
-    outcome: ResourceOutcome<Vec<T>>,
-    watched: &HashSet<&str>,
-    by_namespace: &mut HashMap<String, NamespaceResources>,
-    covered: &mut bool,
-    refused: &mut bool,
-    namespace_of: impl Fn(&T) -> Option<&str>,
-    push: impl Fn(&mut NamespaceResources, &T),
-) -> Option<Vec<T>> {
-    match outcome {
-        ResourceOutcome::Ok(items) => {
-            *covered = true;
-            for item in &items {
-                if let Some(ns) = namespace_of(item)
-                    && watched.contains(ns)
-                {
-                    push(by_namespace.entry(ns.to_string()).or_default(), item);
-                }
-            }
-            Some(items)
-        }
-        ResourceOutcome::Forbidden => {
-            *refused = true;
-            None
-        }
-        ResourceOutcome::Failed => {
-            // Suppress per-namespace fan-out for this poll after a cluster-wide
-            // timeout or 5xx; next poll will retry cluster-wide.
-            *covered = true;
-            None
-        }
-        ResourceOutcome::Skipped => None,
-    }
-}
-
-/// Fetch every permitted auxiliary resource kind cluster-wide (`Api::all`) in
-/// one request per kind, grouping summaries into `watched` namespaces. Kinds
-/// refused with `403` are recorded in `cluster_refused` so callers fall back
-/// to per-namespace listing for only those kinds.
+/// List every kind across the cluster in one request each, keeping what is in
+/// the `watched` namespaces. Kinds already `refused` are not asked for again.
 pub(super) async fn fetch_cluster_resources(
     client: &Client,
     watched: &HashSet<&str>,
-    mut cluster_refused: ResourceRefusals,
-    limit: &Arc<Semaphore>,
-) -> ClusterResources {
-    if watched.is_empty() || cluster_refused.all_forbidden() {
-        return ClusterResources {
-            cluster_refused,
-            ..ClusterResources::default()
+    refused: Kinds,
+    limit: &Semaphore,
+) -> Found {
+    let scope = Scope {
+        namespace: None,
+        watched,
+    };
+    let mut found = Box::pin(fetch(client, scope, refused, limit)).await;
+    found.refused = found.refused.with(refused);
+    found
+}
+
+/// One namespace's resources, and which kinds are missing from them.
+#[derive(Debug, Clone, Default)]
+pub(super) struct NamespaceFound {
+    resources: NamespaceResources,
+    /// Kinds listed across the cluster, whether or not that succeeded: after
+    /// a timeout or 5xx there, asking per namespace would only add load.
+    covered: Kinds,
+    failed: Kinds,
+    pub(super) refused: Kinds,
+}
+
+impl NamespaceFound {
+    /// `namespace`'s part of a cluster-wide round, if there was one. `refused`
+    /// are the kinds already refused in the namespace itself.
+    pub(super) fn from_cluster(
+        cluster: Option<&mut Found>,
+        namespace: &str,
+        refused: Kinds,
+    ) -> Self {
+        let Some(cluster) = cluster else {
+            return Self {
+                refused,
+                ..Self::default()
+            };
         };
+        Self {
+            resources: cluster.by_namespace.remove(namespace).unwrap_or_default(),
+            covered: Kinds::ALL.without(cluster.refused),
+            failed: cluster.failed,
+            refused,
+        }
     }
 
-    let (deployments, statefulsets, daemonsets, cronjobs, services, pvcs, configmaps) = tokio::join!(
-        list_kind::<DeploymentItem>(client, None, cluster_refused.deployments, limit),
-        list_kind::<StatefulSetItem>(client, None, cluster_refused.statefulsets, limit),
-        list_kind::<DaemonSetItem>(client, None, cluster_refused.daemonsets, limit),
-        list_kind::<CronJobItem>(client, None, cluster_refused.cronjobs, limit),
-        list_kind::<ServiceItem>(client, None, cluster_refused.services, limit),
-        list_kind::<PvcItem>(client, None, cluster_refused.pvcs, limit),
-        list_configmaps(client, None, cluster_refused.configmaps, limit),
-    );
+    /// True only when every kind is refused, in the namespace and across the
+    /// cluster.
+    pub(super) fn all_refused(&self) -> bool {
+        self.refused == Kinds::ALL
+    }
 
-    let mut by_namespace: HashMap<String, NamespaceResources> =
-        HashMap::with_capacity(watched.len());
-    let mut covered = ResourceRefusals::default();
+    /// Whether a kind is missing that may be there next time.
+    pub(super) fn is_partial(&self) -> bool {
+        self.failed != Kinds::default()
+    }
 
-    fold_cluster_items(
-        deployments,
-        watched,
-        &mut by_namespace,
-        &mut covered.deployments,
-        &mut cluster_refused.deployments,
-        |d| d.metadata.namespace.as_deref(),
-        |res, d| res.workloads.extend(summarize_deployment(d)),
-    );
-    fold_cluster_items(
-        statefulsets,
-        watched,
-        &mut by_namespace,
-        &mut covered.statefulsets,
-        &mut cluster_refused.statefulsets,
-        |s| s.metadata.namespace.as_deref(),
-        |res, s| res.workloads.extend(summarize_statefulset(s)),
-    );
-    fold_cluster_items(
-        daemonsets,
-        watched,
-        &mut by_namespace,
-        &mut covered.daemonsets,
-        &mut cluster_refused.daemonsets,
-        |d| d.metadata.namespace.as_deref(),
-        |res, d| res.workloads.extend(summarize_daemonset(d)),
-    );
-    fold_cluster_items(
-        cronjobs,
-        watched,
-        &mut by_namespace,
-        &mut covered.cronjobs,
-        &mut cluster_refused.cronjobs,
-        |c| c.metadata.namespace.as_deref(),
-        |res, c| res.workloads.extend(summarize_cronjob(c)),
-    );
-    let raw_services = fold_cluster_items(
-        services,
-        watched,
-        &mut by_namespace,
-        &mut covered.services,
-        &mut cluster_refused.services,
-        |s| s.metadata.namespace.as_deref(),
-        |res, s| res.services.extend(summarize_service(s)),
-    );
-    fold_cluster_items(
-        pvcs,
-        watched,
-        &mut by_namespace,
-        &mut covered.pvcs,
-        &mut cluster_refused.pvcs,
-        |p| p.metadata.namespace.as_deref(),
-        |res, p| res.pvcs.extend(summarize_pvc(p)),
-    );
-    fold_cluster_items(
-        configmaps,
-        watched,
-        &mut by_namespace,
-        &mut covered.configmaps,
-        &mut cluster_refused.configmaps,
-        |c| c.metadata.namespace.as_deref(),
-        |res, _| res.configmaps = Some(res.configmaps.unwrap_or(0).saturating_add(1)),
-    );
-
-    ClusterResources {
-        by_namespace,
-        cluster_refused,
-        covered,
-        services: raw_services,
+    /// The resources, `None` without any. A kind whose list failed keeps the
+    /// items it had in `last`: they are not gone, only unknown for now.
+    pub(super) fn or_last(self, last: Option<&NamespaceResources>) -> Option<NamespaceResources> {
+        let Self {
+            mut resources,
+            failed,
+            ..
+        } = self;
+        if let Some(last) = last {
+            let workloads = last.workloads.iter();
+            resources
+                .workloads
+                .extend(workloads.filter(|w| failed.has(Kinds::of(w.kind))).cloned());
+            if failed.has(Kinds::SERVICES) {
+                resources.services.clone_from(&last.services);
+            }
+            if failed.has(Kinds::PVCS) {
+                resources.pvcs.clone_from(&last.pvcs);
+            }
+            if failed.has(Kinds::CONFIGMAPS) {
+                resources.configmaps = last.configmaps;
+            }
+        }
+        resources
+            .workloads
+            .sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        resources.services.sort_by(|a, b| a.name.cmp(&b.name));
+        resources.pvcs.sort_by(|a, b| a.name.cmp(&b.name));
+        (!resources.is_empty()).then_some(resources)
     }
 }
 
-/// Fetch every permitted auxiliary resource kind in `namespace` that was not
-/// already `covered` by a cluster-wide fetch, merging into `base` and updating
-/// `refused` with any newly forbidden kinds.
+/// List the kinds `base` does not have yet in `namespace`, adding them to it.
 pub(super) async fn fetch_namespace_resources(
     client: &Client,
     namespace: &str,
-    mut refused: ResourceRefusals,
-    covered: ResourceRefusals,
-    base: Option<NamespaceResources>,
-    limit: &Arc<Semaphore>,
-) -> (Option<NamespaceResources>, ResourceRefusals) {
-    let mut out = base.unwrap_or_default();
-
-    let skip = refused.or(covered);
-    let ns = Some(namespace);
-    let (deployments, statefulsets, daemonsets, cronjobs, services, pvcs, configmaps) = tokio::join!(
-        list_kind::<DeploymentItem>(client, ns, skip.deployments, limit),
-        list_kind::<StatefulSetItem>(client, ns, skip.statefulsets, limit),
-        list_kind::<DaemonSetItem>(client, ns, skip.daemonsets, limit),
-        list_kind::<CronJobItem>(client, ns, skip.cronjobs, limit),
-        list_kind::<ServiceItem>(client, ns, skip.services, limit),
-        list_kind::<PvcItem>(client, ns, skip.pvcs, limit),
-        list_configmaps(client, ns, skip.configmaps, limit),
-    );
-
-    if let Some(items) = listed(deployments, &mut refused.deployments) {
-        out.workloads
-            .extend(items.iter().filter_map(summarize_deployment));
+    mut base: NamespaceFound,
+    limit: &Semaphore,
+) -> NamespaceFound {
+    let scope = Scope {
+        namespace: Some(namespace),
+        watched: &HashSet::from([namespace]),
+    };
+    let skip = base.refused.with(base.covered);
+    let mut found = Box::pin(fetch(client, scope, skip, limit)).await;
+    if let Some(here) = found.by_namespace.remove(namespace) {
+        base.resources.workloads.extend(here.workloads);
+        base.resources.services.extend(here.services);
+        base.resources.pvcs.extend(here.pvcs);
+        base.resources.configmaps = here.configmaps.or(base.resources.configmaps);
     }
-    if let Some(items) = listed(statefulsets, &mut refused.statefulsets) {
-        out.workloads
-            .extend(items.iter().filter_map(summarize_statefulset));
-    }
-    if let Some(items) = listed(daemonsets, &mut refused.daemonsets) {
-        out.workloads
-            .extend(items.iter().filter_map(summarize_daemonset));
-    }
-    if let Some(items) = listed(cronjobs, &mut refused.cronjobs) {
-        out.workloads
-            .extend(items.iter().filter_map(summarize_cronjob));
-    }
-    if let Some(items) = listed(services, &mut refused.services) {
-        out.services
-            .extend(items.iter().filter_map(summarize_service));
-    }
-    if let Some(items) = listed(pvcs, &mut refused.pvcs) {
-        out.pvcs.extend(items.iter().filter_map(summarize_pvc));
-    }
-    if let Some(items) = listed(configmaps, &mut refused.configmaps) {
-        let count = u32::try_from(items.len()).unwrap_or(u32::MAX);
-        out.configmaps = (count > 0).then_some(count);
-    }
-
-    out.workloads
-        .sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
-    out.services.sort_by(|a, b| a.name.cmp(&b.name));
-    out.pvcs.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let resources = (!out.is_empty()).then_some(out);
-    (resources, refused)
-}
-
-/// The items `outcome` listed, if any, noting a refusal in `refused`.
-fn listed<T>(outcome: ResourceOutcome<Vec<T>>, refused: &mut bool) -> Option<Vec<T>> {
-    match outcome {
-        ResourceOutcome::Ok(items) => Some(items),
-        ResourceOutcome::Forbidden => {
-            *refused = true;
-            None
-        }
-        ResourceOutcome::Skipped | ResourceOutcome::Failed => None,
-    }
+    base.refused = base.refused.with(found.refused);
+    base.failed = base.failed.with(found.failed);
+    base
 }
 
 fn non_neg_u32(v: Option<i32>) -> u32 {
@@ -878,5 +820,47 @@ mod tests {
             summarize_pvc(&pvc).expect("pvc").capacity.as_deref(),
             Some("50Gi")
         );
+    }
+
+    fn workload(kind: WorkloadKind, name: &str, ready: u32) -> WorkloadSummary {
+        WorkloadSummary {
+            kind,
+            name: name.to_string(),
+            ready,
+            desired: 1,
+            suspended: false,
+        }
+    }
+
+    #[test]
+    fn a_kind_that_failed_keeps_its_last_items_and_others_are_replaced() {
+        let last = NamespaceResources {
+            workloads: vec![
+                workload(WorkloadKind::Deployment, "api", 0),
+                workload(WorkloadKind::StatefulSet, "db", 1),
+            ],
+            configmaps: Some(3),
+            ..NamespaceResources::default()
+        };
+        let found = NamespaceFound {
+            resources: NamespaceResources {
+                workloads: vec![workload(WorkloadKind::Deployment, "api", 1)],
+                ..NamespaceResources::default()
+            },
+            failed: Kinds::STATEFULSETS,
+            ..NamespaceFound::default()
+        };
+
+        let resources = found.or_last(Some(&last)).expect("workloads");
+
+        assert_eq!(
+            resources.workloads,
+            [
+                workload(WorkloadKind::Deployment, "api", 1),
+                workload(WorkloadKind::StatefulSet, "db", 1),
+            ]
+        );
+        assert_eq!(resources.configmaps, None, "listed, and there are none");
+        assert_eq!(NamespaceFound::default().or_last(Some(&last)), None);
     }
 }

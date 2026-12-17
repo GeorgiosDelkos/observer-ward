@@ -60,11 +60,12 @@ const DISK_USED: &str = r#"max by (node) (node_filesystem_size_bytes{mountpoint=
 /// member NICs' traffic, so a node whose bonds carry traffic counts only
 /// those (`or` keeps the left side per node; `> 0` lets an idle leftover
 /// bond fall through to the NICs). Other nodes count their `en*`/`eth*`
-/// NICs. VLAN sub-interfaces (`bond0.100`) are excluded: their traffic is
+/// NICs, without the `eni*` the AWS CNI names the host end of a pod's veth.
+/// VLAN sub-interfaces (`bond0.100`) are excluded: their traffic is
 /// already on the parent. A NIC outside the bond on a bonded node is not
 /// counted.
-const NODE_RX: &str = r#"(sum by (node) (max by (node, device) (rate(node_network_receive_bytes_total{device=~"bond[0-9]+"}[5m]))) > 0) or sum by (node) (max by (node, device) (rate(node_network_receive_bytes_total{device=~"(en|eth)[^.]+"}[5m])))"#;
-const NODE_TX: &str = r#"(sum by (node) (max by (node, device) (rate(node_network_transmit_bytes_total{device=~"bond[0-9]+"}[5m]))) > 0) or sum by (node) (max by (node, device) (rate(node_network_transmit_bytes_total{device=~"(en|eth)[^.]+"}[5m])))"#;
+const NODE_RX: &str = r#"(sum by (node) (max by (node, device) (rate(node_network_receive_bytes_total{device=~"bond[0-9]+"}[5m]))) > 0) or sum by (node) (max by (node, device) (rate(node_network_receive_bytes_total{device=~"(en|eth)[^.]+",device!~"eni.+"}[5m])))"#;
+const NODE_TX: &str = r#"(sum by (node) (max by (node, device) (rate(node_network_transmit_bytes_total{device=~"bond[0-9]+"}[5m]))) > 0) or sum by (node) (max by (node, device) (rate(node_network_transmit_bytes_total{device=~"(en|eth)[^.]+",device!~"eni.+"}[5m])))"#;
 
 /// Per-namespace queries; `{namespaces}` is replaced by [`namespace_regex`]
 /// inside a raw (backtick) query string, where a backslash is a regex
@@ -443,6 +444,18 @@ mod tests {
                     "{promql} matched no node series"
                 );
             }
+        }
+    }
+
+    /// On EKS the host end of every pod's veth is an `eni…`: counting it
+    /// would add each pod's traffic to the node's a second time.
+    #[test]
+    fn node_traffic_leaves_out_the_aws_cni_interfaces() {
+        for promql in [NODE_RX, NODE_TX] {
+            assert!(
+                promql.contains(r#"{device=~"(en|eth)[^.]+",device!~"eni.+"}"#),
+                "{promql}"
+            );
         }
     }
 

@@ -1,5 +1,7 @@
 //! Kubernetes backend error types.
 
+use super::list::ListError;
+
 /// Failure categories for the Kubernetes backend. Each variant preserves
 /// its underlying cause in the source chain (axiom `rust_quality_57`);
 /// the poller flattens the chain only when logging.
@@ -73,27 +75,23 @@ pub(crate) enum K8sError {
     #[error("timed out fetching stats for node {node}")]
     NodeStatsTimeout { node: String },
     #[error("failed to list namespaces")]
-    ListNamespaces(#[source] Box<kube::Error>),
+    ListNamespaces(#[source] ListError),
     #[error("failed to list nodes")]
-    ListNodes(#[source] Box<kube::Error>),
-    #[error("timed out listing nodes")]
-    ListNodesTimeout,
+    ListNodes(#[source] ListError),
     #[error("failed to list events in namespace {namespace}")]
     ListEvents {
         namespace: String,
         #[source]
-        source: Box<kube::Error>,
+        source: ListError,
     },
     #[error("failed to list node metrics (is metrics-server installed?)")]
-    ListNodeMetrics(#[source] Box<kube::Error>),
+    ListNodeMetrics(#[source] ListError),
     #[error("failed to list pods in namespace {namespace}")]
     ListPods {
         namespace: String,
         #[source]
-        source: Box<kube::Error>,
+        source: ListError,
     },
-    #[error("timed out listing pods in namespace {namespace}")]
-    ListPodsTimeout { namespace: String },
     #[error("failed to build stats request for node {node}")]
     BuildStatsRequest {
         node: String,

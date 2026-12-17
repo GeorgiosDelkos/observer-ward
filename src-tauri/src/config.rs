@@ -170,6 +170,10 @@ impl AppConfig {
         self.servers.iter().find(|s| s.name().as_str() == name)
     }
 
+    pub(crate) fn server_mut(&mut self, name: &str) -> Option<&mut ServerConfig> {
+        self.servers.iter_mut().find(|s| s.name().as_str() == name)
+    }
+
     /// Add `server`. A Kubernetes entry for a kubeconfig context that is
     /// already configured adds its namespaces to that cluster instead, and
     /// its own name is not used: one cluster is one connection and one card.

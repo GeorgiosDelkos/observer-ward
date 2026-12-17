@@ -1,108 +1,26 @@
-//! CPU and memory reserved by pod requests across the whole cluster, plus
-//! single-shot cluster-wide pod fetching so watched namespaces reuse the
-//! same response instead of listing pods a second time.
+//! CPU and memory reserved by pod requests across the whole cluster.
 //!
 //! The scheduler places a pod only where its requests fit in what is left
 //! of a node's allocatable capacity, so this, not usage, says whether the
 //! cluster has room. It needs every pod in every namespace, which a
 //! namespace-scoped account may not be allowed to list: then the figure is
-//! simply absent and each watched namespace lists its own pods instead.
+//! simply absent.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::BTreeMap;
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::Client;
-use kube::api::{Api, ListParams};
-use tokio::sync::Semaphore;
 
-use super::CpuMem;
 use super::error::QuantityParseError;
-use super::pods::{ContainerItem, PodItem};
+use super::pods::{ContainerItem, PodItem, containers_peak};
 use super::quantity::{parse_cpu_quantity, parse_memory_quantity};
+use crate::metrics::Resources;
 
-/// Time allowed for the cluster-wide pod list. The figure is optional, so
-/// a slow list must not push the whole cluster poll past its timeout.
-const REQUESTS_BUDGET: Duration = Duration::from_secs(8);
-
-/// Every non-succeeded pod in the cluster. Includes Failed and unscheduled
-/// Pending pods so watched namespaces can reuse this exact listing without
-/// issuing per-namespace pod queries; [`is_holding_pod`] filters down to
-/// scheduled non-failed pods when summing cluster requests.
-const ACTIVE_PODS: &str = "status.phase!=Succeeded";
-
-/// The outcome of summing requests across the cluster.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum RequestList {
-    Requested(CpuMem),
-    /// Listing pods in all namespaces is not allowed; asking again will not
-    /// help until the credentials change.
-    Forbidden,
-    /// A transient failure or timeout, already logged; retry next poll.
-    Failed,
-}
-
-/// Outcome of a single cluster-wide pod list used for both cluster requests
-/// and watched namespace pod cards.
-pub(super) enum ClusterPods {
-    Listed {
-        requested: CpuMem,
-        by_namespace: HashMap<String, Vec<PodItem>>,
-    },
-    /// Listing pods in all namespaces returned `403 Forbidden`.
-    Forbidden,
-    /// Transient failure or timeout (already logged); caller falls back to
-    /// per-namespace pod listings.
-    Failed,
-}
-
-/// Fetch all non-succeeded pods once from the watch cache (`resourceVersion=0`),
-/// summing cluster-wide requests for scheduled non-failed pods and retaining
-/// pods belonging to `watched` namespaces.
-pub(super) async fn fetch_cluster_pods(
-    client: &Client,
-    watched: &HashSet<&str>,
-    limit: &Arc<Semaphore>,
-) -> ClusterPods {
-    let _permit = limit.acquire().await.ok();
-    let api: Api<PodItem> = Api::all(client.clone());
-    let params = ListParams::default().fields(ACTIVE_PODS).match_any();
-    let Ok(listed) = tokio::time::timeout(REQUESTS_BUDGET, api.list(&params)).await else {
-        tracing::warn!("listing cluster pods ran out of time; retrying next poll");
-        return ClusterPods::Failed;
-    };
-    match listed {
-        Ok(list) => {
-            let mut requested = CpuMem::default();
-            let mut by_namespace: HashMap<String, Vec<PodItem>> =
-                HashMap::with_capacity(watched.len());
-            for pod in list.items {
-                if is_holding_pod(&pod) {
-                    let req = pod_requests(&pod);
-                    requested.cpu += req.cpu;
-                    requested.mem = requested.mem.saturating_add(req.mem);
-                }
-                if let Some(ns) = pod.metadata.namespace.as_deref()
-                    && watched.contains(ns)
-                {
-                    by_namespace.entry(ns.to_string()).or_default().push(pod);
-                }
-            }
-            ClusterPods::Listed {
-                requested,
-                by_namespace,
-            }
-        }
-        Err(kube::Error::Api(status)) if status.is_forbidden() => ClusterPods::Forbidden,
-        Err(e) => {
-            tracing::warn!(
-                "cannot list cluster pods, retrying next poll: {}",
-                crate::error::error_chain(&e)
-            );
-            ClusterPods::Failed
-        }
-    }
+/// What the pods in `pods` that hold node resources reserve together.
+pub(super) fn total_requests(pods: &[PodItem]) -> Resources {
+    pods.iter()
+        .filter(|pod| is_holding_pod(pod))
+        .map(pod_requests)
+        .fold(Resources::default(), Resources::plus)
 }
 
 /// Whether `pod` holds node resources: placed on a node and not finished.
@@ -121,77 +39,59 @@ fn is_holding_pod(pod: &PodItem) -> bool {
     !matches!(phase, Some("Succeeded" | "Failed"))
 }
 
-/// What the scheduler reserves for `pod`, per resource, plus the pod
-/// overhead. This follows Kubernetes' `PodRequests`
-/// (`k8s.io/component-helpers/resource`):
-///
-/// - App containers and native sidecars (init containers that restart
-///   always) run together, so their requests add up.
-/// - Init containers run one at a time, in order, each alongside the
-///   sidecars started before it. The pod needs room for the largest of
-///   those steps.
-///
-/// The reservation is the larger of the two. A pod-level request
-/// (`spec.resources`, beta in Kubernetes 1.34) replaces the containers'
-/// for its resource.
-fn pod_requests(pod: &PodItem) -> CpuMem {
+/// What the scheduler reserves for `pod`: its containers' requests (see
+/// [`containers_peak`]), replaced per resource by a pod-level request
+/// (`spec.resources`, beta in Kubernetes 1.34), plus the pod overhead.
+fn pod_requests(pod: &PodItem) -> Resources {
     let Some(spec) = &pod.spec else {
-        return CpuMem::default();
+        return Resources::default();
     };
-
-    let mut running: CpuMem = spec.containers.iter().map(container_requests).sum();
-    let mut sidecars = CpuMem::default();
-    let mut init_peak = CpuMem::default();
-    for init in spec.init_containers.iter().flatten() {
-        let requests = container_requests(init);
-        let step = if init.restart_policy.as_deref() == Some("Always") {
-            running = [running, requests].into_iter().sum();
-            sidecars = [sidecars, requests].into_iter().sum();
-            sidecars
-        } else {
-            [sidecars, requests].into_iter().sum()
-        };
-        init_peak = init_peak.max(step);
-    }
-
-    let containers = running.max(init_peak);
-
+    let containers = containers_peak(
+        spec,
+        Resources::default(),
+        container_requests,
+        Resources::plus,
+        Resources::max,
+    );
     let pod_level = spec.resources.as_ref().and_then(|r| r.requests.as_ref());
-    let reserved = CpuMem {
-        cpu: quantity(pod_level, "cpu", parse_cpu_quantity).unwrap_or(containers.cpu),
-        mem: quantity(pod_level, "memory", parse_memory_quantity).unwrap_or(containers.mem),
+    let reserved = Resources {
+        cpu_millicores: cpu_millicores(pod_level).unwrap_or(containers.cpu_millicores),
+        memory_bytes: memory_bytes(pod_level).unwrap_or(containers.memory_bytes),
     };
-    [reserved, quantities(spec.overhead.as_ref())]
-        .into_iter()
-        .sum()
+    reserved.plus(resources_in(spec.overhead.as_ref()))
 }
 
-fn container_requests(container: &ContainerItem) -> CpuMem {
-    quantities(
-        container
-            .resources
-            .as_ref()
-            .and_then(|r| r.requests.as_ref()),
-    )
+fn container_requests(container: &ContainerItem) -> Resources {
+    let resources = container.resources.as_ref();
+    resources_in(resources.and_then(|r| r.requests.as_ref()))
 }
+
+type ResourceMap = BTreeMap<String, Quantity>;
 
 /// The `cpu` and `memory` entries of a resource map. A missing or
 /// malformed one counts as zero, as the scheduler counts a missing one.
-fn quantities(map: Option<&BTreeMap<String, Quantity>>) -> CpuMem {
-    CpuMem {
-        cpu: quantity(map, "cpu", parse_cpu_quantity).unwrap_or(0.0),
-        mem: quantity(map, "memory", parse_memory_quantity).unwrap_or(0),
+fn resources_in(map: Option<&ResourceMap>) -> Resources {
+    Resources {
+        cpu_millicores: cpu_millicores(map).unwrap_or(0.0),
+        memory_bytes: memory_bytes(map).unwrap_or(0),
     }
+}
+
+fn cpu_millicores(map: Option<&ResourceMap>) -> Option<f64> {
+    quantity(map, "cpu", parse_cpu_quantity).map(|cores| cores * 1000.0)
+}
+
+fn memory_bytes(map: Option<&ResourceMap>) -> Option<u64> {
+    quantity(map, "memory", parse_memory_quantity)
 }
 
 /// The `resource` entry of a resource map, unless missing or malformed.
 fn quantity<T>(
-    map: Option<&BTreeMap<String, Quantity>>,
+    map: Option<&ResourceMap>,
     resource: &str,
     parse: fn(&Quantity) -> Result<T, QuantityParseError>,
 ) -> Option<T> {
-    map.and_then(|m| m.get(resource))
-        .and_then(|q| parse(q).ok())
+    parse(map?.get(resource)?).ok()
 }
 
 #[cfg(test)]
@@ -230,8 +130,15 @@ mod tests {
             vec![container("1", "512Mi"), container("100m", "256Mi")],
         ));
 
-        assert!((requests.cpu - 1.0).abs() < 1e-9, "init needs a whole core");
-        assert_eq!(requests.mem, 2 * 1024 * 1024 * 1024, "containers need 2Gi");
+        assert!(
+            (requests.cpu_millicores - 1000.0).abs() < 1e-9,
+            "init needs a whole core"
+        );
+        assert_eq!(
+            requests.memory_bytes,
+            2 * 1024 * 1024 * 1024,
+            "containers need 2Gi"
+        );
     }
 
     fn sidecar(cpu: &str, mem: &str) -> ContainerItem {
@@ -248,8 +155,8 @@ mod tests {
             vec![sidecar("100m", "256Mi"), container("100m", "128Mi")],
         ));
 
-        assert!((requests.cpu - 0.35).abs() < 1e-9);
-        assert_eq!(requests.mem, (1024 + 256) * 1024 * 1024);
+        assert!((requests.cpu_millicores - 350.0).abs() < 1e-9);
+        assert_eq!(requests.memory_bytes, (1024 + 256) * 1024 * 1024);
     }
 
     #[test]
@@ -265,8 +172,8 @@ mod tests {
             ],
         ));
 
-        assert!((requests.cpu - 1.5).abs() < 1e-9);
-        assert_eq!(requests.mem, 3 * 64 * 1024 * 1024);
+        assert!((requests.cpu_millicores - 1500.0).abs() < 1e-9);
+        assert_eq!(requests.memory_bytes, 3 * 64 * 1024 * 1024);
     }
 
     #[test]
@@ -288,8 +195,11 @@ mod tests {
 
         let requests = pod_requests(&pod);
 
-        assert!((requests.cpu - 2.1).abs() < 1e-9, "overhead still adds");
-        assert_eq!(requests.mem, 1024 * 1024 * 1024);
+        assert!(
+            (requests.cpu_millicores - 2100.0).abs() < 1e-9,
+            "overhead still adds"
+        );
+        assert_eq!(requests.memory_bytes, 1024 * 1024 * 1024);
     }
 
     #[test]
@@ -304,9 +214,9 @@ mod tests {
 
         let requests = pod_requests(&with_overhead);
 
-        assert!((requests.cpu - 0.1).abs() < 1e-9);
-        assert_eq!(requests.mem, 0);
-        assert_eq!(pod_requests(&PodItem::default()), CpuMem::default());
+        assert!((requests.cpu_millicores - 100.0).abs() < 1e-9);
+        assert_eq!(requests.memory_bytes, 0);
+        assert_eq!(pod_requests(&PodItem::default()), Resources::default());
     }
 
     #[test]

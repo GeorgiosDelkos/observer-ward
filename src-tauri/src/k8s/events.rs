@@ -1,19 +1,18 @@
 //! Latest event per pod, shown on each pod card.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, Time};
 use k8s_openapi::jiff::Timestamp;
+use kube::Client;
 use kube::api::{Api, ListParams, ObjectMeta};
-use kube::core::NamespaceResourceScope;
-use kube::{Client, Resource};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::error::K8sError;
+use super::list::{ListError, lean_resource};
 
 /// Lean deserialization view of `core/v1 Event`: skips `source`,
 /// `reportingComponent`, and extra `involvedObject` fields that are never read.
@@ -55,29 +54,13 @@ struct EventSeries {
     last_observed_time: Option<MicroTime>,
 }
 
-impl Resource for PodEvent {
-    type DynamicType = ();
-    type Scope = NamespaceResourceScope;
-
-    fn kind(_dt: &()) -> Cow<'_, str> {
-        "Event".into()
-    }
-    fn group(_dt: &()) -> Cow<'_, str> {
-        "".into()
-    }
-    fn version(_dt: &()) -> Cow<'_, str> {
-        "v1".into()
-    }
-    fn plural(_dt: &()) -> Cow<'_, str> {
-        "events".into()
-    }
-    fn meta(&self) -> &ObjectMeta {
-        &self.metadata
-    }
-    fn meta_mut(&mut self) -> &mut ObjectMeta {
-        &mut self.metadata
-    }
-}
+lean_resource!(
+    PodEvent,
+    NamespaceResourceScope,
+    "" / "v1",
+    "Event",
+    "events"
+);
 
 /// Page size for the event list.
 const EVENT_PAGE_SIZE: u32 = 500;
@@ -126,7 +109,7 @@ pub(super) async fn fetch_pod_events(
                 .await
                 .map_err(|source| K8sError::ListEvents {
                     namespace: namespace.to_string(),
-                    source: Box::new(source),
+                    source: source.into(),
                 })?;
             Ok(EventPage {
                 items: page.items,
@@ -141,8 +124,9 @@ pub(super) async fn fetch_pod_events(
 
 /// Read pages through `fetch` until there is no continue token, folding
 /// each into the newest-per-pod map as it arrives. Stops early, keeping
-/// what it has, at [`MAX_EVENT_PAGES`], at `deadline`, or if a subsequent
-/// page fails (e.g. `410 Gone` on an expired continue token).
+/// what it has, at [`MAX_EVENT_PAGES`], or when a later page fails (e.g.
+/// `410 Gone` on an expired continue token) or is not there by `deadline`.
+/// Without a first page nothing is known, which is an error.
 async fn collect_pages<F, Fut>(
     mut fetch: F,
     deadline: Instant,
@@ -156,10 +140,14 @@ where
     let mut token = None;
 
     for page_index in 0..MAX_EVENT_PAGES {
-        let Ok(page) = tokio::time::timeout_at(deadline, fetch(token)).await else {
-            tracing::warn!("listing pod events in {namespace} ran out of time; showing partial");
-            return Ok(latest);
-        };
+        let page = tokio::time::timeout_at(deadline, fetch(token))
+            .await
+            .unwrap_or_else(|_| {
+                Err(K8sError::ListEvents {
+                    namespace: namespace.to_string(),
+                    source: ListError::Timeout,
+                })
+            });
         let page = match page {
             Ok(page) => page,
             Err(e) if page_index > 0 => {
@@ -416,6 +404,22 @@ mod tests {
         assert_eq!(latest.into_map()["web"], "Warning: Seen");
     }
 
+    /// An empty answer would wipe the events shown until now.
+    #[tokio::test]
+    async fn running_out_of_time_on_the_first_page_is_an_error() {
+        let deadline = Instant::now() + Duration::from_millis(10);
+
+        let listed = collect_pages(|_| std::future::pending(), deadline, "ns").await;
+
+        assert!(matches!(
+            listed,
+            Err(K8sError::ListEvents {
+                source: ListError::Timeout,
+                ..
+            })
+        ));
+    }
+
     #[tokio::test]
     async fn a_failed_later_page_keeps_earlier_pages() {
         let mut calls = 0;
@@ -431,7 +435,7 @@ mod tests {
                 } else {
                     Err(K8sError::ListEvents {
                         namespace: "ns".to_string(),
-                        source: Box::new(kube::Error::LinesCodecMaxLineLengthExceeded),
+                        source: kube::Error::LinesCodecMaxLineLengthExceeded.into(),
                     })
                 }
             }

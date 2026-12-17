@@ -1,13 +1,10 @@
 //! Per-pod metric assembly from Metrics API samples and pod specs.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
-use kube::Resource;
 use kube::api::ObjectMeta;
-use kube::core::NamespaceResourceScope;
 use serde::{Deserialize, Serialize};
 
 use crate::config::WorkloadRef;
@@ -18,6 +15,7 @@ use crate::metrics::{
 
 use super::error::K8sError;
 use super::jobs::{CRON_JOB, JOB, JobOwners};
+use super::list::lean_resource;
 use super::metrics_api::PodMetrics as PodMetricsSample;
 use super::quantity::{parse_cpu_quantity, parse_memory_quantity};
 
@@ -130,29 +128,7 @@ pub(super) struct ContainerReasonItem {
     pub(super) reason: Option<String>,
 }
 
-impl Resource for PodItem {
-    type DynamicType = ();
-    type Scope = NamespaceResourceScope;
-
-    fn kind(_dt: &()) -> Cow<'_, str> {
-        "Pod".into()
-    }
-    fn group(_dt: &()) -> Cow<'_, str> {
-        "".into()
-    }
-    fn version(_dt: &()) -> Cow<'_, str> {
-        "v1".into()
-    }
-    fn plural(_dt: &()) -> Cow<'_, str> {
-        "pods".into()
-    }
-    fn meta(&self) -> &ObjectMeta {
-        &self.metadata
-    }
-    fn meta_mut(&mut self) -> &mut ObjectMeta {
-        &mut self.metadata
-    }
-}
+lean_resource!(PodItem, NamespaceResourceScope, "" / "v1", "Pod", "pods");
 
 /// Cluster-wide inputs shared by every pod card of one poll.
 pub(super) struct PodContext<'a> {
@@ -280,10 +256,7 @@ fn sample_usage(
 ) -> Result<Option<PodUsage>, K8sError> {
     let mut used = Resources::default();
     for container in &sample.containers {
-        used.add(Resources {
-            cpu_millicores: parse_cpu_quantity(&container.usage.cpu)? * 1000.0,
-            memory_bytes: parse_memory_quantity(&container.usage.memory)?,
-        });
+        used = used.plus(container.usage.resources()?);
     }
 
     let Some(ceiling) = pod_ceiling(spec, ctx.nodes, ctx.cluster_allocatable) else {
@@ -498,6 +471,39 @@ pub(super) fn pod_start_time(pod: &PodItem) -> Option<String> {
     k8s_openapi::jiff::fmt::strtime::format("%Y-%m-%dT%H:%M:%SZ", start.0).ok()
 }
 
+/// What a pod's latest event would explain: how it is failing, if it is, and
+/// how often it restarted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Trouble {
+    failing: Option<PodStatus>,
+    restarts: u32,
+}
+
+/// The [`Trouble`] of each pod, by name.
+pub(super) fn troubles(pods: &[PodItem]) -> HashMap<String, Trouble> {
+    let trouble = |pod: &PodItem| Trouble {
+        failing: derive_pod_status(pod).filter(|status| status.is_failing()),
+        restarts: pod_restart_count(pod),
+    };
+    pods.iter()
+        .filter_map(|pod| Some((pod.metadata.name.clone()?, trouble(pod))))
+        .collect()
+}
+
+/// Whether a pod started failing, fails differently, or restarted since
+/// `before`.
+pub(super) fn has_new_trouble(
+    before: &HashMap<String, Trouble>,
+    now: &HashMap<String, Trouble>,
+) -> bool {
+    now.iter().any(|(name, now)| {
+        let before = before.get(name);
+        let failed_before = before.and_then(|b| b.failing);
+        (now.failing.is_some() && now.failing != failed_before)
+            || before.is_some_and(|b| now.restarts > b.restarts)
+    })
+}
+
 /// The pod's status for display. Container-level reasons such as
 /// `CrashLoopBackOff` override the phase since they are more specific.
 pub(super) fn derive_pod_status(pod: &PodItem) -> Option<PodStatus> {
@@ -572,50 +578,58 @@ fn zip_with<T>(a: Option<T>, b: Option<T>, f: impl FnOnce(T, T) -> T) -> Option<
     a.zip(b).map(|(a, b)| f(a, b))
 }
 
-/// A pod's limits, computed as Kubernetes' `PodLimits`
-/// (`k8s.io/component-helpers/resource`) does, which is what the kubelet
-/// caps the pod's cgroup at:
+/// What the containers of a pod take together at most, where `of` gives each
+/// one's share. This follows Kubernetes' `PodRequests` and `PodLimits`
+/// (`k8s.io/component-helpers/resource`):
 ///
 /// - App containers and native sidecars (init containers that restart
-///   always) run together, so their limits add up.
+///   always) run together, so their shares add up.
 /// - Init containers run one at a time, in order, each alongside the
-///   sidecars started before it; the Metrics API reports a running init
-///   container's usage with the pod's. The pod may use the largest step.
+///   sidecars started before it, so the largest of those steps counts.
 ///
-/// The ceiling is the larger of the two. A resource is `None` unless
-/// *every* container is limited: an unlimited one may use the whole node.
-/// Unlike `PodLimits`, the pod overhead is not added: metrics-server
-/// reports container usage only, which the overhead never holds.
-/// A pod-level limit (`spec.resources`, beta in Kubernetes 1.34) replaces
-/// the containers' for its resource, as Kubernetes applies it.
+/// The result is the larger of the two.
+pub(super) fn containers_peak<T: Copy>(
+    spec: &PodSpecItem,
+    zero: T,
+    of: impl Fn(&ContainerItem) -> T,
+    plus: impl Fn(T, T) -> T,
+    max: impl Fn(T, T) -> T,
+) -> T {
+    let mut running = spec.containers.iter().map(&of).fold(zero, &plus);
+    let mut sidecars = zero;
+    let mut init_peak = zero;
+    for init in spec.init_containers.iter().flatten() {
+        let share = of(init);
+        let step = plus(sidecars, share);
+        if init.restart_policy.as_deref() == Some("Always") {
+            running = plus(running, share);
+            sidecars = step;
+        }
+        init_peak = max(init_peak, step);
+    }
+    max(running, init_peak)
+}
+
+/// A pod's limits as Kubernetes computes them, which is what the kubelet caps
+/// the pod's cgroup at; see [`containers_peak`]. The Metrics API reports a
+/// running init container's usage with the pod's, so those count here too.
+///
+/// A resource is `None` unless *every* container is limited: an unlimited one
+/// may use the whole node. Unlike `PodLimits`, the pod overhead is not added:
+/// metrics-server reports container usage only, which the overhead never
+/// holds. A pod-level limit (`spec.resources`, beta in Kubernetes 1.34)
+/// replaces the containers' for its resource, as Kubernetes applies it.
 fn pod_limits(pod: &PodItem) -> Limits {
-    let Some(spec) = &pod.spec else {
+    let Some(spec) = pod.spec.as_ref().filter(|s| !s.containers.is_empty()) else {
         return Limits::default();
     };
-    if spec.containers.is_empty() {
-        return Limits::default();
-    }
-
-    let mut running = spec
-        .containers
-        .iter()
-        .map(|c| limits_of(c.resources.as_ref()))
-        .fold(Limits::ZERO, Limits::add);
-    let mut sidecars = Limits::ZERO;
-    let mut init_peak = Limits::ZERO;
-    for init in spec.init_containers.iter().flatten() {
-        let limits = limits_of(init.resources.as_ref());
-        let step = if init.restart_policy.as_deref() == Some("Always") {
-            running = running.add(limits);
-            sidecars = sidecars.add(limits);
-            sidecars
-        } else {
-            sidecars.add(limits)
-        };
-        init_peak = init_peak.max(step);
-    }
-    let containers = running.max(init_peak);
-
+    let containers = containers_peak(
+        spec,
+        Limits::ZERO,
+        |container| limits_of(container.resources.as_ref()),
+        Limits::add,
+        Limits::max,
+    );
     let pod_level = limits_of(spec.resources.as_ref());
     Limits {
         cpu_millicores: pod_level.cpu_millicores.or(containers.cpu_millicores),
@@ -665,7 +679,7 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
     use kube::api::ObjectMeta;
 
-    use crate::k8s::metrics_api::{ContainerMetrics, ContainerMetricsUsage};
+    use crate::k8s::metrics_api::{ContainerMetrics, UsageSample};
     use crate::k8s::nodes::node_totals;
 
     fn q(s: &str) -> Quantity {
@@ -804,10 +818,7 @@ mod tests {
                 ..ObjectMeta::default()
             },
             containers: vec![ContainerMetrics {
-                usage: ContainerMetricsUsage {
-                    cpu: q(cpu),
-                    memory: q(memory),
-                },
+                usage: UsageSample::new(cpu, memory),
             }],
         }
     }

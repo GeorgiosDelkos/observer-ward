@@ -1,8 +1,8 @@
 //! macOS tray icon, popover show/hide, blur-grace, and staying alive
 //! while that popover is hidden.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
@@ -13,7 +13,7 @@ use tauri::{
     App, AppHandle, Emitter, Manager, PhysicalPosition, Position, Rect, Size, WebviewWindow,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt as _, Shortcut};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 /// Skip hide-on-blur for this long after a tray click shows the window.
 /// macOS focuses out immediately after that show.
@@ -341,9 +341,6 @@ pub(crate) struct TrayState {
     icon: Mutex<TrayIcon>,
     icons: TrayIcons,
     epoch: Instant,
-    /// Set when a tray click resets the icon, so the poller re-applies
-    /// the current level even if it has not changed.
-    icon_reset: AtomicBool,
     /// When a tray click last showed the window. The blur handler skips
     /// hide events within a short grace period after it.
     last_tray_show_ms: AtomicU64,
@@ -358,10 +355,8 @@ pub(crate) struct TrayState {
     /// Last tray-icon rectangle clicked, so `resize_window` can re-anchor a
     /// visible popover if its height changes (e.g. on a bottom menu bar).
     last_icon: Mutex<Option<TrayIconRect>>,
-    /// Shared visibility flag and poller wake handle so global shortcuts can
-    /// toggle the popover with the exact same semantics as a tray click.
-    is_visible: Arc<AtomicBool>,
-    wake: Arc<Notify>,
+    /// Whether the popover is open; the poller follows it to pick its pace.
+    visible: watch::Sender<bool>,
 }
 
 impl TrayState {
@@ -386,11 +381,6 @@ impl TrayState {
         if let Err(e) = tray.set_tooltip(Some(tooltip(kind))) {
             tracing::warn!("failed to set tray tooltip: {e}");
         }
-    }
-
-    /// True once after each tray click reset the icon.
-    pub(crate) fn take_icon_reset(&self) -> bool {
-        self.icon_reset.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -460,8 +450,7 @@ pub(crate) fn disable_automatic_termination() {
 
 pub(crate) fn setup_tray_and_window(
     app: &App,
-    is_visible: &Arc<AtomicBool>,
-    wake: &Arc<Notify>,
+    visible: watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let icons = TrayIcons::decode()?;
 
@@ -469,8 +458,6 @@ pub(crate) fn setup_tray_and_window(
     // swallows mouse events while a menu is attached, so every click
     // only opens that menu and the popover never appears. Quit lives
     // in the popover footer instead. See tauri-apps/tray-icon#355.
-    let tray_visible = Arc::clone(is_visible);
-    let tray_wake = Arc::clone(wake);
     let tray = TrayIconBuilder::new()
         .icon_templated(icons.default.clone())
         .tooltip(tooltip(TrayIconKind::Default))
@@ -482,12 +469,7 @@ pub(crate) fn setup_tray_and_window(
                 ..
             } = event
             {
-                handle_tray_left_click(
-                    tray.app_handle(),
-                    &tray_visible,
-                    &tray_wake,
-                    tray_icon_rect(&rect),
-                );
+                handle_tray_left_click(tray.app_handle(), tray_icon_rect(&rect));
             }
         })
         .build(app)?;
@@ -496,23 +478,19 @@ pub(crate) fn setup_tray_and_window(
         icon: Mutex::new(tray),
         icons,
         epoch: Instant::now(),
-        icon_reset: AtomicBool::new(false),
         last_tray_show_ms: AtomicU64::new(NEVER),
         last_blur_hide_ms: AtomicU64::new(NEVER),
         native_dialogs_open: AtomicUsize::new(0),
         last_icon: Mutex::new(None),
-        is_visible: Arc::clone(is_visible),
-        wake: Arc::clone(wake),
+        visible,
     });
 
     let blur_handle = app.handle().clone();
-    let blur_visible = Arc::clone(is_visible);
-    let blur_wake = Arc::clone(wake);
     if let Some(window) = app.get_webview_window("main") {
         let w = window.clone();
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::Focused(false) = event {
-                handle_window_blur(&blur_handle, &w, &blur_visible, &blur_wake);
+                handle_window_blur(&blur_handle, &w);
             }
         });
     }
@@ -531,7 +509,7 @@ pub(crate) fn toggle_popover(app: &AppHandle) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        hide_tray_window(&window, &state.is_visible, &state.wake);
+        hide_tray_window(&state, &window);
         return;
     }
     let last_icon = *state
@@ -542,14 +520,7 @@ pub(crate) fn toggle_popover(app: &AppHandle) {
         Some(icon) => (Some(icon), true),
         None => (fallback_top_right_anchor(&window), false),
     };
-    show_tray_window(
-        &state,
-        &window,
-        &state.is_visible,
-        &state.wake,
-        anchor,
-        remember,
-    );
+    show_tray_window(&state, &window, anchor, remember);
 }
 
 #[expect(
@@ -654,12 +625,7 @@ pub(crate) fn apply_global_shortcut(
     Ok(())
 }
 
-fn handle_tray_left_click(
-    app: &AppHandle,
-    visible: &AtomicBool,
-    wake: &Notify,
-    icon: Option<TrayIconRect>,
-) {
+fn handle_tray_left_click(app: &AppHandle, icon: Option<TrayIconRect>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -670,35 +636,30 @@ fn handle_tray_left_click(
     let last_blur = state.last_blur_hide_ms.load(Ordering::Relaxed);
 
     match tray_left_click_action(window_visible, state.now_ms(), last_blur) {
-        TrayLeftClickAction::Hide => hide_tray_window(&window, visible, wake),
+        TrayLeftClickAction::Hide => hide_tray_window(&state, &window),
         TrayLeftClickAction::AlreadyClosed => {}
-        TrayLeftClickAction::Show => show_tray_window(&state, &window, visible, wake, icon, true),
+        TrayLeftClickAction::Show => show_tray_window(&state, &window, icon, true),
     }
 }
 
-fn hide_tray_window(window: &WebviewWindow, visible: &AtomicBool, wake: &Notify) {
+fn hide_tray_window(state: &TrayState, window: &WebviewWindow) {
     if let Err(e) = window.hide() {
         tracing::warn!("failed to hide window: {e}");
     }
     if let Err(e) = window.emit("popover-visibility", false) {
         tracing::warn!("failed to emit popover-visibility(false): {e}");
     }
-    visible.store(false, Ordering::Release);
-    wake.notify_one();
+    state.visible.send_replace(false);
 }
 
-/// Show the popover. Opening it acknowledges the current state, so the
-/// icon drops back to the default until the poller sees a new level.
+/// Show the popover. The icon keeps showing the current state: no poll may
+/// follow for minutes to draw it again.
 fn show_tray_window(
     state: &TrayState,
     window: &WebviewWindow,
-    visible: &AtomicBool,
-    wake: &Notify,
     icon: Option<TrayIconRect>,
     remember_anchor: bool,
 ) {
-    state.show_kind(TrayIconKind::Default);
-    state.icon_reset.store(true, Ordering::Release);
     state
         .last_tray_show_ms
         .store(state.now_ms(), Ordering::Relaxed);
@@ -727,29 +688,24 @@ fn show_tray_window(
     if let Err(e) = window.set_focus() {
         tracing::warn!("failed to focus window: {e}");
     }
-    visible.store(true, Ordering::Release);
-    wake.notify_one();
+    state.visible.send_replace(true);
 }
 
-fn handle_window_blur(
-    app: &AppHandle,
-    window: &WebviewWindow,
-    visible: &AtomicBool,
-    wake: &Notify,
-) {
-    if !visible.load(Ordering::Acquire) {
+fn handle_window_blur(app: &AppHandle, window: &WebviewWindow) {
+    let Some(state) = app.try_state::<TrayState>() else {
+        return;
+    };
+    if !*state.visible.borrow() {
         return;
     }
-    if let Some(state) = app.try_state::<TrayState>() {
-        let now = state.now_ms();
-        let shown_at = state.last_tray_show_ms.load(Ordering::Relaxed);
-        let dialog_open = state.native_dialogs_open.load(Ordering::Relaxed) > 0;
-        if should_skip_blur_hide(now, shown_at, dialog_open) {
-            return;
-        }
-        state.last_blur_hide_ms.store(now, Ordering::Relaxed);
+    let now = state.now_ms();
+    let shown_at = state.last_tray_show_ms.load(Ordering::Relaxed);
+    let dialog_open = state.native_dialogs_open.load(Ordering::Relaxed) > 0;
+    if should_skip_blur_hide(now, shown_at, dialog_open) {
+        return;
     }
-    hide_tray_window(window, visible, wake);
+    state.last_blur_hide_ms.store(now, Ordering::Relaxed);
+    hide_tray_window(&state, window);
 }
 
 #[cfg(test)]

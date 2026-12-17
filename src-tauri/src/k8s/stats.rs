@@ -2,13 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::Client;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::interfaces::{Interface, uplink_bytes};
 use crate::metrics::{Capacity, NetSample};
 
 use super::error::K8sError;
@@ -39,6 +41,8 @@ pub(super) struct FsStats {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NetworkStats {
+    /// When the kubelet read the counters, up to about 15 s ago.
+    time: Option<Time>,
     rx_bytes: Option<u64>,
     tx_bytes: Option<u64>,
     #[serde(default)]
@@ -54,30 +58,51 @@ pub(super) struct InterfaceStats {
 }
 
 impl NetworkStats {
-    /// Return rx/tx bytes, falling back to summing physical
-    /// interfaces (eth*, enp*, eno*, ens*) when top-level
-    /// counters are absent (host-networked pods/nodes).
-    fn effective_bytes(&self) -> (u64, u64) {
-        if self.rx_bytes.is_some() || self.tx_bytes.is_some() {
-            return (self.rx_bytes.unwrap_or(0), self.tx_bytes.unwrap_or(0));
+    /// The kubelet's own totals: those of `eth0`, when there is one.
+    fn totals(&self) -> Option<(u64, u64)> {
+        (self.rx_bytes.is_some() || self.tx_bytes.is_some())
+            .then(|| (self.rx_bytes.unwrap_or(0), self.tx_bytes.unwrap_or(0)))
+    }
+
+    fn uplinks(&self) -> Option<(u64, u64)> {
+        let interfaces: Vec<Interface<'_>> = self
+            .interfaces
+            .iter()
+            .map(|i| Interface {
+                name: &i.name,
+                rx_bytes: i.rx_bytes.unwrap_or(0),
+                tx_bytes: i.tx_bytes.unwrap_or(0),
+            })
+            .collect();
+        uplink_bytes(&interfaces)
+    }
+
+    /// `bytes` at the moment the kubelet read them, so a rate covers the time
+    /// the counters do and not the time between two requests.
+    fn sample(&self, (rx_bytes, tx_bytes): (u64, u64), fetched_at: Duration) -> NetSample {
+        let read_at = self
+            .time
+            .as_ref()
+            .and_then(|time| Duration::try_from(time.0.as_duration()).ok())
+            .filter(|at| !at.is_zero());
+        NetSample {
+            rx_bytes,
+            tx_bytes,
+            at: read_at.unwrap_or(fetched_at),
         }
-        let mut rx = 0_u64;
-        let mut tx = 0_u64;
-        for iface in &self.interfaces {
-            let n = &iface.name;
-            // Exclude VLAN sub-interfaces (e.g. `eth0.100`, `enp1s0.200`):
-            // their traffic is already counted on the parent NIC.
-            if !n.contains('.')
-                && (n.starts_with("eth")
-                    || n.starts_with("enp")
-                    || n.starts_with("eno")
-                    || n.starts_with("ens"))
-            {
-                rx = rx.saturating_add(iface.rx_bytes.unwrap_or(0));
-                tx = tx.saturating_add(iface.tx_bytes.unwrap_or(0));
-            }
-        }
-        (rx, tx)
+    }
+
+    /// A node's traffic: all its uplinks, as `eth0` may be one of several.
+    fn node_sample(&self, fetched_at: Duration) -> Option<NetSample> {
+        let bytes = self.uplinks().or_else(|| self.totals())?;
+        Some(self.sample(bytes, fetched_at))
+    }
+
+    /// A pod's traffic. A host-network pod has no totals and reads as its
+    /// node.
+    fn pod_sample(&self, fetched_at: Duration) -> Option<NetSample> {
+        let bytes = self.totals().or_else(|| self.uplinks())?;
+        Some(self.sample(bytes, fetched_at))
     }
 }
 
@@ -150,11 +175,11 @@ pub(super) fn encode_path_segment(s: &str) -> String {
 }
 
 /// A node's kubelet summary paired with the requested Kubernetes node name
-/// and the timestamp when that node answered.
+/// and when that node answered, since the Unix epoch.
 #[derive(Debug)]
 pub(super) struct FetchedNodeStats {
     pub(super) node_name: String,
-    pub(super) fetched_at: Instant,
+    pub(super) fetched_at: Duration,
     pub(super) summary: StatsSummary,
 }
 
@@ -166,23 +191,15 @@ pub(super) struct WatchedPodStats {
     pub(super) pvc: HashMap<String, Capacity>,
 }
 
-/// Per-node cumulative network counters, keyed by node name and stamped with
-/// the instant each node answered. Computing rates per node prevents a single
+/// Per-node cumulative network counters, keyed by node name. Computing rates per node prevents a single
 /// timed-out or newly added node from causing a phantom cluster-wide spike.
 pub(super) fn extract_node_network(summaries: &[FetchedNodeStats]) -> HashMap<String, NetSample> {
     summaries
         .iter()
         .filter_map(|fetched| {
             let net = fetched.summary.node.network.as_ref()?;
-            let (rx_bytes, tx_bytes) = net.effective_bytes();
-            Some((
-                fetched.node_name.clone(),
-                NetSample {
-                    rx_bytes,
-                    tx_bytes,
-                    at: fetched.fetched_at,
-                },
-            ))
+            let sample = net.node_sample(fetched.fetched_at)?;
+            Some((fetched.node_name.clone(), sample))
         })
         .collect()
 }
@@ -216,18 +233,12 @@ pub(super) fn extract_watched_pod_figures(
             }
             let ns_stats = by_ns.entry(ns.to_string()).or_default();
 
-            if let Some(net) = &pod.network {
-                let (rx, tx) = net.effective_bytes();
-                let entry = ns_stats
-                    .pod_net
-                    .entry(pod.pod_ref.name.clone())
-                    .or_insert(NetSample {
-                        rx_bytes: 0,
-                        tx_bytes: 0,
-                        at: fetched.fetched_at,
-                    });
-                entry.rx_bytes = entry.rx_bytes.saturating_add(rx);
-                entry.tx_bytes = entry.tx_bytes.saturating_add(tx);
+            let sample = pod
+                .network
+                .as_ref()
+                .and_then(|net| net.pod_sample(fetched.fetched_at));
+            if let Some(sample) = sample {
+                ns_stats.pod_net.insert(pod.pod_ref.name.clone(), sample);
             }
 
             // Several pods can mount one claim, each reporting the same
@@ -270,6 +281,12 @@ pub(super) async fn fetch_node_stats(
         })
 }
 
+fn unix_now() -> Duration {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
 /// Kubelet stats of a poll's nodes.
 #[derive(Debug)]
 pub(super) enum StatsList {
@@ -307,7 +324,7 @@ pub(super) async fn fetch_all_node_stats(client: &Client, node_names: &[String])
             match tokio::time::timeout(NODE_STATS_TIMEOUT, fetch_node_stats(&client, &name)).await {
                 Ok(Ok(summary)) => Ok(FetchedNodeStats {
                     node_name: name,
-                    fetched_at: Instant::now(),
+                    fetched_at: unix_now(),
                     summary,
                 }),
                 Ok(Err(e)) => Err(e),
@@ -370,7 +387,7 @@ mod tests {
     fn fetched_json(node_name: &str, json: &str) -> FetchedNodeStats {
         FetchedNodeStats {
             node_name: node_name.to_string(),
-            fetched_at: Instant::now(),
+            fetched_at: unix_now(),
             summary: serde_json::from_str(json).expect("parse stats"),
         }
     }
@@ -392,6 +409,27 @@ mod tests {
         assert_eq!(bytes(&samples, "n1"), Some((1, 2)));
         assert_eq!(bytes(&samples, "n2"), Some((10, 20)));
         assert!(!samples.contains_key("n3"));
+    }
+
+    #[test]
+    fn a_node_counts_every_uplink_at_the_kubelet_s_sample_time() {
+        let node = fetched_json(
+            "n1",
+            r#"{"node": {"network": {
+                "time": "1970-01-01T00:01:40Z",
+                "name": "eth0", "rxBytes": 100, "txBytes": 10,
+                "interfaces": [
+                    {"name": "eth0", "rxBytes": 100, "txBytes": 10},
+                    {"name": "eth1", "rxBytes": 50, "txBytes": 5},
+                    {"name": "cali1", "rxBytes": 9, "txBytes": 9}
+                ]
+            }}}"#,
+        );
+
+        let sample = extract_node_network(&[node])["n1"];
+
+        assert_eq!((sample.rx_bytes, sample.tx_bytes), (150, 15));
+        assert_eq!(sample.at, Duration::from_secs(100));
     }
 
     #[test]

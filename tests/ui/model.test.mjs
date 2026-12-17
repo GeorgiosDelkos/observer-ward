@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
 import {
+  addsNamespaces,
   attention,
   clusterLevel,
   dismissAllNotifications,
@@ -24,9 +25,12 @@ import {
   restoreAllNotifications,
   restoreNotification,
   setConfig,
+  showsResources,
   showUpdateBanner,
   splitNotifications,
   state,
+  updateMessage,
+  updateProgress,
   updateProgressPercent,
   workloads,
 } from "../../ui/js/model.js";
@@ -634,4 +638,46 @@ test("a full node disk counts without a metrics sample", () => {
 
   assert.equal(clusterLevel("prod"), "crit");
   assert.ok(attention()[0].detail.endsWith("disk 95%"));
+});
+
+test("a namespace opens on its resources only when asked to or when its pods cannot be listed", () => {
+  const resources = { services: [{ name: "web", kind: "ClusterIP" }] };
+  assert.equal(showsResources({ pods: [], resources }, null), false);
+  assert.equal(showsResources({ pods: [], resources }, "resources"), true);
+  assert.equal(showsResources({ pods: null, resources }, null), true);
+  assert.equal(showsResources({ pods: null, resources }, "pods"), false);
+  assert.equal(showsResources({ pods: null }, "resources"), false);
+  assert.equal(showsResources(null, "resources"), false);
+});
+
+test("namespaces are added by hand unless the cluster finds them", () => {
+  assert.equal(addsNamespaces("prod"), true);
+  const report = (extra) => {
+    const online = cluster({ namespaces: [{ name: "a", pods: [] }] });
+    Object.assign(online.metrics, { auto_discover: true }, extra);
+    ingestMetrics({ servers: [online] });
+  };
+  setConfig({ servers: [{ type: "k8s", name: "prod", context: "prod", auto_discover: true, namespaces: [] }] });
+  report({});
+  assert.equal(addsNamespaces("prod"), false);
+  report({ namespace_list_forbidden: true });
+  assert.equal(addsNamespaces("prod"), true);
+  report({ namespaces: [] });
+  assert.equal(addsNamespaces("prod"), true);
+});
+
+test("an update says what it is doing and how far it is", () => {
+  const downloading = { status: "downloading", version: "1.2.0", downloaded: 5 * 1024 * 1024, total: 10 * 1024 * 1024 };
+  assert.deepEqual(updateProgress(downloading), { percent: 50, indeterminate: false });
+  assert.equal(updateMessage(downloading), "Downloading v1.2.0… 50% · 5.0 MB / 10.0 MB");
+
+  const unknown = { ...downloading, downloaded: 0, total: null };
+  assert.equal(updateProgress(unknown).indeterminate, true);
+  assert.equal(updateMessage(unknown), "Downloading v1.2.0…");
+
+  assert.equal(updateProgress({ status: "restarting" }).percent, 100);
+  assert.equal(updateProgress({ status: "available" }), null);
+  assert.equal(updateProgress(null), null);
+  assert.equal(updateMessage({ status: "error" }), "Update check failed.");
+  assert.equal(updateMessage({ status: "idle" }), "");
 });

@@ -17,6 +17,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `metrics-update` payload: a pod has `volumes` (each `{ claim, usage }`) instead of `pvc`, and each entry of the namespace's `pvcs` has `usage`
 - A volume that nothing measured shows "–" instead of 0%
+- The app uses one font, Inter, instead of Geist and Geist Mono
+- The logo in the popover is the tray icon
+- Clusters get fewer requests. Node and pod status, CPU and memory are read on every poll as before; disk, network and volume figures at most every 30 s; events, requested capacity and other resources at most every 60 s. A pod that starts failing has its events read at once, and a reading that missed something is repeated on the next three polls. Refresh now reads everything
+- The cluster-wide pod lists are made on every poll only when more than 4 namespaces are watched; below that each namespace is listed on its own
+- Lists that show current state are answered from the API server's cache instead of etcd
+- Closing the popover no longer starts a poll, and opening it starts one only when the figures are older than the "While open" interval
+- `metrics-update` payload: a cluster has `allocatable`, summed over its nodes
 - russh 0.66 and the other Rust dependencies of the group update. russh 0.66 puts each algorithm behind a Cargo feature, so ML-KEM, ECDSA and AES are now named explicitly
 
 ### Fixed
@@ -24,6 +31,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A pod's volumes were added together, so a full WAL volume could stay green. The fullest volume now decides
 - A full volume or node disk now colours the pod or node in the popover, as it already did the tray, also when the metrics API has no CPU and memory sample
 - Offline notifications for clusters use the display name
+- Opening the popover no longer clears the tray icon's warning colour while the problem lasts
+- Events that could not be read in time no longer replace the ones shown with nothing
+- Network rates count each byte once: the traffic of a host's or node's uplinks, not also that of the bridges, VLANs and container interfaces it passes through. On EKS the pods' `eni*` interfaces are left out, also when Prometheus is the source
+- Network rates from kubelet stats are measured between the kubelet's own sample times, not between polls, so a sample read twice no longer shows as 0 or as a spike
+- An SSH host has CPU and network figures from the first poll after it connects, measured once the login has settled (about 5 s). A host slow to log in shows its average CPU since boot first, and its current figures from the next poll
+- Opening the popover after the computer slept reads everything again
+- A namespace whose pods or metrics cannot be read shows "–" for CPU and memory instead of 0
 
 ## [0.2.0] - 2026-12-06
 

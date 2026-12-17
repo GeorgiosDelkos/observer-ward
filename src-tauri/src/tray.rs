@@ -374,11 +374,14 @@ impl TrayState {
         let (image, is_template) = self.icons.get(kind);
         let tray = self.icon.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if let Err(e) = tray.set_icon(Some(image.clone())) {
+        let image = Some(image.clone());
+        let drawn = if is_template {
+            tray.set_icon_templated(image)
+        } else {
+            tray.set_icon(image)
+        };
+        if let Err(e) = drawn {
             tracing::warn!("failed to set tray icon: {e}");
-        }
-        if let Err(e) = tray.set_icon_as_template(is_template) {
-            tracing::warn!("failed to set tray icon template flag: {e}");
         }
         if let Err(e) = tray.set_tooltip(Some(tooltip(kind))) {
             tracing::warn!("failed to set tray tooltip: {e}");
@@ -469,8 +472,7 @@ pub(crate) fn setup_tray_and_window(
     let tray_visible = Arc::clone(is_visible);
     let tray_wake = Arc::clone(wake);
     let tray = TrayIconBuilder::new()
-        .icon(icons.default.clone())
-        .icon_as_template(true)
+        .icon_templated(icons.default.clone())
         .tooltip(tooltip(TrayIconKind::Default))
         .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {

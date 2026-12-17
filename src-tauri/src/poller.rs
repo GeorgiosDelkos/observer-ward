@@ -1188,10 +1188,6 @@ impl Publisher {
         let Some(tray) = self.app.try_state::<TrayState>() else {
             return;
         };
-        if tray.take_icon_reset() {
-            self.prev_tray = None;
-        }
-
         let level = worst_level_with(reports, thresholds).max(alert_level);
         let kind = tray_icon_kind(level, self.restarts.has_recent(Instant::now()));
         if self.prev_tray != Some(kind) {

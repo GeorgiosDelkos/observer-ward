@@ -82,7 +82,7 @@ pub(crate) enum K8sError {
     ListEvents {
         namespace: String,
         #[source]
-        source: Box<kube::Error>,
+        source: ListError,
     },
     #[error("failed to list node metrics (is metrics-server installed?)")]
     ListNodeMetrics(#[source] ListError),

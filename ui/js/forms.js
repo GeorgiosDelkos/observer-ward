@@ -171,6 +171,7 @@ function clusterForm(kit, { selected = [], watched = () => [], onKubeconfig, onC
     const current = listing();
     const ctx = context.value.trim();
     available = [];
+    render(); // what is picked, while the cluster answers
     let note = "";
     if (ctx && !discovering()) {
       $("f-ns-state").textContent = "Loading namespaces…";
@@ -295,7 +296,6 @@ export function mountAdd(root, { cluster = null, onSaved, onResize }) {
   if (fixed) {
     const form = clusterForm(kit, { watched: () => names(fixed) });
     saveWith(kit, () => form.build(fixed.name), "add_server", {}, onSaved);
-    form.render();
     form.load();
     form.filter.focus();
     return;

@@ -1,7 +1,7 @@
 //! macOS tray icon, popover show/hide, blur-grace, and staying alive
 //! while that popover is hidden.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -341,9 +341,6 @@ pub(crate) struct TrayState {
     icon: Mutex<TrayIcon>,
     icons: TrayIcons,
     epoch: Instant,
-    /// Set when a tray click resets the icon, so the poller re-applies
-    /// the current level even if it has not changed.
-    icon_reset: AtomicBool,
     /// When a tray click last showed the window. The blur handler skips
     /// hide events within a short grace period after it.
     last_tray_show_ms: AtomicU64,
@@ -384,11 +381,6 @@ impl TrayState {
         if let Err(e) = tray.set_tooltip(Some(tooltip(kind))) {
             tracing::warn!("failed to set tray tooltip: {e}");
         }
-    }
-
-    /// True once after each tray click reset the icon.
-    pub(crate) fn take_icon_reset(&self) -> bool {
-        self.icon_reset.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -486,7 +478,6 @@ pub(crate) fn setup_tray_and_window(
         icon: Mutex::new(tray),
         icons,
         epoch: Instant::now(),
-        icon_reset: AtomicBool::new(false),
         last_tray_show_ms: AtomicU64::new(NEVER),
         last_blur_hide_ms: AtomicU64::new(NEVER),
         native_dialogs_open: AtomicUsize::new(0),
@@ -661,16 +652,14 @@ fn hide_tray_window(state: &TrayState, window: &WebviewWindow) {
     state.visible.send_replace(false);
 }
 
-/// Show the popover. Opening it acknowledges the current state, so the
-/// icon drops back to the default until the poller sees a new level.
+/// Show the popover. The icon keeps showing the current state: no poll may
+/// follow for minutes to draw it again.
 fn show_tray_window(
     state: &TrayState,
     window: &WebviewWindow,
     icon: Option<TrayIconRect>,
     remember_anchor: bool,
 ) {
-    state.show_kind(TrayIconKind::Default);
-    state.icon_reset.store(true, Ordering::Release);
     state
         .last_tray_show_ms
         .store(state.now_ms(), Ordering::Relaxed);

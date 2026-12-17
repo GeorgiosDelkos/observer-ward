@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
-use kube::api::Api;
+use kube::api::{Api, ListParams};
 use kube::config::Kubeconfig;
 use tokio::sync::Semaphore;
 
@@ -87,9 +87,12 @@ const PODS_BUDGET: Duration = Duration::from_secs(8);
 /// Budget for listing namespaces for the add form.
 const NAMESPACES_BUDGET: Duration = Duration::from_secs(20);
 
-/// Every non-succeeded pod in the cluster. Includes Failed and unscheduled
-/// Pending pods so watched namespaces can reuse this listing.
-const ACTIVE_PODS: &str = "status.phase!=Succeeded";
+/// Parameters for listing every pod that has not succeeded, of a namespace or
+/// of the cluster: finished Jobs can leave thousands behind, and nothing shows
+/// them. Failed and unscheduled Pending pods are included.
+fn active_pods() -> ListParams {
+    cached().fields("status.phase!=Succeeded")
+}
 
 /// Above this many watched namespaces, one cluster-wide pod list costs the API
 /// server less than one list per namespace. Below it, that list would mostly
@@ -100,10 +103,10 @@ const MANY_NAMESPACES: usize = 4;
 /// them every 10-60 s, and its summary lists every pod of the node.
 const HOST_EVERY: Duration = Duration::from_secs(30);
 
-/// How many host readings in a row that miss something are repeated on the next
+/// How many readings in a row that miss something are repeated on the next
 /// poll. After that the gap is taken to last, such as a node whose kubelet
 /// never answers.
-const HOST_RETRIES: u32 = 3;
+const RETRIES: u32 = 3;
 
 /// How often events, other resources and the cluster's requests are read.
 /// They change slowly and cost the most: events are served from etcd, not from
@@ -157,6 +160,8 @@ struct Refresh {
     /// When it was last read, how long that lasts, and the nodes and
     /// namespaces it covers: a reading of others does not answer for these.
     last: Option<(Moment, Duration, Vec<String>)>,
+    /// Readings of these in a row that missed something.
+    misses: u32,
 }
 
 impl Refresh {
@@ -166,7 +171,21 @@ impl Refresh {
             .is_none_or(|(read, lasts, of)| read.elapsed() >= *lasts || of != covers)
     }
 
-    fn done(&mut self, lasts: Duration, covers: Vec<String>) {
+    /// Note a reading of `covers`, good for `every`. One that is not
+    /// `complete` is due again on the next poll, up to [`RETRIES`] times.
+    fn done(&mut self, every: Duration, covers: Vec<String>, complete: bool) {
+        let same = self.last.as_ref().is_some_and(|(_, _, of)| *of == covers);
+        let before = if same { self.misses } else { 0 };
+        self.misses = if complete {
+            0
+        } else {
+            before.saturating_add(1)
+        };
+        let lasts = if (1..=RETRIES).contains(&self.misses) {
+            Duration::ZERO
+        } else {
+            every
+        };
         self.last = Some((Moment::now(), lasts, covers));
     }
 
@@ -187,8 +206,6 @@ pub(crate) struct K8sBackend {
     /// The last disk, network and volume figures, reused between readings.
     host: Arc<HostFigures>,
     host_refresh: Refresh,
-    /// Host readings in a row that missed something.
-    host_misses: u32,
     /// For events, other resources and requests.
     details_refresh: Refresh,
     /// What the cluster's pods reserve, as last read. `None` when unknown.
@@ -369,7 +386,6 @@ impl K8sBackend {
             node_net: NetCounters::default(),
             host: Arc::default(),
             host_refresh: Refresh::default(),
-            host_misses: 0,
             details_refresh: Refresh::default(),
             requested: None,
             namespaces: HashMap::new(),
@@ -550,11 +566,14 @@ impl K8sBackend {
         poll: &Poll<'_>,
         nodes: Option<Vec<NodeItem>>,
     ) -> Result<ClusterMetrics, K8sError> {
-        let node_names: Vec<String> = nodes
+        let mut node_names: Vec<String> = nodes
             .iter()
             .flatten()
             .filter_map(|n| n.metadata.name.clone())
             .collect();
+        // Some API servers list from their cache in no fixed order, and the
+        // same nodes in another order are no reason to read them again.
+        node_names.sort();
         let host_covers = [node_names.as_slice(), poll.watched].concat();
         let host_due = self.host_refresh.is_due(&host_covers);
 
@@ -614,25 +633,16 @@ impl K8sBackend {
         );
         if let Some((discovered, source)) = host.or(late_host) {
             self.record_prometheus_discovery(discovered);
-            self.host_misses = if source.is_partial(node_names.len()) {
-                self.host_misses.saturating_add(1)
-            } else {
-                0
-            };
-            let retry = (1..=HOST_RETRIES).contains(&self.host_misses);
+            let partial = source.is_partial(node_names.len());
             self.host = Arc::new(self.host_figures(source, poll.watched));
             // One kubelet sample gives no rate, so take the second right away.
-            let no_rate_yet = self.host.cluster_net.is_none() && !self.node_net.is_empty();
-            let lasts = if no_rate_yet || retry {
-                Duration::ZERO
-            } else {
-                HOST_EVERY
-            };
-            self.host_refresh.done(lasts, host_covers);
+            let complete = !partial && !self.node_net.lacks_a_rate();
+            self.host_refresh.done(HOST_EVERY, host_covers, complete);
         }
         if poll.details {
+            let complete = !listings.iter().any(NamespaceListing::misses_details);
             self.details_refresh
-                .done(DETAILS_EVERY, poll.watched.to_vec());
+                .done(DETAILS_EVERY, poll.watched.to_vec(), complete);
         }
 
         let figures = Arc::clone(&self.host);
@@ -710,8 +720,7 @@ impl K8sBackend {
                 return None;
             }
             let api: Api<PodItem> = Api::all(poll.client.clone());
-            let params = cached().fields(ACTIVE_PODS);
-            Some(list_within(PODS_BUDGET, poll.limit, api.list(&params)).await)
+            Some(list_within(PODS_BUDGET, poll.limit, api.list(&active_pods())).await)
         };
         let samples = async {
             let refused = self.refused.has(Refusals::POD_METRICS_ALL)
@@ -1174,8 +1183,10 @@ impl K8sBackend {
         match events {
             None => {}
             Some(Ok(events)) => state.events = events,
-            Some(Err(K8sError::ListEvents { ref source, .. })) if matches!(&**source, kube::Error::Api(status) if status.is_forbidden()) =>
-            {
+            Some(Err(K8sError::ListEvents {
+                source: ListError::Forbidden,
+                ..
+            })) => {
                 state.refused.set(NamespaceRefusals::EVENTS);
                 // Nothing will replace them, so they would never go away.
                 state.events.clear();
@@ -1971,7 +1982,7 @@ current-context: "local"
             failure: None,
         };
         backend.host_figures(HostSource::Prometheus(reading), &["default".to_string()]);
-        assert!(backend.namespaces["default"].pod_net.is_empty());
+        assert!(!backend.namespaces["default"].pod_net.lacks_a_rate());
     }
 
     #[tokio::test]
@@ -2263,14 +2274,127 @@ current-context: "local"
         down.store(true, Ordering::Relaxed);
         backend.expire_readings();
         let mut reads = 0;
-        for _ in 0..2 * HOST_RETRIES {
+        for _ in 0..2 * RETRIES {
             backend.collect().await.expect("poll");
             reads += asked()
                 .iter()
                 .filter(|path| path.ends_with("/stats/summary"))
                 .count();
         }
-        assert_eq!(reads, HOST_RETRIES as usize + 1, "a lasting gap is left");
+        assert_eq!(reads, RETRIES as usize + 1, "a lasting gap is left");
+    }
+
+    #[tokio::test]
+    async fn failed_events_are_read_again_on_the_next_polls_but_not_for_ever() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let down = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&down);
+        // Already failing on the first poll, which reads the events anyway.
+        let (mut backend, asked) = watched_cluster_but(&dir, 1, move |request| {
+            if request.contains("/events?") {
+                return flag
+                    .load(Ordering::Relaxed)
+                    .then(|| failure("500 Internal Server Error"));
+            }
+            let pods = request.contains("/pods?") && !request.contains("metrics.k8s.io");
+            pods.then(|| list(CRASHED_POD))
+        });
+
+        let mut reads = 0;
+        for _ in 0..2 * RETRIES {
+            backend.collect().await.expect("poll");
+            reads += asked().iter().filter(|path| *path == EVENTS_PATH).count();
+        }
+        assert_eq!(reads, RETRIES as usize + 1, "a lasting failure is left");
+
+        backend.expire_readings();
+        backend.collect().await.expect("poll");
+        down.store(false, Ordering::Relaxed);
+        let metrics = backend.collect().await.expect("poll");
+        let pods = metrics.namespaces[0].pods.as_ref().expect("pods");
+        assert_eq!(pods[0].last_event.as_deref(), Some("Warning: BackOff"));
+        asked();
+        backend.collect().await.expect("poll");
+        assert!(!asked().iter().any(|path| path == EVENTS_PATH));
+    }
+
+    #[tokio::test]
+    async fn nodes_listed_in_another_order_are_not_read_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let swapped = AtomicBool::new(false);
+        let (mut backend, asked) = watched_cluster_but(&dir, 1, move |request| {
+            let nodes = request.contains(" /api/v1/nodes") && !request.contains("/proxy/");
+            nodes.then(|| {
+                let n2 = NODE_LIST.replace("n1", "n2");
+                if swapped.fetch_xor(true, Ordering::Relaxed) {
+                    list(&format!("{n2},{NODE_LIST}"))
+                } else {
+                    list(&format!("{NODE_LIST},{n2}"))
+                }
+            })
+        });
+
+        backend.collect().await.expect("first poll");
+        asked();
+        backend.collect().await.expect("second poll");
+        assert_eq!(asked(), STEADY);
+    }
+
+    /// Kubelets measure at their own pace, so one node can have its second
+    /// sample polls before another has.
+    #[tokio::test]
+    async fn network_is_read_until_every_node_has_a_rate() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let poll = Arc::new(AtomicU32::new(0));
+        let step = Arc::clone(&poll);
+        let (mut backend, asked) = watched_cluster_but(&dir, 1, move |request| {
+            let step = step.load(Ordering::Relaxed);
+            let stats = |second: u32| {
+                let body = format!(
+                    r#"{{"node":{{"network":{{"time":"2026-01-01T00:00:{second:02}Z","rxBytes":{},"txBytes":0}}}}}}"#,
+                    second * 100
+                );
+                ("200 OK".to_string(), body)
+            };
+            if request.contains("/nodes/n1/proxy/") {
+                Some(stats(step * 10))
+            } else if request.contains("/nodes/n2/proxy/") {
+                Some(stats(step / 2 * 10))
+            } else if request.contains(" /api/v1/nodes") {
+                let n2 = NODE_LIST.replace("n1", "n2");
+                Some(list(&format!("{NODE_LIST},{n2}")))
+            } else {
+                None
+            }
+        });
+
+        let mut rates = Vec::new();
+        for step in 0..4 {
+            poll.store(step, Ordering::Relaxed);
+            let net = backend
+                .collect()
+                .await
+                .expect("poll")
+                .capacity
+                .and_then(|c| c.net);
+            let read = asked().iter().any(|path| path.ends_with("/stats/summary"));
+            rates.push((read, net.map(|net| net.rx_bytes_per_sec)));
+        }
+        assert_eq!(
+            rates,
+            [
+                (true, None),
+                (true, Some(100)),
+                (true, Some(200)),
+                (false, Some(200)),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2299,7 +2423,7 @@ current-context: "local"
     fn a_reading_from_before_the_computer_slept_is_due() {
         let nodes = ["n1".to_string()];
         let mut refresh = Refresh::default();
-        refresh.done(HOST_EVERY, nodes.to_vec());
+        refresh.done(HOST_EVERY, nodes.to_vec(), true);
         assert!(!refresh.is_due(&nodes));
         refresh.last = refresh
             .last

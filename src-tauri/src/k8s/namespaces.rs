@@ -16,7 +16,7 @@ use super::list::{ListError, cached, list_within, namespace_of};
 use super::metrics_api::PodMetrics as PodMetricsSample;
 use super::pods::{PodItem, Trouble, has_new_trouble, troubles};
 use super::resources::{self, NamespaceFound};
-use super::{METRICS_API_BUDGET, PODS_BUDGET};
+use super::{METRICS_API_BUDGET, PODS_BUDGET, active_pods};
 
 /// Maximum number of namespaces polled concurrently per cluster so clusters
 /// with dozens of auto-discovered namespaces stay lightweight on sockets and
@@ -62,6 +62,29 @@ pub(super) struct NamespaceListing {
     /// A pod is in new trouble and the events that explain it could not be read.
     pub(super) unexplained: bool,
     pub(super) resources: Option<NamespaceFound>,
+}
+
+impl NamespaceListing {
+    /// Whether events or other resources that were asked for are missing and
+    /// may be there next time.
+    pub(super) fn misses_details(&self) -> bool {
+        let events = match &self.events {
+            None
+            | Some(
+                Ok(_)
+                | Err(K8sError::ListEvents {
+                    source: ListError::Forbidden,
+                    ..
+                }),
+            ) => false,
+            Some(Err(_)) => true,
+        };
+        events
+            || self
+                .resources
+                .as_ref()
+                .is_some_and(NamespaceFound::is_partial)
+    }
 }
 
 /// Why a namespace has no pod listing.
@@ -187,7 +210,7 @@ async fn list_pods(
     limit: &Semaphore,
 ) -> Result<Vec<PodItem>, PodsError> {
     let api: Api<PodItem> = Api::namespaced(client.clone(), namespace);
-    list_within(PODS_BUDGET, limit, api.list(&cached()))
+    list_within(PODS_BUDGET, limit, api.list(&active_pods()))
         .await
         .map_err(|e| match e {
             ListError::Forbidden => PodsError::Forbidden,

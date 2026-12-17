@@ -84,8 +84,9 @@ impl NetCounters {
         self.0.clear();
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Whether a key has no rate yet, for want of a second sample.
+    pub(super) fn lacks_a_rate(&self) -> bool {
+        self.0.values().any(|(_, rate)| rate.is_none())
     }
 }
 

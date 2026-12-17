@@ -457,6 +457,11 @@ impl NamespaceFound {
         self.refused == Kinds::ALL
     }
 
+    /// Whether a kind is missing that may be there next time.
+    pub(super) fn is_partial(&self) -> bool {
+        self.failed != Kinds::default()
+    }
+
     /// The resources, `None` without any. A kind whose list failed keeps the
     /// items it had in `last`: they are not gone, only unknown for now.
     pub(super) fn or_last(self, last: Option<&NamespaceResources>) -> Option<NamespaceResources> {

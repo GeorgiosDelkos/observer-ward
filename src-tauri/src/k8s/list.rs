@@ -24,6 +24,16 @@ pub(crate) enum ListError {
     Api(Box<kube::Error>),
 }
 
+impl From<kube::Error> for ListError {
+    fn from(source: kube::Error) -> Self {
+        match source {
+            kube::Error::Api(status) if status.is_forbidden() => Self::Forbidden,
+            kube::Error::Api(status) if status.is_not_found() => Self::NotFound,
+            source => Self::Api(Box::new(source)),
+        }
+    }
+}
+
 impl ListError {
     /// The credentials themselves were rejected or could not be obtained,
     /// which takes the cluster offline, unlike a failing API.
@@ -50,10 +60,7 @@ pub(super) async fn list_within<T: Clone>(
 ) -> Result<Vec<T>, ListError> {
     let _permit = limit.acquire().await.ok();
     match tokio::time::timeout(budget, list).await {
-        Ok(Ok(list)) => Ok(list.items),
-        Ok(Err(kube::Error::Api(status))) if status.is_forbidden() => Err(ListError::Forbidden),
-        Ok(Err(kube::Error::Api(status))) if status.is_not_found() => Err(ListError::NotFound),
-        Ok(Err(source)) => Err(ListError::Api(Box::new(source))),
+        Ok(listed) => Ok(listed?.items),
         Err(_) => Err(ListError::Timeout),
     }
 }

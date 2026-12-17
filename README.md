@@ -53,7 +53,7 @@ Colour only ever means state: green below 60%, amber from 60%, red from 85%.
 - **Grafana alerts:** firing alerts in the Notifications view (with a link to open them in the browser) and optional native notifications. The API token stays in the macOS Keychain.
 - **Notifications:** dedicated in-app Notifications view (opened from the header bell badge or the footer issues pill) with severity grouping, quick filtering, and acknowledge/restore, plus optional native macOS notifications when a cluster, node, pod or host crosses a threshold.
 - **Hide noise:** hide a workload (Deployment, StatefulSet, DaemonSet, CronJob, Argo Rollout) so its pods leave the list, the tray icon and notifications. It stays hidden across restarts and rollouts.
-- **Two poll rates:** fast while the popover is open, slow while it is hidden. Unreachable targets back off instead of being retried every poll, and connections are reused across polls.
+- **Two poll rates:** fast while the popover is open, slow while it is hidden. Unreachable targets back off instead of being retried every poll, and connections are reused across polls. Within a cluster, only what changes quickly is read on every poll: disk, network and volume figures are read at most every 30 s, and events, requested capacity and other resources at most every 60 s. Refresh (⌘R) reads everything at once.
 - **In-app updates:** checks GitHub Releases automatically on launch and daily, verifies minisign signatures (including the signed version), and installs updates with one click from the Overview banner or **Settings → Updates**.
 - **Open at login**, if you want it.
 
@@ -204,6 +204,7 @@ observer-ward/
 │       ├── poller.rs           # Poll loop, backoff, tray icon
 │       ├── k8s.rs / k8s/       # Per-cluster collector: nodes, requests, pods per namespace
 │       ├── ssh.rs / ssh/       # SSH session, TOFU, command parsers
+│       ├── interfaces.rs       # Which network interfaces count towards traffic
 │       ├── grafana.rs          # Grafana Alertmanager alerts
 │       └── updater.rs          # Signed GitHub Releases update checker and installer
 ├── tests/ui/               # Node tests for the UI model, views and formatting
@@ -216,7 +217,10 @@ observer-ward/
         ├── format.js       # Number, size, age and name formatting
         ├── model.js        # State, history, restarts, health, notifications
         ├── view.js         # Overview, notifications, cluster and namespace pages
-        └── forms.js        # Add, edit and settings pages
+        ├── forms.js        # Add and edit pages
+        ├── settings.js     # Settings page
+        ├── form-kit.js     # What every form shares
+        └── validate.js     # Checks on what the forms send
 ```
 
 The poll loop collects every server in parallel, then emits Tauri events. The UI folds them into its model and re-renders the current page.

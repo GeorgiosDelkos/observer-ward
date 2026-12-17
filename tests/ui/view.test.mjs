@@ -256,3 +256,61 @@ test("unknown usage is a dash, never 0%, and pods without volumes get no disk co
   assert.equal(nodes.includes('class="micro"><i class="ok" style="width:0%"'), false);
   assert.equal(homePage().includes("disk 0%"), false);
 });
+
+/** The cluster of `ingestPostgres` with other pods in `web` and other totals. */
+function ingestWeb(pods, totals = {}) {
+  ingestPostgres([]);
+  const { metrics } = state.reports.get("prod");
+  // Forget the pods listed so far: a failed list would show them again.
+  state.reports = new Map();
+  ingestMetrics({
+    servers: [{ kind: "k8s", name: "prod", status: "online", metrics: { ...metrics, ...totals, namespaces: [{ name: "web", pods }] } }],
+  });
+}
+
+const webPod = (name, usage, volumes = []) => ({
+  name, usage, volumes, status: "Running", restart_count: 0, start_time: null, last_event: null, node: "n1", net: null,
+  workload: { kind: "Deployment", name: "web" },
+});
+
+test("a namespace whose pods or samples are missing shows dashes, not zeroes", () => {
+  const row = () => homePage().match(/data-namespace="web">[\s\S]*?<\/button>/)[0];
+  const cells = () => [...row().matchAll(/class="r num">([^<]*)</g)].map((m) => m[1]);
+
+  ingestWeb(null);
+  assert.deepEqual(cells(), ["–", "–", "–"]);
+  ingestWeb([webPod("web-1", null)]);
+  assert.deepEqual(cells(), ["1", "–", "–"]);
+  ingestWeb([]);
+  assert.deepEqual(cells(), ["0", "0m", "0"]);
+  ingestWeb([webPod("web-1", { cpu_percent: 1, memory_percent: 1, cpu_millicores: 250, memory_bytes: GIB }), webPod("web-2", null)]);
+  assert.deepEqual(cells(), ["2", "250m", "1.0G"]);
+});
+
+test("a claim two pods share counts once, with the usage either reports", () => {
+  const usage = { used_bytes: 3 * GIB, capacity_bytes: 10 * GIB };
+  ingestWeb([
+    webPod("web-1", null, [{ claim: "shared", usage }]),
+    webPod("web-2", null, [{ claim: "shared", usage }]),
+    webPod("web-3", null, [{ claim: "shared", usage: null }]),
+  ]);
+  const page = namespacePage({ page: "namespace", cluster: "prod", namespace: "web", tab: "pods", open: null, filter: "" });
+  assert.ok(page.includes('<span class="label">Disk</span><b>3.0G</b>'));
+});
+
+test("cluster totals are shown against what the nodes allocate, on every page", () => {
+  const totals = { cpu_millicores: 1500, memory_bytes: 2 * GIB };
+  const pages = () => [homePage(), clusterPage({ page: "cluster", cluster: "prod", tab: "nodes", open: null, filter: "" })];
+
+  ingestWeb([], { ...totals, allocatable: { cpu_millicores: 8000, memory_bytes: 16 * GIB } });
+  for (const html of pages()) {
+    assert.ok(html.includes("1.5 / 8 cores"));
+    assert.ok(html.includes("2.0 / 16.0 GiB"));
+  }
+
+  ingestWeb([], { ...totals, allocatable: { cpu_millicores: 0, memory_bytes: 0 } });
+  for (const html of pages()) {
+    assert.ok(html.includes(">1.5c<"));
+    assert.ok(html.includes(">2.0G<"));
+  }
+});

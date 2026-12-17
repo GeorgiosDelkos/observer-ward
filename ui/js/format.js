@@ -42,6 +42,16 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+/** "1 issue", "3 issues": a count and its noun. */
+export function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** `value` formatted by `unit`, or a dash when it is not known. */
+export function orDash(value, unit = String) {
+  return value == null ? "–" : unit(value);
+}
+
 /** Whole percent, with "<1" for a small non-zero share. */
 export function percentText(percent) {
   const clamped = Math.max(0, Math.min(100, percent || 0));

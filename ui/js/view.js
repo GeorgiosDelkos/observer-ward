@@ -9,20 +9,23 @@ import {
   capacity,
   cores,
   cpuCapacity,
-  downloadSize,
   escapeHtml,
   fullPercent,
   kindBadge,
   middle,
   level,
   ofCeiling,
+  orDash,
   percentText,
+  plural,
   rate,
 } from "./format.js";
 import {
+  addsNamespaces,
   clusterLevel,
   clusters,
   displayName,
+  downloadDetail,
   errorOf,
   hasCapacity,
   hasResources,
@@ -30,9 +33,9 @@ import {
   hiddenOf,
   hostLevel,
   hosts,
-  isAutoDiscover,
   metricsOf,
   namespaceLevel,
+  namespaceOf,
   needsLogin,
   nodeLevel,
   podDiskPercent,
@@ -42,10 +45,11 @@ import {
   recentlyRestarted,
   resourceCount,
   serverConfig,
+  showsResources,
   showUpdateBanner,
   state,
   updatePhase,
-  updateProgressPercent,
+  updateProgress,
   workloadLevel,
   workloads,
 } from "./model.js";
@@ -88,7 +92,7 @@ function microCell(percent) {
 /** A list cell's percentage, coloured once it needs a look; a dash when not known. */
 function percentCell(percent, title) {
   const lvl = percent == null ? "ok" : level(percent);
-  const text = percent == null ? "–" : `${percentText(percent)}%`;
+  const text = orDash(percent, (p) => `${percentText(p)}%`);
   return `<span class="r num${lvl === "ok" ? "" : ` ${lvl}`}" title="${escapeHtml(title)}">${text}</span>`;
 }
 
@@ -101,10 +105,42 @@ function bar(label, percent) {
   return `<div class="bar"><span class="label">${label}</span>${micro(percent)}<span class="num">${percentText(percent)}%</span></div>`;
 }
 
+/** A card that only says something. */
+function messageCard(text) {
+  return `<div class="card"><p class="wait">${text}</p></div>`;
+}
+
+const FIRST_POLL = "Waiting for the first poll…";
+
+/** The class of a count of `active` issues: their worst level, "" without any. */
+function issueTone(active) {
+  return active.length === 0 ? "" : active.some((i) => i.level === "crit") ? " crit" : " warn";
+}
+
+/** The page's filter, as it is compared. */
+const filterTerm = (nav) => (nav.filter ?? "").trim().toLowerCase();
+
+/** Whether any of `texts` contains `term`; an empty term matches everything. */
+function matches(term, ...texts) {
+  return texts.some((text) => (text ?? "").toLowerCase().includes(term));
+}
+
+/** Two or more views to switch between; each `{ data, label, count, on }`. */
+function segments(label, options) {
+  const buttons = options.map(({ data, label: text, count, on, tone = "" }) =>
+    `<button ${data} aria-pressed="${on}">${text} <span class="n${tone}">${count}</span></button>`);
+  return `<div class="seg" role="group" aria-label="${label}">${buttons.join("")}</div>`;
+}
+
+/** The `data-` attributes that say which namespace a control acts on. */
+function namespaceData(cluster, namespace) {
+  return `data-cluster="${escapeHtml(cluster)}" data-namespace="${escapeHtml(namespace)}"`;
+}
+
 const LEVEL_COLOR = { ok: "var(--ok)", warn: "var(--warn)", crit: "var(--crit)" };
 
 /** A ring gauge: usage arc over a faint requested arc, the value centred. */
-function ring(label, percent, requested, caption) {
+function ring({ label, percent, requested, caption }) {
   const r = 27;
   const c = 2 * Math.PI * r;
   const arc = (pct, stroke, cls = "") =>
@@ -173,20 +209,15 @@ function moreButton(action, attrs) {
 }
 
 export function bottom(active, dismissed = [], currentPage = "home") {
-  const sources = state.servers.length;
-  const sourcesText = `${sources} ${sources === 1 ? "source" : "sources"}`;
   const count = active.length;
-  const tone = count === 0 ? "" : active.some((i) => i.level === "crit") ? " crit" : " warn";
+  const tone = issueTone(active);
+  const acknowledged = dismissed.length;
   const issuesText = count > 0
-    ? `${count} ${count === 1 ? "issue" : "issues"}`
-    : dismissed.length > 0
-      ? `all clear (${dismissed.length} ack)`
-      : "all clear";
+    ? plural(count, "issue")
+    : acknowledged > 0 ? `all clear (${acknowledged} ack)` : "all clear";
   const ariaLabel = count > 0
-    ? `Notifications: ${count} active ${count === 1 ? "issue" : "issues"}`
-    : dismissed.length > 0
-      ? `Notifications: all clear, ${dismissed.length} acknowledged`
-      : "Notifications: all clear";
+    ? `Notifications: ${plural(count, "active issue")}`
+    : `Notifications: all clear${acknowledged > 0 ? `, ${acknowledged} acknowledged` : ""}`;
   const dotEl = count > 0 ? `<span class="foot-dot${tone}" aria-hidden="true"></span>` : "";
   const isNotif = currentPage === "notifications";
   const current = isNotif ? ' aria-current="page"' : "";
@@ -199,7 +230,7 @@ export function bottom(active, dismissed = [], currentPage = "home") {
   const settingsLabel = updateReady ? "Settings (update available)" : "Settings";
   const settingsDot = updateReady ? '<span class="gear-dot" aria-hidden="true"></span>' : "";
   return `<span class="foot-left">
-      <span class="foot-text">${sourcesText}</span>
+      <span class="foot-text">${plural(state.servers.length, "source")}</span>
       <span class="foot-sep" aria-hidden="true">·</span>
       <button class="foot-issues${tone}" data-action="notifications" data-slot="bottom" aria-label="${ariaLabel}" title="${title}"${current}>${dotEl}${issuesText}</button>
     </span>
@@ -220,12 +251,10 @@ export function homeTop(active = []) {
 
 function bellButton(active) {
   const count = active.length;
-  const tone = count === 0 ? "" : active.some((i) => i.level === "crit") ? " crit" : " warn";
+  const tone = issueTone(active);
   const badgeText = count > 99 ? "99+" : String(count);
   const badge = count > 0 ? `<span class="bell-badge${tone}" aria-hidden="true">${badgeText}</span>` : "";
-  const label = count === 0
-    ? "Notifications (all clear)"
-    : `Notifications (${count} ${count === 1 ? "issue" : "issues"})`;
+  const label = `Notifications (${count === 0 ? "all clear" : plural(count, "issue")})`;
   return `<button class="round bell${tone}" data-action="notifications" data-slot="top" aria-label="${label}" title="${label}">${ICONS.bell}${badge}</button>`;
 }
 
@@ -234,81 +263,57 @@ function updateBanner() {
     return "";
   }
   const phase = updatePhase();
-  if (phase.status === "downloading") {
-    const pct = updateProgressPercent(phase.downloaded, phase.total);
-    const detail = pct != null
-      ? `${pct}% · ${downloadSize(phase.downloaded)} / ${downloadSize(phase.total)}`
-      : phase.downloaded > 0
-        ? downloadSize(phase.downloaded)
-        : "Starting download…";
-    const width = pct ?? 28;
-    return `<section class="card update-banner" aria-label="Downloading update">
-      <div class="u-head">
-        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
-        <span class="u-txt">
-          <b>Downloading v${escapeHtml(phase.version)}…</b>
-          <span>${escapeHtml(detail)}</span>
-        </span>
-      </div>
-      <span class="micro u-bar"><i class="iris${pct == null ? " indeterminate" : ""}" style="width:${width}%"></i></span>
-    </section>`;
+  const { status } = phase;
+  const version = `v${phase.version}`;
+  const progress = updateProgress(phase);
+  if (progress) {
+    const [label, title, detail] = {
+      downloading: ["Downloading update", `Downloading ${version}…`, downloadDetail(phase) || "Starting download…"],
+      installing: ["Installing update", `Installing ${version}…`, "Replacing application bundle…"],
+      restarting: ["Restarting Observer Ward", "Restarting…", `Launching Observer Ward ${version}.`],
+    }[status];
+    return bannerCard({
+      label,
+      title,
+      detail,
+      below: `<span class="micro u-bar"><i class="iris${progress.indeterminate ? " indeterminate" : ""}" style="width:${progress.percent}%"></i></span>`,
+    });
   }
-  if (phase.status === "installing") {
-    return `<section class="card update-banner" aria-label="Installing update">
-      <div class="u-head">
-        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
-        <span class="u-txt">
-          <b>Installing v${escapeHtml(phase.version)}…</b>
-          <span>Replacing application bundle…</span>
-        </span>
-      </div>
-      <span class="micro u-bar"><i class="iris indeterminate" style="width:36%"></i></span>
-    </section>`;
+  const actions = (install, release) => `<div class="u-actions">
+      <button class="pill primary" data-action="install-update">${install}</button>
+      <button class="pill" data-action="open-url" data-url="${escapeHtml(phase.release_url)}">${release}</button>
+    </div>`;
+  if (status === "error") {
+    return bannerCard({
+      label: "Update failed",
+      title: "Update failed",
+      detail: phase.message || "Could not complete update.",
+      error: true,
+      close: '<button class="u-close" data-action="dismiss-update-error" title="Dismiss" aria-label="Dismiss update error">×</button>',
+      below: actions("Retry", "Open GitHub Releases"),
+    });
   }
-  if (phase.status === "restarting") {
-    return `<section class="card update-banner" aria-label="Restarting Observer Ward">
-      <div class="u-head">
-        <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
-        <span class="u-txt">
-          <b>Restarting…</b>
-          <span>Launching Observer Ward v${escapeHtml(phase.version)}.</span>
-        </span>
-      </div>
-      <span class="micro u-bar"><i class="iris" style="width:100%"></i></span>
-    </section>`;
-  }
-  if (phase.status === "error") {
-    return `<section class="card update-banner error" aria-label="Update failed">
-      <div class="u-head">
-        <span class="u-ico error" aria-hidden="true">!</span>
-        <span class="u-txt">
-          <b>Update failed</b>
-          <span class="u-err-msg">${escapeHtml(phase.message || "Could not complete update.")}</span>
-        </span>
-        <button class="u-close" data-action="dismiss-update-error" title="Dismiss" aria-label="Dismiss update error">×</button>
-      </div>
-      <div class="u-actions">
-        <button class="pill primary" data-action="install-update">Retry</button>
-        <button class="pill" data-action="open-url" data-url="${escapeHtml(phase.release_url)}">Open GitHub Releases</button>
-      </div>
-    </section>`;
-  }
-  const subtitle = phase.pub_date
-    ? `v${phase.version} · ${phase.pub_date}`
-    : `v${phase.version}`;
-  return `<section class="card update-banner" aria-label="Update available">
+  return bannerCard({
+    label: "Update available",
+    title: "Update available",
+    detail: phase.pub_date ? `${version} · ${phase.pub_date}` : version,
+    close: `<button class="u-close" data-action="dismiss-update" data-version="${escapeHtml(phase.version)}" title="Remind me later" aria-label="Dismiss update banner">×</button>`,
+    below: actions("Update &amp; restart", "Release notes"),
+  });
+}
+
+function bannerCard({ label, title, detail, error = false, close = "", below }) {
+  const cls = error ? " error" : "";
+  return `<section class="card update-banner${cls}" aria-label="${label}">
     <div class="u-head">
-      <span class="u-ico" aria-hidden="true">${ICONS.update}</span>
+      <span class="u-ico${cls}" aria-hidden="true">${error ? "!" : ICONS.update}</span>
       <span class="u-txt">
-        <b>Update available</b>
-        <span>${escapeHtml(subtitle)}</span>
+        <b>${escapeHtml(title)}</b>
+        <span${error ? ' class="u-err-msg"' : ""}>${escapeHtml(detail)}</span>
       </span>
-      <button class="u-close" data-action="dismiss-update" data-version="${escapeHtml(phase.version)}" title="Remind me later" aria-label="Dismiss update banner">×</button>
+      ${close}
     </div>
-    <div class="u-actions">
-      <button class="pill primary" data-action="install-update">Update &amp; restart</button>
-      <button class="pill" data-action="open-url" data-url="${escapeHtml(phase.release_url)}">Release notes</button>
-    </div>
+    ${below}
   </section>`;
 }
 
@@ -322,10 +327,7 @@ export function homePage() {
       <button class="pill primary" data-action="add">Add a cluster or host</button>
     </div>`;
   }
-  const parts = [];
-  if (banner) {
-    parts.push(banner);
-  }
+  const parts = [banner];
   const k8s = clusters();
   if (k8s.length > 0) {
     parts.push(sectionLabel("Clusters", k8s.length), ...k8s.map(clusterCard));
@@ -346,10 +348,7 @@ function sectionLabel(text, count, tone = "") {
 
 function matchesNotification(item, term) {
   const severity = item.level === "crit" ? "critical" : "warning";
-  return (item.title ?? "").toLowerCase().includes(term)
-    || (item.detail ?? "").toLowerCase().includes(term)
-    || (item.category ?? "").toLowerCase().includes(term)
-    || severity.includes(term);
+  return matches(term, item.title, item.detail, item.category, severity);
 }
 
 /**
@@ -357,11 +356,11 @@ function matchesNotification(item, term) {
  * and inline search term. Shared by the page, header bulk controls, and actions.
  */
 export function filterNotifications(nav, active, dismissed) {
-  const term = (nav.filter ?? "").trim().toLowerCase();
+  const term = filterTerm(nav);
   const sev = active.length > 0 ? (nav.notifFilter ?? "all") : "all";
   const critAll = active.filter((i) => i.level === "crit");
   const warnAll = active.filter((i) => i.level === "warn");
-  const byTerm = (list) => (term ? list.filter((i) => matchesNotification(i, term)) : list);
+  const byTerm = (list) => list.filter((i) => matchesNotification(i, term));
   const crit = sev === "warn" ? [] : byTerm(critAll);
   const warn = sev === "crit" ? [] : byTerm(warnAll);
   const visibleActive = [...crit, ...warn];
@@ -378,7 +377,7 @@ export function notificationsTop(nav, active, dismissed) {
     subParts.push(`${critAll.length} critical`);
   }
   if (warnAll.length > 0) {
-    subParts.push(`${warnAll.length} ${warnAll.length === 1 ? "warning" : "warnings"}`);
+    subParts.push(plural(warnAll.length, "warning"));
   }
   if (subParts.length === 0) {
     subParts.push("All clear");
@@ -417,30 +416,32 @@ export function notificationsPage(nav, active, dismissed) {
 
   const parts = [];
   if (active.length > 0) {
-    parts.push(`<div class="seg" role="group" aria-label="Filter notifications by severity">
-      <button data-action="notif-filter" data-sev="all" aria-pressed="${sev === "all"}">All <span class="n">${active.length}</span></button>
-      <button data-action="notif-filter" data-sev="crit" aria-pressed="${sev === "crit"}">Critical <span class="n${critAll.length ? " crit" : ""}">${critAll.length}</span></button>
-      <button data-action="notif-filter" data-sev="warn" aria-pressed="${sev === "warn"}">Warning <span class="n${warnAll.length ? " warn" : ""}">${warnAll.length}</span></button>
-    </div>`);
+    const tab = (key, label, count, tone) => ({
+      data: `data-action="notif-filter" data-sev="${key}"`,
+      label,
+      count,
+      on: sev === key,
+      tone: count ? tone : "",
+    });
+    parts.push(segments("Filter notifications by severity", [
+      tab("all", "All", active.length, ""),
+      tab("crit", "Critical", critAll.length, " crit"),
+      tab("warn", "Warning", warnAll.length, " warn"),
+    ]));
   }
-
-  if (crit.length > 0) {
-    parts.push(
-      sectionLabel("Critical", crit.length, "crit"),
-      `<div class="card alert crit">${crit.map((item) => notifRow(item, false)).join("")}</div>`,
-    );
-  }
-  if (warn.length > 0) {
-    parts.push(
-      sectionLabel("Warning", warn.length, "warn"),
-      `<div class="card alert warn">${warn.map((item) => notifRow(item, false)).join("")}</div>`,
-    );
+  for (const [label, lvl, items] of [["Critical", "crit", crit], ["Warning", "warn", warn]]) {
+    if (items.length > 0) {
+      parts.push(
+        sectionLabel(label, items.length, lvl),
+        `<div class="card alert ${lvl}">${items.map((item) => notifRow(item, false)).join("")}</div>`,
+      );
+    }
   }
 
   if (active.length === 0 && dismissed.length > 0 && !term) {
     parts.push(`<div class="card notif-caught-up">
       <span class="clear-badge sm" aria-hidden="true">${ICONS.check}</span>
-      <span class="caught-up-txt"><b>All caught up</b><span>${dismissed.length} acknowledged ${dismissed.length === 1 ? "item" : "items"} below</span></span>
+      <span class="caught-up-txt"><b>All caught up</b><span>${plural(dismissed.length, "acknowledged item")} below</span></span>
     </div>`);
   } else if (crit.length === 0 && warn.length === 0 && active.length > 0) {
     const emptyMsg = term
@@ -448,7 +449,7 @@ export function notificationsPage(nav, active, dismissed) {
       : sev === "crit"
         ? "No critical notifications."
         : "No warning notifications.";
-    parts.push(`<div class="card"><p class="wait">${emptyMsg}</p></div>`);
+    parts.push(messageCard(emptyMsg));
   }
 
   if (shownDismissed.length > 0) {
@@ -458,7 +459,7 @@ export function notificationsPage(nav, active, dismissed) {
       `<div class="card notif-muted">${shownDismissed.map((item) => notifRow(item, true)).join("")}</div>`,
     );
   } else if (term && crit.length === 0 && warn.length === 0 && active.length === 0) {
-    parts.push(`<div class="card"><p class="wait">No notifications match “${escapeHtml(term)}”.</p></div>`);
+    parts.push(messageCard(`No notifications match “${escapeHtml(term)}”.`));
   }
 
   return parts.join("");
@@ -501,27 +502,34 @@ function clusterCard(server) {
     ${dot(lvl)}<b>${escapeHtml(displayName(name))}</b><span class="ctx">${escapeHtml(context)}</span>${ICONS.chev}</button>`;
   const error = errorOf(name);
   if (error) {
-    const login = needsLogin(name) ? `<div class="actions pad">${loginButton(name)}</div>` : "";
-    return `<div class="card">${head}<p class="err">${escapeHtml(error)}</p>${login}</div>`;
+    return `<div class="card">${head}<p class="err">${escapeHtml(error)}</p>${loginActions(name)}</div>`;
   }
   const metrics = metricsOf(name);
   if (!metrics) {
-    return `<div class="card">${head}<p class="wait">Waiting for the first poll…</p></div>`;
+    return `<div class="card">${head}<p class="wait">${FIRST_POLL}</p></div>`;
   }
   const nodeBlock = hasCapacity(metrics)
-    ? `<div class="gauges">${clusterRings(metrics)}</div>
+    ? `<div class="gauges">${clusterTotals(metrics).map(ring).join("")}</div>
     ${nodeStrip(name, metrics.nodes)}`
     : "";
-  const emptyNsText = metrics.namespace_list_forbidden
-    ? "Cannot list namespaces (403); add namespaces manually."
-    : "No accessible namespaces found.";
   const nsBlock = metrics.namespaces.length > 0
     ? `<div class="list">${nsColumns("Pods")}${metrics.namespaces.map((ns) => nsRow(name, ns, false)).join("")}</div>`
-    : `<p class="wait">${emptyNsText}</p>`;
+    : `<p class="wait">${noNamespaces(metrics)}</p>`;
   return `<div class="card">${head}
     ${nodeBlock}
     ${nsBlock}
   </div>`;
+}
+
+function noNamespaces(metrics) {
+  return metrics.namespace_list_forbidden
+    ? "Cannot list namespaces (403); add namespaces manually."
+    : "No accessible namespaces found.";
+}
+
+/** The way out of an expired login; nothing when that is not why `name` is offline. */
+function loginActions(name) {
+  return needsLogin(name) ? `<div class="actions pad">${loginButton(name)}</div>` : "";
 }
 
 /** Runs the cluster's credential plugin, which may open the browser to sign in. */
@@ -531,32 +539,32 @@ function loginButton(name) {
   return `<button class="pill primary" data-action="login" data-cluster="${escapeHtml(name)}"${busy ? " disabled" : ""}>${label}</button>`;
 }
 
-function clusterRings(metrics) {
-  const req = metrics.requested;
-  const allocatable = allocatableOf(metrics.nodes);
-  const cpuCaption = allocatable ? cpuCapacity(metrics.cpu_millicores, allocatable.cpu) : cores(metrics.cpu_millicores);
-  const memCaption = allocatable ? capacity(metrics.memory_bytes, allocatable.mem) : bytesShort(metrics.memory_bytes);
-  const diskCaption = metrics.disk.capacity_bytes > 0
-    ? capacity(metrics.disk.used_bytes, metrics.disk.capacity_bytes)
-    : "no stats";
+/** A cluster's totals: in use of what its nodes allocate, with what its pods reserve. */
+function clusterTotals(metrics) {
+  const { allocatable, disk, requested } = metrics;
+  const { cpu_millicores: cpu, memory_bytes: memory } = metrics;
   return [
-    ring("CPU", metrics.cpu_percent, req?.cpu_percent ?? null, cpuCaption),
-    ring("MEM", metrics.memory_percent, req?.memory_percent ?? null, memCaption),
-    ring("DISK", metrics.disk_percent, null, diskCaption),
-  ].join("");
-}
-
-/** Allocatable summed over the nodes that report it, as the backend does. */
-function allocatableOf(nodes) {
-  let cpu = 0;
-  let mem = 0;
-  for (const node of nodes) {
-    if (node.allocatable) {
-      cpu += node.allocatable.cpu_millicores;
-      mem += node.allocatable.memory_bytes;
-    }
-  }
-  return cpu > 0 ? { cpu, mem } : null;
+    {
+      label: "CPU",
+      series: "cpu",
+      percent: metrics.cpu_percent,
+      requested: requested?.cpu_percent,
+      caption: allocatable?.cpu_millicores > 0 ? cpuCapacity(cpu, allocatable.cpu_millicores) : cores(cpu),
+    },
+    {
+      label: "MEM",
+      series: "mem",
+      percent: metrics.memory_percent,
+      requested: requested?.memory_percent,
+      caption: allocatable?.memory_bytes > 0 ? capacity(memory, allocatable.memory_bytes) : bytesShort(memory),
+    },
+    {
+      label: "DISK",
+      series: "disk",
+      percent: metrics.disk_percent,
+      caption: disk.capacity_bytes > 0 ? diskText(disk) : "no stats",
+    },
+  ];
 }
 
 function nodeStrip(cluster, nodes) {
@@ -579,34 +587,39 @@ function nsColumns(first) {
   return `<div class="cols ns-grid"><span></span><span class="label l">Namespace</span><span class="label">${first}</span><span class="label">CPU</span><span class="label">Mem</span><span></span></div>`;
 }
 
-function nsTotals(ns) {
+/**
+ * What a namespace's listed pods add up to. CPU and memory are null when the
+ * pods, or the metrics of all that run, could not be read; `disk` is null
+ * when no volume reports usage.
+ */
+function nsTotals(cluster, ns) {
   const pods = ns.pods ?? [];
-  let mc = 0;
-  let mem = 0;
-  // By claim: pods can share one.
-  const claims = new Map();
-  for (const pod of pods) {
-    mc += pod.usage?.cpu_millicores ?? 0;
-    mem += pod.usage?.memory_bytes ?? 0;
-    for (const volume of pod.volumes ?? []) {
-      claims.set(volume.claim, volume.usage?.used_bytes ?? null);
-    }
-  }
-  const known = [...claims.values()].filter((used) => used !== null);
-  const disk = known.length > 0 ? known.reduce((sum, used) => sum + used, 0) : null;
+  const usages = pods.map((pod) => pod.usage).filter(Boolean);
   const running = pods.filter((p) => p.status === "Running").length;
-  return { count: pods.length, running, mc, mem, disk, hasVolumes: claims.size > 0 };
+  const known = Boolean(ns.pods) && (usages.length > 0 || running === 0);
+  const sum = (values) => values.reduce((total, value) => total + value, 0);
+  const volumes = pods.flatMap((pod) => pod.volumes ?? []);
+  // By claim: pods can share one.
+  const used = new Map(volumes.filter((v) => v.usage).map((v) => [v.claim, v.usage.used_bytes]));
+  return {
+    count: pods.length,
+    running,
+    restarting: pods.filter((p) => recentlyRestarted(podKey(cluster, ns.name, p.name))).length,
+    cpu: known ? sum(usages.map((u) => u.cpu_millicores)) : null,
+    memory: known ? sum(usages.map((u) => u.memory_bytes)) : null,
+    disk: used.size > 0 ? sum([...used.values()]) : null,
+    hasVolumes: volumes.length > 0,
+  };
 }
 
 function nsRow(cluster, ns, readyColumn) {
-  const t = nsTotals(ns);
-  const restarting = (ns.pods ?? []).filter((p) => recentlyRestarted(podKey(cluster, ns.name, p.name))).length;
-  const tag = restarting > 0 ? `<span class="tag warn" title="${restarting} restarted in the last hour">↻ ${restarting}</span>` : "";
-  const first = readyColumn ? `${t.running}/${t.count}` : String(t.count);
-  return `<button class="row ns-grid" data-action="namespace" data-cluster="${escapeHtml(cluster)}" data-namespace="${escapeHtml(ns.name)}">
+  const t = nsTotals(cluster, ns);
+  const tag = t.restarting > 0 ? `<span class="tag warn" title="${t.restarting} restarted in the last hour">↻ ${t.restarting}</span>` : "";
+  const first = readyColumn ? `${t.running}/${t.count}` : t.count;
+  return `<button class="row ns-grid" data-action="namespace" ${namespaceData(cluster, ns.name)}>
     ${dot(ns.pods || hasResources(ns) ? namespaceLevel(cluster, ns) : "idle")}
     <span class="name">${escapeHtml(ns.name)}${tag}</span>
-    <span class="r num">${ns.pods ? first : "–"}</span><span class="r num">${cores(t.mc)}</span><span class="r num">${bytesShort(t.mem)}</span>${ICONS.chev}</button>`;
+    <span class="r num">${ns.pods ? first : "–"}</span><span class="r num">${orDash(t.cpu, cores)}</span><span class="r num">${orDash(t.memory, bytesShort)}</span>${ICONS.chev}</button>`;
 }
 
 function hostCard(server) {
@@ -620,7 +633,7 @@ function hostCard(server) {
   }
   const m = metricsOf(name);
   if (!m) {
-    return `<div class="card">${head}<p class="wait">Waiting for the first poll…</p></div>`;
+    return `<div class="card">${head}<p class="wait">${FIRST_POLL}</p></div>`;
   }
   const stat = (label, pct) => `<div class="hs"><div class="hs-top"><span class="label">${label}</span><span class="num">${percentText(pct)}%</span></div>${micro(pct)}</div>`;
   const net = m.net
@@ -653,58 +666,52 @@ export function clusterPage(nav) {
   }
   const metrics = metricsOf(name);
   if (!metrics) {
-    return `<div class="card"><p class="wait">Waiting for the first poll…</p></div>`;
+    return messageCard(FIRST_POLL);
   }
-  const term = (nav.filter ?? "").trim().toLowerCase();
+  const term = filterTerm(nav);
+  const namespaces = metrics.namespaces.filter((ns) => matches(term, ns.name));
   if (!hasCapacity(metrics)) {
-    const filteredNs = term
-      ? metrics.namespaces.filter((ns) => ns.name.toLowerCase().includes(term))
-      : metrics.namespaces;
-    return `<div class="card"><p class="wait">No access to nodes: showing namespaces only.</p></div>
-      ${namespaceList(name, filteredNs, term)}`;
+    return `${messageCard("No access to nodes: showing namespaces only.")}
+      ${namespaceList(name, namespaces, term)}`;
   }
   const nodesTab = nav.tab !== "namespaces";
-  const filteredNodes = term
-    ? metrics.nodes.filter((n) => matchesNode(n, term))
-    : metrics.nodes;
-  const filteredNs = term
-    ? metrics.namespaces.filter((ns) => ns.name.toLowerCase().includes(term))
-    : metrics.namespaces;
-  const seg = `<div class="seg" role="group" aria-label="Cluster view">
-    <button data-action="tab" data-tab="nodes" aria-pressed="${nodesTab}">Nodes <span class="n">${nodesTab ? filteredNodes.length : metrics.nodes.length}</span></button>
-    <button data-action="tab" data-tab="namespaces" aria-pressed="${!nodesTab}">Namespaces <span class="n">${nodesTab ? metrics.namespaces.length : filteredNs.length}</span></button>
-  </div>`;
-  const body = nodesTab ? nodeList(name, filteredNodes, nav.open, term) : namespaceList(name, filteredNs, term);
+  const nodes = metrics.nodes.filter((n) => matchesNode(n, term));
+  const seg = segments("Cluster view", [
+    {
+      data: 'data-action="tab" data-tab="nodes"',
+      label: "Nodes",
+      count: (nodesTab ? nodes : metrics.nodes).length,
+      on: nodesTab,
+    },
+    {
+      data: 'data-action="tab" data-tab="namespaces"',
+      label: "Namespaces",
+      count: (nodesTab ? metrics.namespaces : namespaces).length,
+      on: !nodesTab,
+    },
+  ]);
+  const body = nodesTab ? nodeList(name, nodes, nav.open, term) : namespaceList(name, namespaces, term);
   return `<div class="card"><div class="tele">${telemetry(name, metrics)}</div></div>${seg}${body}`;
 }
 
 function matchesNode(node, term) {
-  return node.name.toLowerCase().includes(term)
-    || node.roles.some((r) => r.toLowerCase().includes(term))
-    || node.problems.some((p) => p.toLowerCase().includes(term))
-    || (node.kubelet_version ?? "").toLowerCase().includes(term);
+  return matches(term, node.name, node.kubelet_version, ...node.roles, ...node.problems);
 }
 
 function telemetry(name, metrics) {
-  const history = state.history.get(name) ?? { cpu: [], mem: [], disk: [] };
-  const allocatable = allocatableOf(metrics.nodes);
-  const req = metrics.requested;
-  const rows = [
-    ["CPU", metrics.cpu_percent, history.cpu, allocatable ? cpuCapacity(metrics.cpu_millicores, allocatable.cpu) : cores(metrics.cpu_millicores), req?.cpu_percent],
-    ["MEM", metrics.memory_percent, history.mem, allocatable ? capacity(metrics.memory_bytes, allocatable.mem) : bytesShort(metrics.memory_bytes), req?.memory_percent],
-    ["DISK", metrics.disk_percent, history.disk, metrics.disk.capacity_bytes > 0 ? capacity(metrics.disk.used_bytes, metrics.disk.capacity_bytes) : "no stats", null],
-  ];
-  return rows.map(([label, pct, series, caption, requested]) => {
-    const color = level(pct) === "ok" ? "" : ` style="color:${LEVEL_COLOR[level(pct)]}"`;
+  const history = state.history.get(name);
+  return clusterTotals(metrics).map(({ label, series, percent, requested, caption }) => {
+    const lvl = level(percent);
+    const color = lvl === "ok" ? "" : ` style="color:${LEVEL_COLOR[lvl]}"`;
     const reqLine = requested == null ? "" : `<span>${Math.round(requested)}% requested</span>`;
-    return `<div class="t-row"><span class="label">${label}</span>${spark(series, pct, `${label}`)}
-      <span class="t-val"><b${color}>${percentText(pct)}%</b><span>${caption}</span>${reqLine}</span></div>`;
+    return `<div class="t-row"><span class="label">${label}</span>${spark(history?.[series], percent, label)}
+      <span class="t-val"><b${color}>${percentText(percent)}%</b><span>${caption}</span>${reqLine}</span></div>`;
   }).join("");
 }
 
 function nodeList(cluster, nodes, open, term = "") {
   if (nodes.length === 0 && term) {
-    return `<div class="card"><p class="wait">No nodes match “${escapeHtml(term)}”.</p></div>`;
+    return messageCard(`No nodes match “${escapeHtml(term)}”.`);
   }
   const rows = nodes.map((node) => {
     const expanded = open === node.name;
@@ -766,19 +773,11 @@ function usageBars(usage, disk, what) {
 }
 
 function namespaceList(cluster, namespaces, term = "") {
-  const metrics = metricsOf(cluster);
-  const listForbidden = Boolean(metrics?.namespace_list_forbidden);
-  const emptyText = term
-    ? `No namespaces match “${escapeHtml(term)}”.`
-    : listForbidden
-      ? "Cannot list namespaces (403); add namespaces manually."
-      : "No accessible namespaces found.";
+  const emptyText = term ? `No namespaces match “${escapeHtml(term)}”.` : noNamespaces(metricsOf(cluster));
   const card = namespaces.length > 0
     ? `<div class="card"><div class="list lead">${nsColumns("Ready")}${namespaces.map((ns) => nsRow(cluster, ns, true)).join("")}</div></div>`
-    : `<div class="card"><p class="wait">${emptyText}</p></div>`;
-  const unfilteredCount = metrics?.namespaces?.length ?? 0;
-  const showManualAdd = !isAutoDiscover(cluster) || listForbidden || unfilteredCount === 0;
-  const footer = showManualAdd
+    : messageCard(emptyText);
+  const footer = addsNamespaces(cluster)
     ? `<button class="ghost" data-action="watch" data-cluster="${escapeHtml(cluster)}">+ Watch another namespace</button>`
     : '<p class="hint auto-note">Auto-discovering all allowed namespaces</p>';
   return `${card}${footer}`;
@@ -790,128 +789,106 @@ export function namespaceTop(nav) {
   return subTop({
     title: nav.namespace,
     sub: `${displayName(nav.cluster)} · namespace`,
-    action: moreButton("menu-namespace", `data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}"`),
+    action: moreButton("menu-namespace", namespaceData(nav.cluster, nav.namespace)),
   });
 }
 
 export function namespacePage(nav) {
-  const metrics = metricsOf(nav.cluster);
-  const ns = metrics?.namespaces.find((n) => n.name === nav.namespace);
+  const ns = namespaceOf(nav.cluster, nav.namespace);
   const error = errorOf(nav.cluster);
   if (error) {
-    const login = needsLogin(nav.cluster) ? `<div class="actions pad">${loginButton(nav.cluster)}</div>` : "";
-    return `<div class="card"><p class="err big">${escapeHtml(error)}</p>${login}</div>`;
+    return `<div class="card"><p class="err big">${escapeHtml(error)}</p>${loginActions(nav.cluster)}</div>`;
   }
   if (!ns) {
-    return `<div class="card"><p class="wait">Waiting for the first poll…</p></div>`;
+    return messageCard(FIRST_POLL);
   }
-  const t = nsTotals(ns);
-  const restarting = (ns.pods ?? []).filter((p) => recentlyRestarted(podKey(nav.cluster, ns.name, p.name))).length;
+  const t = nsTotals(nav.cluster, ns);
   const summary = `<div class="card summary">
-    <div><span class="label">Running</span><b>${t.running}</b></div>
-    <div><span class="label">Restarts</span><b class="${restarting ? "warn" : ""}">${restarting}</b></div>
-    <div><span class="label">CPU</span><b>${cores(t.mc)}</b></div>
-    <div><span class="label">Mem</span><b>${bytesShort(t.mem)}</b></div>
-    ${t.hasVolumes ? `<div><span class="label">Disk</span><b>${t.disk === null ? "–" : bytesShort(t.disk)}</b></div>` : ""}
+    <div><span class="label">Running</span><b>${ns.pods ? t.running : "–"}</b></div>
+    <div><span class="label">Restarts</span><b class="${t.restarting ? "warn" : ""}">${ns.pods ? t.restarting : "–"}</b></div>
+    <div><span class="label">CPU</span><b>${orDash(t.cpu, cores)}</b></div>
+    <div><span class="label">Mem</span><b>${orDash(t.memory, bytesShort)}</b></div>
+    ${t.hasVolumes ? `<div><span class="label">Disk</span><b>${orDash(t.disk, bytesShort)}</b></div>` : ""}
   </div>`;
   const stale = ns.stale ? '<p class="note">Pods could not be listed this poll; showing the last list.</p>' : "";
-  const withRes = hasResources(ns);
-  const defaultToRes = ns.pods === null && withRes && nav.tab !== "pods";
-  const resourcesTab = withRes && (nav.tab === "resources" || defaultToRes);
-  const podsCount = ns.pods === null ? "–" : String(t.count);
-  const seg = withRes
-    ? `<div class="seg" role="group" aria-label="Namespace view">
-        <button data-action="tab" data-tab="pods" aria-pressed="${!resourcesTab}">Pods <span class="n">${podsCount}</span></button>
-        <button data-action="tab" data-tab="resources" aria-pressed="${resourcesTab}">Resources <span class="n">${resourceCount(ns)}</span></button>
-      </div>`
+  const resourcesTab = showsResources(ns, nav.tab);
+  const seg = hasResources(ns)
+    ? segments("Namespace view", [
+      { data: 'data-action="tab" data-tab="pods"', label: "Pods", count: ns.pods ? t.count : "–", on: !resourcesTab },
+      { data: 'data-action="tab" data-tab="resources"', label: "Resources", count: resourceCount(ns), on: resourcesTab },
+    ])
     : "";
-  const term = (nav.filter ?? "").trim().toLowerCase();
+  const term = filterTerm(nav);
   const hidden = hiddenOf(nav.cluster, nav.namespace).length;
   const hiddenButton = hidden > 0
-    ? `<button class="ghost" data-action="hidden" data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}">${hidden} hidden ${hidden === 1 ? "workload" : "workloads"}</button>`
+    ? `<button class="ghost" data-action="hidden" ${namespaceData(nav.cluster, nav.namespace)}>${plural(hidden, "hidden workload")}</button>`
     : "";
   if (resourcesTab) {
     return `${summary}${seg}${resourcesView(ns.resources, term)}${hiddenButton}`;
   }
-  const filteredPods = Array.isArray(ns.pods) && term
-    ? ns.pods.filter((p) => matchesPod(p, term))
-    : ns.pods;
-  const groups = workloads(filteredPods);
-  const emptyPods = ns.pods === null
+  const groups = workloads(ns.pods?.filter((p) => matchesPod(p, term)));
+  const emptyPods = !ns.pods
     ? "Pods could not be listed in this namespace."
     : term
       ? `No pods match “${escapeHtml(term)}”.`
       : "No pods to show in this namespace.";
   const body = groups.length > 0
     ? groups.map((group) => workloadCard(nav, group, t.hasVolumes)).join("")
-    : `<div class="card"><p class="wait">${emptyPods}</p></div>`;
+    : messageCard(emptyPods);
   return `${summary}${seg}${stale}${body}${hiddenButton}`;
 }
 
 function matchesPod(pod, term) {
-  return pod.name.toLowerCase().includes(term)
-    || pod.workload.name.toLowerCase().includes(term)
-    || pod.workload.kind.toLowerCase().includes(term)
-    || (pod.status ?? "").toLowerCase().includes(term)
-    || (pod.node ?? "").toLowerCase().includes(term);
+  return matches(term, pod.name, pod.workload.name, pod.workload.kind, pod.status, pod.node);
 }
 
-function resourcesView(res, term = "") {
-  const match = (s) => !term || s.toLowerCase().includes(term);
-  const wlList = (res.workloads ?? []).filter((w) => match(w.name) || match(w.kind));
-  const svcList = (res.services ?? []).filter((s) => match(s.name) || match(s.kind));
-  const pvcList = (res.pvcs ?? []).filter((p) => match(p.name) || match(p.phase));
-  const parts = [];
-  if (wlList.length > 0) {
-    const rows = wlList.map((w) => {
-      const lvl = workloadLevel(w);
-      const status = w.kind === "CronJob"
-        ? (w.suspended ? "suspended" : `${w.ready} active`)
-        : `${w.ready}/${w.desired}`;
-      const tone = lvl === "ok" ? "" : ` ${lvl}`;
-      return `<div class="row static res-wl-grid">${dot(lvl)}<span class="kind" title="${escapeHtml(w.kind)}">${escapeHtml(kindBadge(w.kind))}</span>
-        <span class="name m" title="${escapeHtml(w.name)}">${escapeHtml(w.name)}</span>
-        <span class="r num${tone}">${escapeHtml(status)}</span></div>`;
-    });
-    parts.push(
-      sectionLabel("Workloads", wlList.length),
-      `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
-    );
-  }
-  if (svcList.length > 0) {
-    const rows = svcList.map((svc) => {
-      const ports = svc.ports?.length ? svc.ports.slice(0, 2).join(", ") : "–";
-      const allPorts = svc.ports?.join(", ") ?? "";
-      return `<div class="row static res-svc-grid"><span class="name m" title="${escapeHtml(svc.name)}">${escapeHtml(svc.name)}</span>
-        <span class="chip">${escapeHtml(svc.kind)}</span>
-        <span class="r num" title="${escapeHtml(allPorts)}">${escapeHtml(ports)}</span></div>`;
-    });
-    parts.push(
-      sectionLabel("Services", svcList.length),
-      `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
-    );
-  }
-  if (pvcList.length > 0) {
-    const rows = pvcList.map((pvc) => {
-      const lvl = pvcLevel(pvc);
-      const tone = lvl === "ok" ? "" : ` ${lvl}`;
-      return `<div class="row static res-pvc-grid">${dot(lvl)}<span class="name m" title="${escapeHtml(pvc.name)}">${escapeHtml(pvc.name)}</span>
-        <span class="r num">${escapeHtml(pvc.capacity ?? "–")}</span>
-        ${percentCell(pvc.usage ? fullPercent(pvc.usage) : null, diskText(pvc.usage))}
-        <span class="r num${tone}">${escapeHtml(pvc.phase)}</span></div>`;
-    });
-    parts.push(
-      sectionLabel("Volumes", pvcList.length),
-      `<div class="card"><div class="list lead">${rows.join("")}</div></div>`,
-    );
-  }
-  if (res.configmaps != null && !term) {
-    parts.push(`<div class="card"><div class="srow"><span class="label">ConfigMaps</span><span class="num">${res.configmaps}</span></div></div>`);
-  }
-  if (parts.length === 0 && term) {
-    return `<div class="card"><p class="wait">No resources match “${escapeHtml(term)}”.</p></div>`;
-  }
-  return parts.join("");
+/** A coloured class for a level that needs a look; nothing for "ok". */
+const tone = (lvl) => (lvl === "ok" ? "" : ` ${lvl}`);
+
+function resourceName(name) {
+  return `<span class="name m" title="${escapeHtml(name)}">${escapeHtml(name)}</span>`;
+}
+
+function workloadSummaryRow(w) {
+  const lvl = workloadLevel(w);
+  const jobs = w.suspended ? "suspended" : `${w.ready} active`;
+  const status = w.kind === "CronJob" ? jobs : `${w.ready}/${w.desired}`;
+  return `<div class="row static res-wl-grid">${dot(lvl)}<span class="kind" title="${escapeHtml(w.kind)}">${escapeHtml(kindBadge(w.kind))}</span>
+    ${resourceName(w.name)}<span class="r num${tone(lvl)}">${status}</span></div>`;
+}
+
+function serviceRow(svc) {
+  const ports = svc.ports ?? [];
+  return `<div class="row static res-svc-grid">${resourceName(svc.name)}
+    <span class="chip">${escapeHtml(svc.kind)}</span>
+    <span class="r num" title="${escapeHtml(ports.join(", "))}">${escapeHtml(ports.slice(0, 2).join(", ") || "–")}</span></div>`;
+}
+
+function pvcRow(pvc) {
+  const lvl = pvcLevel(pvc);
+  return `<div class="row static res-pvc-grid">${dot(lvl)}${resourceName(pvc.name)}
+    <span class="r num">${escapeHtml(pvc.capacity ?? "–")}</span>
+    ${percentCell(pvc.usage ? fullPercent(pvc.usage) : null, diskText(pvc.usage))}
+    <span class="r num${tone(lvl)}">${escapeHtml(pvc.phase)}</span></div>`;
+}
+
+function resourcesView(res, term) {
+  const section = (title, items, texts, row) => {
+    const shown = (items ?? []).filter((item) => matches(term, ...texts(item)));
+    return shown.length > 0
+      ? `${sectionLabel(title, shown.length)}<div class="card"><div class="list lead">${shown.map(row).join("")}</div></div>`
+      : "";
+  };
+  const configmaps = res.configmaps != null && !term
+    ? `<div class="card"><div class="srow"><span class="label">ConfigMaps</span><span class="num">${res.configmaps}</span></div></div>`
+    : "";
+  const html = [
+    section("Workloads", res.workloads, (w) => [w.name, w.kind], workloadSummaryRow),
+    section("Services", res.services, (s) => [s.name, s.kind], serviceRow),
+    section("Volumes", res.pvcs, (p) => [p.name, p.phase], pvcRow),
+    configmaps,
+  ].join("");
+  return html || messageCard(`No resources match “${escapeHtml(term)}”.`);
 }
 
 /** One workload's pods. `disk` adds the volume column, for the whole namespace at once so cards line up. */
@@ -954,8 +931,8 @@ function podRow(nav, group, pod, disk) {
   return `<div class="item"><button class="row pod-grid${disk ? " disk" : ""}" data-action="toggle" data-key="${escapeHtml(pod.name)}" aria-expanded="${expanded}">
     ${dot(lvl)}<span class="name m" title="${escapeHtml(pod.name)}">${escapeHtml(middle(podLabel(group, pod), restarts ? 18 : 22))}${restarts}</span>
     <span class="age">${age(pod.start_time)}</span>
-    <span class="r num">${pod.usage ? cores(pod.usage.cpu_millicores) : "–"}</span>
-    <span class="r num">${pod.usage ? bytesShort(pod.usage.memory_bytes) : "–"}</span>
+    <span class="r num">${orDash(pod.usage?.cpu_millicores, cores)}</span>
+    <span class="r num">${orDash(pod.usage?.memory_bytes, bytesShort)}</span>
     ${disk ? percentCell(podDiskPercent(pod), volumeLines(pod).join("\n") || "no volumes") : ""}</button>
     ${expanded ? podDetail(nav, pod) : ""}</div>`;
 }
@@ -974,15 +951,13 @@ function podDetail(nav, pod) {
     `<dt>Pod</dt><dd>${escapeHtml(pod.name)}</dd>`,
   ].join("");
   const event = pod.last_event ? `<div class="event">● ${escapeHtml(pod.last_event)}</div>` : "";
-  const ids = `data-cluster="${escapeHtml(nav.cluster)}" data-namespace="${escapeHtml(nav.namespace)}"`;
+  const ids = namespaceData(nav.cluster, nav.namespace);
+  const logs = `data-action="logs" ${ids} data-pod="${escapeHtml(pod.name)}"`;
   const hasPrevious = pod.restart_count > 0 || pod.status === "CrashLoopBackOff";
-  const prevBtn = hasPrevious
-    ? `<button class="pill" data-action="logs" ${ids} data-pod="${escapeHtml(pod.name)}" data-previous="true">Prev logs</button>`
-    : "";
   return `<div class="detail">${bars}<dl class="kv">${rows}</dl>${event}
     <div class="actions">
-      <button class="pill primary" data-action="logs" ${ids} data-pod="${escapeHtml(pod.name)}">Logs</button>
-      ${prevBtn}
+      <button class="pill primary" ${logs}>Logs</button>
+      ${hasPrevious ? `<button class="pill" ${logs} data-previous="true">Prev logs</button>` : ""}
       <button class="pill" data-action="hide" ${ids} data-kind="${escapeHtml(pod.workload.kind)}" data-workload="${escapeHtml(pod.workload.name)}">Hide ${escapeHtml(pod.workload.kind.toLowerCase())}</button>
     </div></div>`;
 }

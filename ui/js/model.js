@@ -1,7 +1,7 @@
 // App state and everything derived from it: per-card history, restart
 // tracking, health levels, and notifications. No DOM here.
 
-import { fullPercent, level, setThresholds, worse } from "./format.js";
+import { downloadSize, fullPercent, level, setThresholds, worse } from "./format.js";
 
 const HISTORY_MAX = 20;
 
@@ -9,7 +9,7 @@ const HISTORY_MAX = 20;
 const RECENT_RESTART_MS = 60 * 60 * 1000;
 
 /** Pod statuses that mean the pod is not doing its job. */
-export const FAILED_STATUSES = new Set([
+const FAILED_STATUSES = new Set([
   "CrashLoopBackOff",
   "ImagePullBackOff",
   "ErrImagePull",
@@ -126,6 +126,27 @@ export function resourceCount(ns) {
     + (r.configmaps ?? 0);
 }
 
+/**
+ * Whether a namespace page shows its resources rather than its pods: when
+ * asked to by `tab`, or when the pods cannot be listed.
+ */
+export function showsResources(ns, tab) {
+  return hasResources(ns) && (tab === "resources" || (!ns.pods && tab !== "pods"));
+}
+
+/** The report of one namespace of `cluster`, or null. */
+export function namespaceOf(cluster, namespace) {
+  return metricsOf(cluster)?.namespaces?.find((ns) => ns.name === namespace) ?? null;
+}
+
+/** Whether namespaces are added to `cluster` by hand: it finds none by itself. */
+export function addsNamespaces(cluster) {
+  const metrics = metricsOf(cluster);
+  return !isAutoDiscover(cluster)
+    || Boolean(metrics?.namespace_list_forbidden)
+    || metrics?.namespaces?.length === 0;
+}
+
 export function podKey(cluster, namespace, pod) {
   return `${cluster}/${namespace}/${pod}`;
 }
@@ -146,10 +167,7 @@ export function ingestMetrics(update) {
     }
     const next = filtered(keepListedPods(report, previous.get(report.name)), server);
     reports.set(report.name, next);
-    if (next.status !== "online") {
-      continue;
-    }
-    if (server.type !== "k8s") {
+    if (next.status !== "online" || server.type !== "k8s") {
       continue;
     }
     // Only cluster totals are drawn as history.
@@ -209,13 +227,56 @@ export function updatePhase() {
   return state.update?.state ?? null;
 }
 
+/**
+ * How far an update being installed is, as a bar: `{ percent, indeterminate }`,
+ * or null while none is.
+ */
+export function updateProgress(phase) {
+  if (phase?.status === "downloading") {
+    const percent = updateProgressPercent(phase.downloaded, phase.total);
+    return { percent: percent ?? 28, indeterminate: percent === null };
+  }
+  if (phase?.status === "installing") {
+    return { percent: 36, indeterminate: true };
+  }
+  return phase?.status === "restarting" ? { percent: 100, indeterminate: false } : null;
+}
+
+/** "50% · 5.0 MB / 10.0 MB", as much of it as is known; "" before the first byte. */
+export function downloadDetail({ downloaded, total }) {
+  const percent = updateProgressPercent(downloaded, total);
+  if (percent !== null) {
+    return `${percent}% · ${downloadSize(downloaded)} / ${downloadSize(total)}`;
+  }
+  return downloaded > 0 ? downloadSize(downloaded) : "";
+}
+
+/** What an update phase says in one line, or "" when there is nothing to say. */
+export function updateMessage(phase) {
+  switch (phase.status) {
+    case "checking":
+      return "Checking GitHub Releases…";
+    case "up_to_date":
+      return "You’re on the latest version.";
+    case "available":
+      return `Version v${phase.version} is available${phase.pub_date ? ` (${phase.pub_date})` : ""}.`;
+    case "downloading":
+      return `Downloading v${phase.version}… ${downloadDetail(phase)}`.trim();
+    case "installing":
+      return `Installing v${phase.version}… Replacing application bundle.`;
+    case "restarting":
+      return `Restarting into Observer Ward v${phase.version}…`;
+    case "error":
+      return phase.message || "Update check failed.";
+    default:
+      return "";
+  }
+}
+
 /** Whether a newer release is available, downloading, installing, or restarting. */
 export function hasAvailableUpdate() {
-  const status = updatePhase()?.status;
-  return status === "available"
-    || status === "downloading"
-    || status === "installing"
-    || status === "restarting";
+  const phase = updatePhase();
+  return phase?.status === "available" || updateProgress(phase) !== null;
 }
 
 /** Whether the overview update banner should be visible. */
@@ -224,11 +285,7 @@ export function showUpdateBanner() {
   if (!phase) {
     return false;
   }
-  if (
-    phase.status === "downloading"
-    || phase.status === "installing"
-    || phase.status === "restarting"
-  ) {
+  if (updateProgress(phase)) {
     return true;
   }
   if (phase.status === "error") {
@@ -303,9 +360,6 @@ function filtered(report, server) {
 }
 
 function record(key, usage) {
-  if (!usage) {
-    return;
-  }
   const h = state.history.get(key) ?? { cpu: [], mem: [], disk: [] };
   push(h.cpu, usage.cpu_percent);
   push(h.mem, usage.memory_percent);
@@ -582,48 +636,7 @@ function clusterAttention(cluster) {
   if (!metrics) {
     return [];
   }
-  const label = displayName(cluster);
-  const scope = { server: cluster };
-  const items = [];
-  for (const node of metrics.nodes ?? []) {
-    const go = { page: "cluster", cluster, tab: "nodes", open: node.name };
-    if (!node.ready) {
-      items.push({
-        id: `node-ready:${cluster}/${node.name}`,
-        scope,
-        category: "Node",
-        level: "crit",
-        icon: "!",
-        title: `${node.name} is not ready`,
-        detail: label,
-        go,
-      });
-    } else if (node.problems.length > 0) {
-      const problems = node.problems.join(", ");
-      const problemKey = [...node.problems].sort().join(",");
-      items.push({
-        id: `node-problems:${cluster}/${node.name}:${problemKey}`,
-        scope,
-        category: "Node",
-        level: "crit",
-        icon: "!",
-        title: `${node.name}: ${problems}`,
-        detail: label,
-        go,
-      });
-    } else if (usageLevel(nodeUsage(node)) === "crit") {
-      items.push({
-        id: `node-usage:${cluster}/${node.name}`,
-        scope,
-        category: "Node",
-        level: "crit",
-        icon: "▲",
-        title: `${node.name} is near capacity`,
-        detail: `${label} · ${hottest(nodeUsage(node))}`,
-        go,
-      });
-    }
-  }
+  const items = (metrics.nodes ?? []).map((node) => nodeAttention(cluster, node)).filter(Boolean);
   for (const ns of metrics.namespaces) {
     for (const pod of ns.pods ?? []) {
       const item = podAttention(cluster, ns.name, pod);
@@ -634,6 +647,33 @@ function clusterAttention(cluster) {
     items.push(...resourceAttention(cluster, ns));
   }
   return items;
+}
+
+function nodeAttention(cluster, node) {
+  const label = displayName(cluster);
+  const issue = {
+    scope: { server: cluster },
+    category: "Node",
+    level: "crit",
+    icon: "!",
+    detail: label,
+    go: { page: "cluster", cluster, tab: "nodes", open: node.name },
+  };
+  const id = `${cluster}/${node.name}`;
+  if (!node.ready) {
+    return { ...issue, id: `node-ready:${id}`, title: `${node.name} is not ready` };
+  }
+  if (node.problems.length > 0) {
+    return {
+      ...issue,
+      id: `node-problems:${id}:${[...node.problems].sort().join(",")}`,
+      title: `${node.name}: ${node.problems.join(", ")}`,
+    };
+  }
+  const usage = nodeUsage(node);
+  return usageLevel(usage) === "crit"
+    ? { ...issue, id: `node-usage:${id}`, icon: "▲", title: `${node.name} is near capacity`, detail: `${label} · ${hottest(usage)}` }
+    : null;
 }
 
 function resourceAttention(cluster, ns) {
@@ -678,45 +718,38 @@ function resourceAttention(cluster, ns) {
 }
 
 function podAttention(cluster, namespace, pod) {
-  const go = { page: "namespace", cluster, namespace, open: pod.name };
   const where = `${displayName(cluster)} / ${namespace}`;
-  const scope = { server: cluster };
+  const key = podKey(cluster, namespace, pod.name);
+  const issue = {
+    scope: { server: cluster },
+    category: "Pod",
+    level: "crit",
+    icon: "!",
+    detail: where,
+    go: { page: "namespace", cluster, namespace, open: pod.name },
+  };
   if (FAILED_STATUSES.has(pod.status)) {
-    return {
-      id: `pod-status:${cluster}/${namespace}/${pod.name}:${pod.status}`,
-      scope,
-      category: "Pod",
-      level: "crit",
-      icon: "!",
-      title: `${pod.name}: ${pod.status}`,
-      detail: where,
-      go,
-    };
+    return { ...issue, id: `pod-status:${key}:${pod.status}`, title: `${pod.name}: ${pod.status}` };
   }
-  if (usageLevel(podUsage(pod)) === "crit") {
+  const usage = podUsage(pod);
+  if (usageLevel(usage) === "crit") {
     return {
-      id: `pod-usage:${cluster}/${namespace}/${pod.name}`,
-      scope,
-      category: "Pod",
-      level: "crit",
+      ...issue,
+      id: `pod-usage:${key}`,
       icon: "▲",
       title: `${pod.name} is near its ceiling`,
-      detail: `${where} · ${hottest(podUsage(pod))}`,
-      go,
+      detail: `${where} · ${hottest(usage)}`,
     };
   }
-  if (recentlyRestarted(podKey(cluster, namespace, pod.name))) {
+  if (recentlyRestarted(key)) {
     const times = pod.restart_count === 1 ? "once" : `${pod.restart_count} times`;
-    const event = pod.last_event ? ` · ${pod.last_event}` : "";
     return {
-      id: `pod-restart:${cluster}/${namespace}/${pod.name}:${pod.restart_count}`,
-      scope,
-      category: "Pod",
+      ...issue,
+      id: `pod-restart:${key}:${pod.restart_count}`,
       level: "warn",
       icon: "↻",
       title: `${pod.name} restarted ${times}`,
-      detail: `${where}${event}`,
-      go,
+      detail: pod.last_event ? `${where} · ${pod.last_event}` : where,
     };
   }
   return null;

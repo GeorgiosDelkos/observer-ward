@@ -2,8 +2,9 @@
 // window sizing, and the Tauri events that feed the model.
 
 import { escapeHtml, percentText } from "./js/format.js";
-import { mountAdd, mountEdit, mountSettings } from "./js/forms.js";
+import { mountAdd, mountEdit } from "./js/forms.js";
 import {
+  addsNamespaces,
   attention,
   dismissAllNotifications,
   dismissNotification,
@@ -12,20 +13,22 @@ import {
   displayName,
   errorOf,
   hasCapacity,
-  hasResources,
   hiddenOf,
   ingestAlerts,
   ingestMetrics,
   ingestUpdate,
   isAutoDiscover,
   metricsOf,
+  namespaceOf,
   restoreAllNotifications,
   restoreNotification,
   serverConfig,
   setConfig,
+  showsResources,
   splitNotifications,
   state,
 } from "./js/model.js";
+import { mountSettings } from "./js/settings.js";
 import {
   bottom,
   clusterPage,
@@ -107,9 +110,7 @@ function setPopoverVisible(visible) {
   if (visible) {
     if (renderDirty) {
       renderDirty = false;
-      if (nav.page === "settings") {
-        settingsHandle?.syncUpdate(state.update, { skipResize: true });
-      }
+      settingsHandle?.syncUpdate(state.update);
       render();
     } else {
       updateLive();
@@ -124,6 +125,31 @@ function setPopoverVisible(visible) {
 }
 
 // ── Rendering ───────────────────────────────────
+
+/** Render for a backend event: now, or when the popover next opens. */
+function renderSoon() {
+  if (popoverVisible) {
+    render();
+  } else {
+    renderDirty = true;
+  }
+}
+
+/** Focus the first control found among `selectors`, without scrolling to it. */
+function focusFirst(...selectors) {
+  const found = selectors.map((selector) => els.win.querySelector(selector)).find(Boolean);
+  found?.focus({ preventScroll: true });
+}
+
+/** Run a click's `change` and render; a keyboard user is then moved to the first of `selectors`. */
+function renderAndFocus(el, change, ...selectors) {
+  const keyboard = el.matches(":focus-visible");
+  change();
+  render();
+  if (keyboard) {
+    focusFirst(...selectors);
+  }
+}
 
 /**
  * Re-render the data page and the chrome. Forms keep their DOM, and so
@@ -157,7 +183,7 @@ function render({ direction = null } = {}) {
   if (direction) {
     animate(direction);
     if (!FORM_PAGES.has(nav.page)) {
-      els.top.querySelector("button")?.focus({ preventScroll: true });
+      focusFirst("#top button");
     }
   } else {
     restoreFocus(focus);
@@ -229,18 +255,13 @@ function pageHtml(active, dismissed) {
 }
 
 function namespaceExists(cluster, namespace) {
-  if (!serverConfig(cluster)) {
-    return false;
-  }
-  const configured = serverConfig(cluster)?.namespaces?.some((ns) => ns.name === namespace);
-  if (configured) {
+  if (serverConfig(cluster)?.namespaces?.some((ns) => ns.name === namespace)) {
     return true;
   }
-  const auto = isAutoDiscover(cluster);
-  const metrics = metricsOf(cluster);
   // Keep the user on the namespace page while an auto-discovered cluster
   // is offline or awaiting its first poll so the offline/login card shows.
-  return auto && (!metrics || metrics.namespaces.some((ns) => ns.name === namespace));
+  return isAutoDiscover(cluster)
+    && (!metricsOf(cluster) || namespaceOf(cluster, namespace) !== null);
 }
 
 function isRouteValid(route) {
@@ -266,18 +287,12 @@ function validateNav() {
   if (nav.page === "home") {
     backStack.length = 0;
   }
-  if (nav.page === "edit" && !serverConfig(nav.edit)) {
+  const gone = nav.cluster && !serverConfig(nav.cluster);
+  if (gone && (nav.page === "settings" || nav.page === "notifications")) {
+    Object.assign(nav, { cluster: null, namespace: null });
+  } else if (gone || (nav.page === "edit" && !serverConfig(nav.edit))) {
     Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
     backStack.length = 0;
-    return;
-  }
-  if (nav.cluster && !serverConfig(nav.cluster)) {
-    if (nav.page === "settings" || nav.page === "notifications") {
-      Object.assign(nav, { cluster: null, namespace: null });
-    } else {
-      Object.assign(nav, { page: "home", cluster: null, namespace: null, edit: null, open: null });
-      backStack.length = 0;
-    }
   }
   if (nav.page === "namespace" && !namespaceExists(nav.cluster, nav.namespace)) {
     Object.assign(nav, { page: "cluster", namespace: null, tab: "nodes", open: null });
@@ -299,21 +314,26 @@ function syncFilterBar(hasNotifs = true) {
   if (els.filterInput.value !== nav.filter) {
     els.filterInput.value = nav.filter;
   }
-  let placeholder = "Filter…";
+  els.filterInput.placeholder = `Filter ${filterSubject()}…`;
+}
+
+/** What the current page's filter searches. */
+function filterSubject() {
   if (nav.page === "cluster") {
     const metrics = metricsOf(nav.cluster);
-    const showingNs = !metrics || !hasCapacity(metrics) || nav.tab === "namespaces";
-    placeholder = showingNs ? "Filter namespaces…" : "Filter nodes…";
-  } else if (nav.page === "namespace") {
-    const ns = metricsOf(nav.cluster)?.namespaces?.find((n) => n.name === nav.namespace);
-    const withRes = hasResources(ns);
-    const defaultToRes = ns?.pods === null && withRes && nav.tab !== "pods";
-    const showingRes = withRes && (nav.tab === "resources" || defaultToRes);
-    placeholder = showingRes ? "Filter resources…" : "Filter pods…";
-  } else if (nav.page === "notifications") {
-    placeholder = "Filter notifications…";
+    return !metrics || !hasCapacity(metrics) || nav.tab === "namespaces" ? "namespaces" : "nodes";
   }
-  els.filterInput.placeholder = placeholder;
+  if (nav.page === "namespace") {
+    return showsResources(namespaceOf(nav.cluster, nav.namespace), nav.tab) ? "resources" : "pods";
+  }
+  return "notifications";
+}
+
+function openFilter() {
+  nav.filterOpen = true;
+  render();
+  els.filterInput.focus();
+  els.filterInput.select();
 }
 
 function clearFilter() {
@@ -323,8 +343,7 @@ function clearFilter() {
   els.filterInput.value = "";
   render();
   if (returnFocus) {
-    (els.top.querySelector('[data-action="toggle-filter"]') ?? els.top.querySelector("button"))
-      ?.focus({ preventScroll: true });
+    focusFirst('#top [data-action="toggle-filter"]', "#top button");
   }
 }
 
@@ -367,6 +386,18 @@ function pushBack() {
   }
 }
 
+/** Open a page from anywhere, with Back leading here. */
+function openPage(next) {
+  pushBack();
+  go(next, { direction: "enter" });
+}
+
+/** A form saved `config`: take it and leave the form. */
+function saved(config) {
+  setConfig(config);
+  goBack();
+}
+
 function go(next, { direction: forcedDirection = null, preserveTab = false } = {}) {
   const from = nav.page;
   const page = next.page ?? nav.page;
@@ -398,10 +429,7 @@ function go(next, { direction: forcedDirection = null, preserveTab = false } = {
     });
     mountAdd(els.content, {
       cluster: nav.cluster,
-      onAdded: (config) => {
-        setConfig(config);
-        goBack();
-      },
+      onSaved: saved,
       onResize: resize,
     });
   } else if (nav.page === "edit") {
@@ -412,10 +440,7 @@ function go(next, { direction: forcedDirection = null, preserveTab = false } = {
     });
     mountEdit(els.content, {
       name: nav.edit,
-      onSaved: (config) => {
-        setConfig(config);
-        goBack();
-      },
+      onSaved: saved,
       onResize: resize,
     });
   } else if (nav.page === "settings") {
@@ -424,10 +449,7 @@ function go(next, { direction: forcedDirection = null, preserveTab = false } = {
       sub: state.update?.current_version ? `Observer Ward · v${state.update.current_version}` : "Observer Ward",
     });
     settingsHandle = mountSettings(els.content, {
-      onSaved: (config) => {
-        setConfig(config);
-        goBack();
-      },
+      onSaved: saved,
       onResize: resize,
       initialUpdate: state.update,
     });
@@ -443,41 +465,38 @@ function goBack() {
       return;
     }
   }
-  switch (nav.page) {
-    case "namespace":
-      go({ page: "cluster", namespace: null, tab: "namespaces" }, { direction: "back" });
-      break;
-    default:
-      go({ page: "home", cluster: null, namespace: null }, { direction: "back" });
-  }
+  const up = nav.page === "namespace"
+    ? { page: "cluster", namespace: null, tab: "namespaces" }
+    : { page: "home", cluster: null, namespace: null };
+  go(up, { direction: "back" });
 }
 
-function moveNotificationFocus(el, action, currentId) {
-  const keyboard = el.matches(":focus-visible");
-  if (!keyboard) {
-    return () => {};
-  }
-  const buttons = [...els.content.querySelectorAll(`[data-action="${action}"]`)];
-  const index = buttons.findIndex((b) => b.dataset.id === currentId);
-  const nextId = index >= 0
-    ? (buttons[index + 1]?.dataset.id ?? buttons[index - 1]?.dataset.id ?? null)
-    : null;
-  return () => {
-    const target = nextId
-      ? els.content.querySelector(`[data-action="${action}"][data-id="${CSS.escape(nextId)}"]`)
-      : null;
-    (target ?? els.top.querySelector('[data-action="back"]'))?.focus({ preventScroll: true });
-  };
+/** Where focus goes once the notification of button `el` leaves its list: the one after, or before. */
+function neighbour(el) {
+  const { action, id } = el.dataset;
+  const ids = [...els.content.querySelectorAll(`[data-action="${action}"]`)].map((b) => b.dataset.id);
+  const index = ids.indexOf(id);
+  const next = ids[index + 1] ?? ids[index - 1];
+  return next === undefined ? BACK : `#content [data-action="${action}"][data-id="${CSS.escape(next)}"]`;
+}
+
+const BACK = '#top [data-action="back"]';
+
+/** The notifications shown, with the page's filters applied. */
+function shownNotifications() {
+  const { active, dismissed } = splitNotifications(attention());
+  return filterNotifications(nav, active, dismissed);
 }
 
 // ── Actions ─────────────────────────────────────
+
+const PAGE_START = ["#content button, #content [tabindex]", "#top button"];
 
 const actions = {
   back: () => goBack(),
   notifications: () => {
     if (nav.page !== "notifications") {
-      pushBack();
-      go({ page: "notifications" }, { direction: "enter" });
+      openPage({ page: "notifications" });
     }
   },
   "notif-filter": (el) => {
@@ -488,58 +507,28 @@ const actions = {
     if (nav.filterOpen || nav.filter) {
       clearFilter();
     } else if (attention().length > 0) {
-      nav.filterOpen = true;
-      render();
-      els.filterInput.focus();
-      els.filterInput.select();
+      openFilter();
     }
   },
-  dismiss: (el) => {
-    const restoreNext = moveNotificationFocus(el, "dismiss", el.dataset.id);
-    dismissNotification(el.dataset.id);
-    render();
-    restoreNext();
-  },
-  "dismiss-all": (el) => {
-    const keyboard = el.matches(":focus-visible");
-    const { active, dismissed } = splitNotifications(attention());
-    const { visibleActive } = filterNotifications(nav, active, dismissed);
-    dismissAllNotifications(visibleActive);
-    render();
-    if (keyboard) {
-      (els.content.querySelector('[data-action="restore-all"]') ?? els.top.querySelector('[data-action="back"]'))
-        ?.focus({ preventScroll: true });
-    }
-  },
-  restore: (el) => {
-    const restoreNext = moveNotificationFocus(el, "restore", el.dataset.id);
-    restoreNotification(el.dataset.id);
-    render();
-    restoreNext();
-  },
-  "restore-all": (el) => {
-    const keyboard = el.matches(":focus-visible");
-    const { active, dismissed } = splitNotifications(attention());
-    const { shownDismissed } = filterNotifications(nav, active, dismissed);
-    restoreAllNotifications(shownDismissed);
-    render();
-    if (keyboard) {
-      (els.top.querySelector('[data-action="dismiss-all"]') ?? els.top.querySelector('[data-action="back"]'))
-        ?.focus({ preventScroll: true });
-    }
-  },
-  add: () => {
-    pushBack();
-    go({ page: "add", cluster: null }, { direction: "enter" });
-  },
-  watch: (el) => {
-    pushBack();
-    go({ page: "add", cluster: el.dataset.cluster }, { direction: "enter" });
-  },
+  dismiss: (el) => renderAndFocus(el, () => dismissNotification(el.dataset.id), neighbour(el), BACK),
+  "dismiss-all": (el) => renderAndFocus(
+    el,
+    () => dismissAllNotifications(shownNotifications().visibleActive),
+    '#content [data-action="restore-all"]',
+    BACK,
+  ),
+  restore: (el) => renderAndFocus(el, () => restoreNotification(el.dataset.id), neighbour(el), BACK),
+  "restore-all": (el) => renderAndFocus(
+    el,
+    () => restoreAllNotifications(shownNotifications().shownDismissed),
+    '#top [data-action="dismiss-all"]',
+    BACK,
+  ),
+  add: () => openPage({ page: "add", cluster: null }),
+  watch: (el) => openPage({ page: "add", cluster: el.dataset.cluster }),
   settings: () => {
     if (nav.page !== "settings") {
-      pushBack();
-      go({ page: "settings" }, { direction: "enter" });
+      openPage({ page: "settings" });
     }
   },
   quit: () => invoke("quit_app").catch((err) => console.error("quit failed:", err)),
@@ -561,32 +550,8 @@ const actions = {
   },
   "open-url": (el) => invoke("open_url", { url: el.dataset.url }).catch(report),
   "install-update": () => installUpdate(),
-  "dismiss-update": (el) => {
-    const keyboard = el.matches(":focus-visible");
-    const version = el.dataset.version;
-    dismissUpdateVersion(version);
-    try {
-      if (version) {
-        localStorage.setItem(DISMISSED_UPDATE_KEY, version);
-      }
-    } catch (err) {
-      console.warn("failed to persist dismissed update version:", err);
-    }
-    render();
-    if (keyboard) {
-      (els.content.querySelector("button, [tabindex]") ?? els.top.querySelector("button"))
-        ?.focus({ preventScroll: true });
-    }
-  },
-  "dismiss-update-error": (el) => {
-    const keyboard = el.matches(":focus-visible");
-    dismissUpdateError();
-    render();
-    if (keyboard) {
-      (els.content.querySelector("button, [tabindex]") ?? els.top.querySelector("button"))
-        ?.focus({ preventScroll: true });
-    }
-  },
+  "dismiss-update": (el) => renderAndFocus(el, () => dismissUpdate(el.dataset.version), ...PAGE_START),
+  "dismiss-update-error": (el) => renderAndFocus(el, dismissUpdateError, ...PAGE_START),
   copy: (el) => copy(el.dataset.text),
   login: (el) => login(el.dataset.cluster),
   logs: (el) => invoke("open_pod_logs", {
@@ -638,15 +603,33 @@ function flash(message) {
   setTimeout(() => toast.remove(), 3200);
 }
 
+/** Dismiss the banner for `version`, also after a restart. */
+function dismissUpdate(version) {
+  dismissUpdateVersion(version);
+  try {
+    localStorage.setItem(DISMISSED_UPDATE_KEY, version);
+  } catch (err) {
+    console.warn("failed to persist dismissed update version:", err);
+  }
+}
+
+/** Show whether a poll is running. */
+function setSyncing(syncing) {
+  state.syncing = syncing;
+  document.querySelector(".pulse")?.classList.toggle("busy", syncing);
+  updateLive();
+}
+
+/** Run `command`, which returns the config it changed, and take that config. */
+async function change(command, args) {
+  setConfig(await invoke(command, args));
+}
+
 /** Request an immediate poll cycle, clearing non-login backoff. */
 function refreshNow() {
-  state.syncing = true;
-  document.querySelector(".pulse")?.classList.add("busy");
-  updateLive();
+  setSyncing(true);
   invoke("refresh_now").catch((err) => {
-    state.syncing = false;
-    document.querySelector(".pulse")?.classList.remove("busy");
-    updateLive();
+    setSyncing(false);
     report(err);
   });
 }
@@ -723,8 +706,7 @@ function metricsSummary(name) {
 
 async function hideWorkload(cluster, namespace, workload) {
   try {
-    const config = await invoke("hide_workload", { server: cluster, namespace, workload });
-    setConfig(config);
+    await change("hide_workload", { server: cluster, namespace, workload });
     nav.open = null;
     render();
     flash(`Hid ${workload.kind.toLowerCase()} ${workload.name}`);
@@ -743,16 +725,13 @@ function clusterMenu(cluster) {
   const error = errorOf(cluster);
   const metrics = metricsOf(cluster);
   const totals = metrics !== null && hasCapacity(metrics);
-  const canAddNamespace = !isAutoDiscover(cluster)
-    || Boolean(metrics?.namespace_list_forbidden)
-    || metrics?.namespaces?.length === 0;
   return [
     { label: "Copy kubectl context", run: () => copy(kubectlFor(cluster)) },
     // A cluster without node access has no totals to copy.
     { label: "Copy metrics", run: () => copy(metricsSummary(cluster)), hidden: !totals },
     { label: "Copy error", run: () => copy(error), hidden: !error },
-    { label: "Watch another namespace", hidden: !canAddNamespace, run: () => { pushBack(); go({ page: "add", cluster }, { direction: "enter" }); } },
-    { label: "Edit cluster…", run: () => { pushBack(); go({ page: "edit", edit: cluster }, { direction: "enter" }); } },
+    { label: "Watch another namespace", hidden: !addsNamespaces(cluster), run: () => openPage({ page: "add", cluster }) },
+    { label: "Edit cluster…", run: () => openPage({ page: "edit", edit: cluster }) },
     { label: "Prometheus…", run: () => openPrometheusSheet(cluster) },
     { label: "Remove cluster…", danger: true, run: () => confirmRemove(cluster, "cluster") },
   ];
@@ -777,7 +756,7 @@ function hostMenu(host) {
     { label: "Open terminal", run: () => invoke("open_ssh_terminal", { name: host }).catch(report) },
     { label: "Copy metrics", run: () => copy(metricsSummary(host)), hidden: Boolean(error) },
     { label: "Copy error", run: () => copy(error), hidden: !error },
-    { label: "Edit host…", run: () => { pushBack(); go({ page: "edit", edit: host }, { direction: "enter" }); } },
+    { label: "Edit host…", run: () => openPage({ page: "edit", edit: host }) },
     { label: "Remove host…", danger: true, run: () => confirmRemove(host, "host") },
   ];
 }
@@ -804,7 +783,7 @@ function closeMenu() {
   els.menu.hidden = true;
   menuItems = [];
   if (hadFocus && menuReturn) {
-    els.win.querySelector(menuReturn)?.focus({ preventScroll: true });
+    focusFirst(menuReturn);
   }
 }
 
@@ -838,7 +817,7 @@ function closeSheet() {
   sheetConfirm = null;
   render();
   if (sheetReturn) {
-    els.win.querySelector(sheetReturn)?.focus({ preventScroll: true });
+    focusFirst(sheetReturn);
   }
 }
 
@@ -862,8 +841,7 @@ function confirmRemove(name, kind) {
       : "Stops watching this host. Nothing changes on the host.",
     confirm: "Remove",
     run: async () => {
-      const config = await invoke("remove_server", { name });
-      setConfig(config);
+      await change("remove_server", { name });
       go({ page: "home", cluster: null, namespace: null });
     },
   });
@@ -875,8 +853,7 @@ function confirmUnwatch(cluster, namespace) {
     body: `Its pods leave ${displayName(cluster)}, and its hidden workloads are forgotten. Nothing changes on the cluster.`,
     confirm: "Stop watching",
     run: async () => {
-      const config = await invoke("unwatch_namespace", { server: cluster, namespace });
-      setConfig(config);
+      await change("unwatch_namespace", { server: cluster, namespace });
       go({ page: "cluster", namespace: null });
     },
   });
@@ -890,7 +867,7 @@ function openPrometheusSheet(cluster) {
     : "Leave it empty to use kubelet stats.";
   sheetConfirm = async () => {
     const service = els.sheet.querySelector("#sheet-prometheus").value.trim() || null;
-    setConfig(await invoke("set_prometheus", { server: cluster, service }));
+    await change("set_prometheus", { server: cluster, service });
   };
   openSheet(`<h2 id="sheet-title">Prometheus for ${escapeHtml(displayName(cluster))}</h2>
     <p>Disk and network figures come from this Prometheus, through the cluster's service proxy, instead of kubelet stats. ${fallbackNote}</p>
@@ -942,8 +919,7 @@ els.overlay.addEventListener("click", async (e) => {
     } else if (kind === "show") {
       const { cluster, namespace } = els.sheet.dataset;
       const workload = { kind: button.dataset.kind, name: button.dataset.workload };
-      const config = await invoke("show_workload", { server: cluster, namespace, workload });
-      setConfig(config);
+      await change("show_workload", { server: cluster, namespace, workload });
       openHiddenSheet(cluster, namespace);
     }
   } catch (err) {
@@ -990,11 +966,7 @@ els.win.addEventListener("dblclick", (e) => {
     label.textContent = shown;
     if (save && shown !== initialLabel) {
       try {
-        const config = await invoke("rename_server", {
-          name,
-          displayName: nextLabel || null,
-        });
-        setConfig(config);
+        await change("rename_server", { name, displayName: nextLabel || null });
       } catch (err) {
         report(err);
       }
@@ -1021,9 +993,7 @@ els.filterInput.addEventListener("input", () => {
   render();
 });
 
-els.filterClear.addEventListener("click", () => {
-  clearFilter();
-});
+els.filterClear.addEventListener("click", clearFilter);
 
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "r") {
@@ -1046,10 +1016,7 @@ document.addEventListener("keydown", (e) => {
     && (nav.page !== "notifications" || attention().length > 0)
   ) {
     e.preventDefault();
-    nav.filterOpen = true;
-    render();
-    els.filterInput.focus();
-    els.filterInput.select();
+    openFilter();
     return;
   }
   if (e.key !== "Escape") {
@@ -1103,7 +1070,7 @@ async function init() {
     }
   });
   try {
-    setConfig(await invoke("get_config"));
+    await change("get_config");
   } catch (err) {
     console.error("Failed to load config:", err);
   }
@@ -1116,54 +1083,36 @@ async function init() {
     setPopoverVisible(true);
   }
   await listen("poll-start", () => {
-    state.syncing = true;
-    if (popoverVisible) {
-      document.querySelector(".pulse")?.classList.add("busy");
-      updateLive();
-    } else {
-      renderDirty = true;
-    }
+    setSyncing(true);
+    renderDirty ||= !popoverVisible;
   });
   await listen("metrics-update", (event) => {
     ingestMetrics(event.payload ?? {});
-    if (popoverVisible) {
-      render();
-    } else {
-      renderDirty = true;
-    }
+    renderSoon();
   });
   await listen("alerts-update", (event) => {
     ingestAlerts(event.payload ?? null);
-    if (popoverVisible) {
-      render();
-    } else {
-      renderDirty = true;
-    }
+    renderSoon();
   });
   await listen("update-status", (event) => {
     ingestUpdate(event.payload ?? null);
     if (popoverVisible) {
-      if (nav.page === "settings") {
-        settingsHandle?.syncUpdate(state.update, { skipResize: true });
-      }
-      render();
-    } else {
-      renderDirty = true;
+      settingsHandle?.syncUpdate(state.update);
     }
+    renderSoon();
   });
 
   try {
-    const latest = await invoke("get_latest_metrics");
-    if (latest) {
-      ingestMetrics(latest);
-    }
-    const alerts = await invoke("get_latest_alerts");
-    if (alerts) {
-      ingestAlerts(alerts);
-    }
-    const update = await invoke("get_update_status");
-    if (update) {
-      ingestUpdate(update);
+    const cached = [
+      ["get_latest_metrics", ingestMetrics],
+      ["get_latest_alerts", ingestAlerts],
+      ["get_update_status", ingestUpdate],
+    ];
+    for (const [command, ingest] of cached) {
+      const payload = await invoke(command);
+      if (payload) {
+        ingest(payload);
+      }
     }
   } catch (err) {
     console.error("Failed to load cached results:", err);

@@ -1,5 +1,6 @@
 //! Observer Ward — tray dashboard for Kubernetes, SSH hosts, and Grafana alerts.
 
+mod clock;
 mod commands;
 mod config;
 mod error;

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use russh::client::{self, AuthResult};
 use russh::keys::agent::AgentIdentity;
@@ -11,6 +11,7 @@ use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::keys::{HashAlg, PublicKey, load_public_key, load_secret_key};
 use russh::{AgentAuthError, Channel, ChannelMsg, Disconnect, MethodKind};
 
+use crate::clock::Moment;
 use crate::config::{SshTarget, expand_tilde};
 use crate::metrics::{HostMetrics, NetSample, Usage};
 
@@ -31,8 +32,12 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 /// dead agent socket or unanswered hardware touch never blocks the whole poll.
 const AGENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a new session waits before its first sample, so that the work of
+/// logging in does not read as the host's load.
+const LOGIN_SETTLE: Duration = Duration::from_secs(3);
+
 /// Time between the two samples a new session starts with.
-const BASELINE_GAP: Duration = Duration::from_secs(1);
+const BASELINE_GAP: Duration = Duration::from_secs(2);
 
 /// How long a channel close may take before it is abandoned.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,7 +82,7 @@ pub(crate) struct SshBackend {
     target: SshTarget,
     session: Option<client::Handle<SshHandler>>,
     /// The last sample on this session and when it arrived.
-    prev: Option<(MetricsSample, Instant)>,
+    prev: Option<(MetricsSample, Moment)>,
 }
 
 impl SshBackend {
@@ -118,22 +123,19 @@ impl SshBackend {
         let (prev, prev_at) = if let Some(prev) = self.prev {
             prev
         } else {
+            tokio::time::sleep(LOGIN_SETTLE).await;
             let first = self.sample().await?;
             tokio::time::sleep(BASELINE_GAP).await;
             first
         };
         let (now, now_at) = self.sample().await?;
         self.prev = Some((now, now_at));
-        Ok(host_metrics(
-            &prev,
-            &now,
-            now_at.saturating_duration_since(prev_at),
-        ))
+        Ok(host_metrics(&prev, &now, now_at.since(&prev_at)))
     }
 
-    async fn sample(&self) -> Result<(MetricsSample, Instant), SshError> {
+    async fn sample(&self) -> Result<(MetricsSample, Moment), SshError> {
         let output = self.exec_command(METRICS_COMMAND).await?;
-        Ok((parse_metrics_output(&output)?, Instant::now()))
+        Ok((parse_metrics_output(&output)?, Moment::now()))
     }
 
     /// Establish an SSH connection and authenticate with either an unencrypted

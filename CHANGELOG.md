@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `metrics-update` payload: a pod has `volumes` (each `{ claim, usage }`) instead of `pvc`, and each entry of the namespace's `pvcs` has `usage`
 - A volume that nothing measured shows "–" instead of 0%
-- Clusters get fewer requests. Node and pod status, CPU and memory are read on every poll as before; disk, network and volume figures at most every 30 s; events, requested capacity and other resources at most every 60 s. Refresh now reads everything
+- Clusters get fewer requests. Node and pod status, CPU and memory are read on every poll as before; disk, network and volume figures at most every 30 s; events, requested capacity and other resources at most every 60 s. A pod that starts failing has its events read at once, and a disk or network reading that failed is repeated on the next polls. Refresh now reads everything
 - The cluster-wide pod lists are made on every poll only when more than 4 namespaces are watched; below that each namespace is listed on its own
 - Lists that show current state are answered from the API server's cache instead of etcd
 - Closing the popover no longer starts a poll, and opening it starts one only when the figures are older than the "While open" interval
@@ -31,7 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Offline notifications for clusters use the display name
 - Network rates count each byte once: the traffic of a host's or node's uplinks, not also that of the bridges, VLANs and container interfaces it passes through
 - Network rates from kubelet stats are measured between the kubelet's own sample times, not between polls, so a sample read twice no longer shows as 0 or as a spike
-- An SSH host has CPU and network figures from the first poll after it connects
+- An SSH host has CPU and network figures from the first poll after it connects, measured once the login has settled (about 5 s)
+- Opening the popover after the computer slept reads everything again
 - A namespace whose pods or metrics cannot be read shows "–" for CPU and memory instead of 0
 
 ## [0.2.0] - 2026-12-06

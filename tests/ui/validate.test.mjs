@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { checkNumbers, clusterServer, hostServer, wholeNumber } from "../../ui/js/validate.js";
+import { checkNumbers, clusterServer, hostServer, slashError, wholeNumber } from "../../ui/js/validate.js";
 
 test("wholeNumber takes digits only", () => {
   assert.equal(wholeNumber(" 12 "), 12);
@@ -33,7 +33,6 @@ test("a cluster entry carries its namespaces, or none when it discovers them", (
 test("a cluster entry needs a name, a context and something to watch", () => {
   const errorOf = (changes) => clusterServer({ ...CLUSTER, ...changes }).error;
   assert.match(errorOf({ name: "" }), /name/);
-  assert.match(errorOf({ name: "a/b" }), /'\/'/);
   assert.match(errorOf({ context: "" }), /context/);
   assert.match(errorOf({ namespaces: [] }), /namespace/);
   assert.equal(errorOf({ namespaces: [], autoDiscover: true }), undefined);
@@ -75,4 +74,11 @@ test("the settings' numbers are checked for range and order", () => {
   assert.match(swapped.error, /lower than critical/);
 
   assert.deepEqual(checkNumbers({ ...good, warn: "x" }).invalid, ["warn"]);
+});
+
+test("a slash is refused in a new name, but a source that has one can be edited", () => {
+  assert.equal(slashError("name", "prod"), "");
+  assert.match(slashError("name", "prod/web"), /name cannot contain/);
+  assert.equal(clusterServer({ ...CLUSTER, name: "prod/web" }).server.name, "prod/web");
+  assert.equal(hostServer({ ...HOST, name: "prod/web" }).server.name, "prod/web");
 });

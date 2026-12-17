@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{Notify, watch};
 use tokio::task::{Id, JoinSet};
 
+use crate::clock::Moment;
 use crate::config::{AppConfig, ConfigStore, ServerConfig, ServerName, Thresholds};
 use crate::error::error_chain;
 use crate::grafana::{AlertSource, TokenEpoch};
@@ -936,7 +937,7 @@ impl Poller {
     pub(crate) async fn run(&mut self) {
         loop {
             let pace = self.cycle().await;
-            wait_for_next(pace, &mut self.is_visible, &self.wake).await;
+            wait_for_next(Moment::now(), pace, &mut self.is_visible, &self.wake).await;
         }
     }
 
@@ -1051,13 +1052,17 @@ struct Pace {
     hidden: Duration,
 }
 
-/// Return when the next poll is due after one that ended now: after the
+/// Return when the next poll is due after one that ended at `polled`: after the
 /// interval for the popover as it is then, or at once on `wake`. Opening the
 /// popover polls at once when the figures are older than its interval, and
 /// hiding it only slows the pace down: nobody is looking, so it is no reason
 /// to ask every server again.
-async fn wait_for_next(pace: Pace, visible: &mut watch::Receiver<bool>, wake: &Notify) {
-    let polled = tokio::time::Instant::now();
+async fn wait_for_next(
+    polled: Moment,
+    pace: Pace,
+    visible: &mut watch::Receiver<bool>,
+    wake: &Notify,
+) {
     loop {
         let interval = if *visible.borrow_and_update() {
             pace.open
@@ -1065,7 +1070,7 @@ async fn wait_for_next(pace: Pace, visible: &mut watch::Receiver<bool>, wake: &N
             pace.hidden
         };
         tokio::select! {
-            () = tokio::time::sleep_until(polled + interval) => return,
+            () = tokio::time::sleep(interval.saturating_sub(polled.elapsed())) => return,
             () = wake.notified() => return,
             Ok(()) = visible.changed() => {}
         }
@@ -1248,7 +1253,7 @@ mod tests {
         let wake = Notify::new();
         let start = tokio::time::Instant::now();
         tokio::join!(
-            wait_for_next(PACE, &mut is_visible, &wake),
+            wait_for_next(Moment::now(), PACE, &mut is_visible, &wake),
             then(&visible, &wake),
         );
         start.elapsed().as_secs()
@@ -1287,6 +1292,15 @@ mod tests {
             wake.notify_one();
         };
         assert_eq!(seconds_to_next(false, refresh).await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_the_popover_after_a_night_asleep_polls_at_once() {
+        let polled = Moment::now().then_slept(Duration::from_hours(8));
+        let (_visible, mut is_visible) = watch::channel(true);
+        let start = tokio::time::Instant::now();
+        wait_for_next(polled, PACE, &mut is_visible, &Notify::new()).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[test]

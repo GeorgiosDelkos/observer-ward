@@ -13,7 +13,7 @@ use super::error::K8sError;
 use super::events::fetch_pod_events;
 use super::list::{ListError, cached, list_within, namespace_of};
 use super::metrics_api::PodMetrics as PodMetricsSample;
-use super::pods::PodItem;
+use super::pods::{PodItem, Trouble, has_new_trouble, troubles};
 use super::resources::{self, NamespaceFound};
 use super::{METRICS_API_BUDGET, PODS_BUDGET};
 
@@ -21,6 +21,15 @@ use super::{METRICS_API_BUDGET, PODS_BUDGET};
 /// with dozens of auto-discovered namespaces stay lightweight on sockets and
 /// API server load.
 const MAX_CONCURRENT_NAMESPACES: usize = 8;
+
+/// When to read a namespace's events.
+pub(super) enum ReadEvents {
+    Now,
+    /// Only when a pod is in trouble that it was not in before, as given: its
+    /// notification is raised once and should say why.
+    OnNewTrouble(HashMap<String, Trouble>),
+    Never,
+}
 
 /// What to read of one namespace, and what a cluster-wide list already has.
 pub(super) struct NamespaceRequest {
@@ -31,7 +40,7 @@ pub(super) struct NamespaceRequest {
     /// Listing pods is known to be refused here.
     pub(super) pods_refused: bool,
     pub(super) read_samples: bool,
-    pub(super) read_events: bool,
+    pub(super) events: ReadEvents,
     /// The resources to complete, `None` when not read this poll.
     pub(super) resources: Option<NamespaceFound>,
 }
@@ -96,7 +105,7 @@ async fn fetch_namespace(
         samples,
         pods_refused,
         read_samples,
-        read_events,
+        events: read_events,
         resources,
     } = request;
     // Without pods there is nothing to measure and nothing to explain.
@@ -120,13 +129,10 @@ async fn fetch_namespace(
         }
     };
     let events = async {
-        if !read_events {
-            None
-        } else if no_pods {
-            Some(Ok(HashMap::new()))
-        } else {
-            let _permit = limit.acquire().await.ok();
-            Some(fetch_pod_events(client, &name).await)
+        match &read_events {
+            ReadEvents::Now if no_pods => Some(Ok(HashMap::new())),
+            ReadEvents::Now => Some(list_events(client, &name, limit).await),
+            ReadEvents::OnNewTrouble(_) | ReadEvents::Never => None,
         }
     };
     let resources = async {
@@ -138,7 +144,12 @@ async fn fetch_namespace(
             .await,
         )
     };
-    let (pods, samples, events, resources) = tokio::join!(pods, samples, events, resources);
+    let (pods, samples, mut events, resources) = tokio::join!(pods, samples, events, resources);
+    if let (ReadEvents::OnNewTrouble(before), Ok(pods)) = (&read_events, &pods)
+        && has_new_trouble(before, &troubles(pods))
+    {
+        events = Some(list_events(client, &name, limit).await);
+    }
     NamespaceListing {
         name,
         pods,
@@ -146,6 +157,15 @@ async fn fetch_namespace(
         events,
         resources,
     }
+}
+
+async fn list_events(
+    client: &Client,
+    namespace: &str,
+    limit: &Semaphore,
+) -> Result<HashMap<String, String>, K8sError> {
+    let _permit = limit.acquire().await.ok();
+    fetch_pod_events(client, namespace).await
 }
 
 async fn list_pods(

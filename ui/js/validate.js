@@ -9,7 +9,10 @@ export function wholeNumber(text) {
 
 const within = (value, min, max) => value >= min && value <= max;
 
-/** Why `name` cannot name a source or a namespace, or "" when it can. */
+/**
+ * Why `name` cannot name a new source or a namespace, or "" when it can. The
+ * builders below do not ask: a source named with a slash long ago stays editable.
+ */
 export function slashError(what, name) {
   return name.includes("/") ? `A ${what} cannot contain '/'.` : "";
 }
@@ -20,7 +23,6 @@ export function slashError(what, name) {
  */
 export function clusterServer({ name, kubeconfig, context, autoDiscover, namespaces }) {
   const error = (!name && "Give the cluster a name.")
-    || slashError("name", name)
     || (!context && "Pick a context.")
     || (!autoDiscover && namespaces.length === 0 && "Pick at least one namespace to watch.");
   if (error) {
@@ -42,7 +44,6 @@ export function hostServer({ name, host, port, user, keyPath }) {
   const error = (!name && "Fill in a name.")
     || (!host && "Fill in a host.")
     || (!user && "Fill in a user.")
-    || slashError("name", name)
     || (!within(number, 1, 65535) && "The port must be between 1 and 65535.");
   if (error) {
     return { error };

@@ -471,6 +471,39 @@ pub(super) fn pod_start_time(pod: &PodItem) -> Option<String> {
     k8s_openapi::jiff::fmt::strtime::format("%Y-%m-%dT%H:%M:%SZ", start.0).ok()
 }
 
+/// What a pod's latest event would explain: how it is failing, if it is, and
+/// how often it restarted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Trouble {
+    failing: Option<PodStatus>,
+    restarts: u32,
+}
+
+/// The [`Trouble`] of each pod, by name.
+pub(super) fn troubles(pods: &[PodItem]) -> HashMap<String, Trouble> {
+    let trouble = |pod: &PodItem| Trouble {
+        failing: derive_pod_status(pod).filter(|status| status.is_failing()),
+        restarts: pod_restart_count(pod),
+    };
+    pods.iter()
+        .filter_map(|pod| Some((pod.metadata.name.clone()?, trouble(pod))))
+        .collect()
+}
+
+/// Whether a pod started failing, fails differently, or restarted since
+/// `before`.
+pub(super) fn has_new_trouble(
+    before: &HashMap<String, Trouble>,
+    now: &HashMap<String, Trouble>,
+) -> bool {
+    now.iter().any(|(name, now)| {
+        let before = before.get(name);
+        let failed_before = before.and_then(|b| b.failing);
+        (now.failing.is_some() && now.failing != failed_before)
+            || before.is_some_and(|b| now.restarts > b.restarts)
+    })
+}
+
 /// The pod's status for display. Container-level reasons such as
 /// `CrashLoopBackOff` override the phase since they are more specific.
 pub(super) fn derive_pod_status(pod: &PodItem) -> Option<PodStatus> {

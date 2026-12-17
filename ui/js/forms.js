@@ -380,9 +380,18 @@ export function mountAdd(root, { cluster = null, onSaved, onResize }) {
   });
 
   const buildHost = hostForm(kit);
-  const build = () => (kind === "k8s"
-    ? form.build(existing()?.name ?? name.value.trim())
-    : buildHost($("f-host-name").value.trim()));
+  const build = () => {
+    const known = kind === "k8s" ? existing() : null;
+    if (known) {
+      return form.build(known.name);
+    }
+    const typed = (kind === "k8s" ? name : $("f-host-name")).value.trim();
+    const error = slashError("name", typed);
+    if (error) {
+      return { error };
+    }
+    return kind === "k8s" ? form.build(typed) : buildHost(typed);
+  };
   saveWith(kit, build, "add_server", {}, onSaved);
 
   form.render();

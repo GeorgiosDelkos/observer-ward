@@ -15,8 +15,10 @@ pub(crate) struct Interface<'a> {
 
 impl Interface<'_> {
     /// VLAN sub-interfaces (`eth0.100`) are not NICs: the parent counts them.
+    /// Nor is `eni...`, which the AWS CNI names the host end of a pod's veth.
     fn is_nic(&self) -> bool {
         !self.name.contains('.')
+            && !self.name.starts_with("eni")
             && ["eth", "en", "wl", "ww"]
                 .iter()
                 .any(|prefix| self.name.starts_with(prefix))
@@ -89,6 +91,18 @@ mod tests {
         let renamed = [("lan0", 5), ("bond0", 5), ("bond0.100", 5), ("bonding", 9)];
         assert_eq!(uplink(&renamed), Some(5));
         assert_eq!(uplink(&[("venet0", 1)]), None);
+    }
+
+    #[test]
+    fn pod_interfaces_of_the_aws_cni_are_not_uplinks() {
+        let eks = [
+            ("eth0", 100),
+            ("eni3a52ce78095", 60),
+            ("eni9f00aa11bb2", 40),
+        ];
+        assert_eq!(uplink(&eks), Some(100));
+        let nitro = [("ens5", 100), ("ens6", 20), ("eni3a52ce78095", 60)];
+        assert_eq!(uplink(&nitro), Some(120));
     }
 
     #[test]

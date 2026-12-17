@@ -253,6 +253,14 @@ fn escape_applescript(cmd: &str) -> Result<String, TerminalError> {
     Ok(cmd.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+fn run_applescript(script: &str, action: &'static str) -> Result<(), TerminalError> {
+    std::process::Command::new("osascript")
+        .args(["-e", script])
+        .spawn()
+        .map_err(|source| TerminalError::Io { action, source })?;
+    Ok(())
+}
+
 fn run_in_iterm2(cmd: &str) -> Result<(), TerminalError> {
     let escaped = escape_applescript(cmd)?;
     // Use `write text` in a new default-profile session so the user's login
@@ -264,15 +272,7 @@ fn run_in_iterm2(cmd: &str) -> Result<(), TerminalError> {
          tell current session of newWin to write text \"{escaped}\"\n\
          end tell"
     );
-    std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .spawn()
-        .map_err(|source| TerminalError::Io {
-            action: "open iTerm2",
-            source,
-        })?;
-    Ok(())
+    run_applescript(&script, "open iTerm2")
 }
 
 fn run_in_terminal_app(cmd: &str) -> Result<(), TerminalError> {
@@ -283,15 +283,7 @@ fn run_in_terminal_app(cmd: &str) -> Result<(), TerminalError> {
          do script \"{escaped}\"\n\
          end tell"
     );
-    std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .spawn()
-        .map_err(|source| TerminalError::Io {
-            action: "open Terminal",
-            source,
-        })?;
-    Ok(())
+    run_applescript(&script, "open Terminal")
 }
 
 #[cfg(test)]

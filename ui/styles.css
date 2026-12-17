@@ -1014,9 +1014,10 @@ button.n-main:hover {
 .ns-grid { grid-template-columns: 8px minmax(0, 1fr) 40px 52px 52px 16px; }
 .node-grid { grid-template-columns: 8px minmax(0, 1fr) 40px 40px 40px 32px; }
 .pod-grid { grid-template-columns: 8px minmax(0, 1fr) 32px 48px 52px; }
+.pod-grid.disk { grid-template-columns: 8px minmax(0, 1fr) 28px 40px 44px 36px; gap: 8px; }
 .res-wl-grid { grid-template-columns: 8px 36px minmax(0, 1fr) 64px; }
 .res-svc-grid { grid-template-columns: minmax(0, 1fr) 84px 76px; }
-.res-pvc-grid { grid-template-columns: 8px minmax(0, 1fr) 52px 56px; }
+.res-pvc-grid { grid-template-columns: 8px minmax(0, 1fr) 48px 36px 56px; }
 
 .row {
   width: 100%;
@@ -1421,7 +1422,8 @@ button.n-main:hover {
 
 .summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
 }
 
 .summary div {

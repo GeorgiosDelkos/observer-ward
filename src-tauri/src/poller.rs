@@ -230,27 +230,6 @@ fn offline_report(server: &ServerConfig, error: String) -> ServerReport {
     }
 }
 
-fn offline_error(report: &ServerReport) -> Option<&str> {
-    match report {
-        ServerReport::Ssh {
-            health: Health::Offline { error, .. },
-            ..
-        }
-        | ServerReport::K8s {
-            health: Health::Offline { error, .. },
-            ..
-        } => Some(error),
-        ServerReport::Ssh {
-            health: Health::Online { .. },
-            ..
-        }
-        | ServerReport::K8s {
-            health: Health::Online { .. },
-            ..
-        } => None,
-    }
-}
-
 /// Backends and failure tracking for the configured servers.
 #[derive(Default)]
 struct ServerPool {
@@ -380,7 +359,7 @@ impl ServerPool {
     }
 
     fn record(&mut self, server: &ServerConfig, report: &ServerReport) {
-        match offline_error(report) {
+        match report.offline_error() {
             None => {
                 self.failures.remove(server.name());
             }
@@ -680,7 +659,6 @@ impl Notifier {
     ) -> Vec<Notice> {
         let mut notices = Vec::new();
         let mut next_offline = HashSet::new();
-        let mut offline_k8s = HashSet::new();
         let mut next_nodes = HashMap::new();
         let mut next_pods = HashMap::new();
         let mut preserved_ns = Vec::new();
@@ -694,58 +672,37 @@ impl Notifier {
         };
 
         for report in reports {
-            match report {
-                ServerReport::Ssh {
-                    name,
-                    health: Health::Offline { error, .. },
-                } => {
-                    next_offline.insert(name.clone());
-                    if !self.offline_servers.contains(name) {
-                        notices.push(Notice {
-                            title: format!("{} is offline", shown_server(name)),
-                            body: error.clone(),
-                        });
-                    }
+            let name = report.name();
+            if let Some(error) = report.offline_error() {
+                next_offline.insert(name.clone());
+                if !self.offline_servers.contains(name) {
+                    notices.push(Notice {
+                        title: format!("{} is offline", shown_server(name)),
+                        body: error.to_string(),
+                    });
                 }
-                ServerReport::K8s {
+            }
+            if let ServerReport::K8s {
+                health: Health::Online { metrics },
+                ..
+            } = report
+            {
+                self.collect_cluster_health_notices(
                     name,
-                    health: Health::Offline { error, .. },
-                } => {
-                    next_offline.insert(name.clone());
-                    offline_k8s.insert(name.clone());
-                    if !self.offline_servers.contains(name) {
-                        notices.push(Notice {
-                            title: format!("{name} is offline"),
-                            body: error.clone(),
-                        });
-                    }
-                }
-                ServerReport::K8s {
-                    name,
-                    health: Health::Online { metrics },
-                } => {
-                    let display = shown_server(name);
-                    self.collect_cluster_health_notices(
-                        name,
-                        &display,
-                        metrics,
-                        &mut next_nodes,
-                        &mut next_pods,
-                        &mut preserved_ns,
-                        &mut notices,
-                    );
-                }
-                ServerReport::Ssh {
-                    health: Health::Online { .. },
-                    ..
-                } => {}
+                    &shown_server(name),
+                    metrics,
+                    &mut next_nodes,
+                    &mut next_pods,
+                    &mut preserved_ns,
+                    &mut notices,
+                );
             }
         }
 
         // Preserve node/pod failure state across transient cluster outages and
         // failed pod listings so reconnecting does not replay existing alerts.
         for ((cluster, node), summary) in &self.unhealthy_nodes {
-            if offline_k8s.contains(cluster) {
+            if next_offline.contains(cluster) {
                 next_nodes.insert((cluster.clone(), node.clone()), summary.clone());
             }
         }
@@ -753,7 +710,7 @@ impl Notifier {
             let preserve_ns = preserved_ns
                 .iter()
                 .any(|(c, prefix)| c == cluster && pod_path.starts_with(prefix));
-            if offline_k8s.contains(cluster) || preserve_ns {
+            if next_offline.contains(cluster) || preserve_ns {
                 next_pods.insert((cluster.clone(), pod_path.clone()), status);
             }
         }
@@ -1349,7 +1306,7 @@ mod tests {
 
         assert_eq!(state.count, 2);
         assert_eq!(
-            offline_error(&state.last_report),
+            state.last_report.offline_error(),
             Some("timed out collecting metrics for bastion")
         );
     }
@@ -1430,7 +1387,7 @@ mod tests {
         }
         let held = pool.backoff_report(&server);
         assert_eq!(
-            held.as_ref().and_then(offline_error),
+            held.as_ref().and_then(ServerReport::offline_error),
             Some("connection refused")
         );
 

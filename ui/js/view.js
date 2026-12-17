@@ -11,6 +11,7 @@ import {
   cpuCapacity,
   downloadSize,
   escapeHtml,
+  fullPercent,
   kindBadge,
   middle,
   level,
@@ -34,6 +35,7 @@ import {
   namespaceLevel,
   needsLogin,
   nodeLevel,
+  podDiskPercent,
   podKey,
   podLevel,
   pvcLevel,
@@ -76,6 +78,23 @@ const dot = (lvl) => `<span class="dot ${lvl}"></span>`;
 function micro(percent) {
   const width = Math.max(0, Math.min(100, percent ?? 0));
   return `<span class="micro"><i class="${level(width)}" style="width:${width}%"></i></span>`;
+}
+
+/** A list cell's usage bar, or a dash when the figure is not known. */
+function microCell(percent) {
+  return percent == null ? '<span class="r num">–</span>' : micro(percent);
+}
+
+/** A list cell's percentage, coloured once it needs a look; a dash when not known. */
+function percentCell(percent, title) {
+  const lvl = percent == null ? "ok" : level(percent);
+  const text = percent == null ? "–" : `${percentText(percent)}%`;
+  return `<span class="r num${lvl === "ok" ? "" : ` ${lvl}`}" title="${escapeHtml(title)}">${text}</span>`;
+}
+
+/** Used and total bytes of a disk, or why there are none. */
+function diskText(usage) {
+  return usage ? capacity(usage.used_bytes, usage.capacity_bytes) : "no usage reported";
 }
 
 function bar(label, percent) {
@@ -544,9 +563,11 @@ function nodeStrip(cluster, nodes) {
   const ready = nodes.filter((n) => n.ready).length;
   const cells = nodes.map((node) => {
     const u = node.usage;
-    const tip = u
-      ? `${node.name} · cpu ${Math.round(u.cpu_percent)}% · mem ${Math.round(u.memory_percent)}% · disk ${Math.round(u.disk_percent)}%`
-      : `${node.name} · no sample`;
+    const tip = [
+      node.name,
+      ...(u ? [`cpu ${Math.round(u.cpu_percent)}%`, `mem ${Math.round(u.memory_percent)}%`] : ["no sample"]),
+      ...(node.disk ? [`disk ${Math.round(fullPercent(node.disk))}%`] : []),
+    ].join(" · ");
     return `<button class="cell ${nodeLevel(node)}${node.ready ? "" : " down"}" data-action="go"
       data-go='${escapeHtml(JSON.stringify({ page: "cluster", cluster, tab: "nodes", open: node.name }))}'
       title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}"></button>`;
@@ -562,12 +583,19 @@ function nsTotals(ns) {
   const pods = ns.pods ?? [];
   let mc = 0;
   let mem = 0;
+  // By claim: pods can share one.
+  const claims = new Map();
   for (const pod of pods) {
     mc += pod.usage?.cpu_millicores ?? 0;
     mem += pod.usage?.memory_bytes ?? 0;
+    for (const volume of pod.volumes ?? []) {
+      claims.set(volume.claim, volume.usage?.used_bytes ?? null);
+    }
   }
+  const known = [...claims.values()].filter((used) => used !== null);
+  const disk = known.length > 0 ? known.reduce((sum, used) => sum + used, 0) : null;
   const running = pods.filter((p) => p.status === "Running").length;
-  return { count: pods.length, running, mc, mem };
+  return { count: pods.length, running, mc, mem, disk, hasVolumes: claims.size > 0 };
 }
 
 function nsRow(cluster, ns, readyColumn) {
@@ -684,7 +712,7 @@ function nodeList(cluster, nodes, open, term = "") {
     const pods = podsOnNode(cluster, node.name).length;
     return `<div class="item"><button class="row node-grid" data-action="toggle" data-key="${escapeHtml(node.name)}" aria-expanded="${expanded}">
       ${dot(nodeLevel(node))}<span class="name m" title="${escapeHtml(node.name)}">${escapeHtml(middle(node.name, 19))}</span>
-      ${micro(u?.cpu_percent)}${micro(u?.memory_percent)}${micro(node.disk ? diskPercent(node.disk) : 0)}
+      ${microCell(u?.cpu_percent)}${microCell(u?.memory_percent)}${microCell(node.disk && fullPercent(node.disk))}
       <span class="r num">${pods}</span></button>${expanded ? nodeDetail(cluster, node) : ""}</div>`;
   });
   return `<div class="card"><div class="list lead">
@@ -692,18 +720,15 @@ function nodeList(cluster, nodes, open, term = "") {
     ${rows.join("")}</div></div>`;
 }
 
-function diskPercent(disk) {
-  return disk.capacity_bytes > 0 ? (disk.used_bytes / disk.capacity_bytes) * 100 : 0;
-}
-
-/** Watched pods scheduled on `node`, as "namespace/pod". */
+/** Watched pods scheduled on `node`, as "namespace/pod", with how full their volumes are. */
 function podsOnNode(cluster, node) {
   const metrics = metricsOf(cluster);
   const pods = [];
   for (const ns of metrics?.namespaces ?? []) {
     for (const pod of ns.pods ?? []) {
       if (pod.node === node) {
-        pods.push(`${ns.name}/${pod.name}`);
+        const disk = podDiskPercent(pod);
+        pods.push(`${ns.name}/${pod.name}${disk === null ? "" : ` ·\u00a0disk\u00a0${percentText(disk)}%`}`);
       }
     }
   }
@@ -719,18 +744,25 @@ function nodeDetail(cluster, node) {
     node.kubelet_version ? `<span class="chip">${escapeHtml(node.kubelet_version)}</span>` : "",
   ].join("");
   const u = node.usage;
-  const bars = u
-    ? `<div class="bars">${bar("CPU", u.cpu_percent)}${bar("MEM", u.memory_percent)}${bar("DISK", node.disk ? diskPercent(node.disk) : 0)}</div>`
-    : '<p class="wait inline">No metrics sample for this node yet.</p>';
+  const bars = usageBars(u, node.disk && fullPercent(node.disk), "node");
   const alloc = node.allocatable
     ? `${cores(node.allocatable.cpu_millicores)} · ${bytesShort(node.allocatable.memory_bytes)}`
     : "not reported";
   const usedLine = u ? `<dt>In use</dt><dd>${cores(u.cpu_millicores)} · ${bytesShort(u.memory_bytes)}</dd>` : "";
-  const diskLine = node.disk ? `<dt>Disk</dt><dd>${capacity(node.disk.used_bytes, node.disk.capacity_bytes)}</dd>` : "";
+  const diskLine = `<dt>Disk</dt><dd>${diskText(node.disk)}</dd>`;
   const pods = podsOnNode(cluster, node.name);
   const podList = pods.length > 0 ? pods.map(escapeHtml).join("<br>") : "none in watched namespaces";
   return `<div class="detail"><div class="chips">${chips}</div>${bars}
     <dl class="kv"><dt>Allocatable</dt><dd>${alloc}</dd>${usedLine}${diskLine}<dt>Your pods</dt><dd>${podList}</dd></dl></div>`;
+}
+
+/** The bars of an opened node or pod; `disk` is null when it has none to show. */
+function usageBars(usage, disk, what) {
+  const sampled = usage ? `${bar("CPU", usage.cpu_percent)}${bar("MEM", usage.memory_percent)}` : "";
+  const diskBar = disk == null ? "" : bar("DISK", disk);
+  const missing = usage ? "" : `<p class="wait inline">No metrics sample for this ${what} yet.</p>`;
+  const bars = sampled || diskBar ? `<div class="bars">${sampled}${diskBar}</div>` : "";
+  return `${missing}${bars}`;
 }
 
 function namespaceList(cluster, namespaces, term = "") {
@@ -780,6 +812,7 @@ export function namespacePage(nav) {
     <div><span class="label">Restarts</span><b class="${restarting ? "warn" : ""}">${restarting}</b></div>
     <div><span class="label">CPU</span><b>${cores(t.mc)}</b></div>
     <div><span class="label">Mem</span><b>${bytesShort(t.mem)}</b></div>
+    ${t.hasVolumes ? `<div><span class="label">Disk</span><b>${t.disk === null ? "–" : bytesShort(t.disk)}</b></div>` : ""}
   </div>`;
   const stale = ns.stale ? '<p class="note">Pods could not be listed this poll; showing the last list.</p>' : "";
   const withRes = hasResources(ns);
@@ -810,7 +843,7 @@ export function namespacePage(nav) {
       ? `No pods match “${escapeHtml(term)}”.`
       : "No pods to show in this namespace.";
   const body = groups.length > 0
-    ? groups.map((group) => workloadCard(nav, group)).join("")
+    ? groups.map((group) => workloadCard(nav, group, t.hasVolumes)).join("")
     : `<div class="card"><p class="wait">${emptyPods}</p></div>`;
   return `${summary}${seg}${stale}${body}${hiddenButton}`;
 }
@@ -864,6 +897,7 @@ function resourcesView(res, term = "") {
       const tone = lvl === "ok" ? "" : ` ${lvl}`;
       return `<div class="row static res-pvc-grid">${dot(lvl)}<span class="name m" title="${escapeHtml(pvc.name)}">${escapeHtml(pvc.name)}</span>
         <span class="r num">${escapeHtml(pvc.capacity ?? "–")}</span>
+        ${percentCell(pvc.usage ? fullPercent(pvc.usage) : null, diskText(pvc.usage))}
         <span class="r num${tone}">${escapeHtml(pvc.phase)}</span></div>`;
     });
     parts.push(
@@ -880,7 +914,8 @@ function resourcesView(res, term = "") {
   return parts.join("");
 }
 
-function workloadCard(nav, group) {
+/** One workload's pods. `disk` adds the volume column, for the whole namespace at once so cards line up. */
+function workloadCard(nav, group, disk) {
   const running = group.pods.filter((p) => p.status === "Running").length;
   const short = group.kind === "CronJob" || group.kind === "Job";
   const worst = group.pods.reduce(
@@ -888,11 +923,13 @@ function workloadCard(nav, group) {
     "ok",
   );
   const ready = short ? `${running} running` : `${running}/${group.pods.length}`;
-  const rows = group.pods.map((pod) => podRow(nav, group, pod)).join("");
+  const rows = group.pods.map((pod) => podRow(nav, group, pod, disk)).join("");
   return `<div class="card"><div class="wl-top"><span class="kind" title="${escapeHtml(group.kind)}">${escapeHtml(kindBadge(group.kind))}</span>
     <b>${escapeHtml(group.name)}</b><span class="ready ${worst === "ok" ? "" : "warn"}">${ready}</span></div>
-    <div class="list">${rows}</div></div>`;
+    <div class="list">${disk ? POD_COLUMNS : ""}${rows}</div></div>`;
 }
+
+const POD_COLUMNS = `<div class="cols pod-grid disk"><span></span><span class="label l">Pod</span><span class="label">Age</span><span class="label">CPU</span><span class="label">Mem</span><span class="label">Disk</span></div>`;
 
 /** A cron job's pods are named <cron job>-<run>-<suffix>; the run reads better. */
 function podLabel(group, pod) {
@@ -905,29 +942,34 @@ function podLabel(group, pod) {
   return pod.name;
 }
 
-function podRow(nav, group, pod) {
+/** Every volume of `pod` with its usage, one per line. */
+function volumeLines(pod) {
+  return (pod.volumes ?? []).map((v) => `${v.claim}: ${diskText(v.usage)}`);
+}
+
+function podRow(nav, group, pod, disk) {
   const expanded = nav.open === pod.name;
   const lvl = pod.status === "Succeeded" ? "idle" : podLevel(nav.cluster, nav.namespace, pod);
   const restarts = pod.restart_count > 0 ? `<span class="tag ${recentlyRestarted(podKey(nav.cluster, nav.namespace, pod.name)) ? "warn" : ""}">${pod.restart_count}×</span>` : "";
-  return `<div class="item"><button class="row pod-grid" data-action="toggle" data-key="${escapeHtml(pod.name)}" aria-expanded="${expanded}">
+  return `<div class="item"><button class="row pod-grid${disk ? " disk" : ""}" data-action="toggle" data-key="${escapeHtml(pod.name)}" aria-expanded="${expanded}">
     ${dot(lvl)}<span class="name m" title="${escapeHtml(pod.name)}">${escapeHtml(middle(podLabel(group, pod), restarts ? 18 : 22))}${restarts}</span>
     <span class="age">${age(pod.start_time)}</span>
     <span class="r num">${pod.usage ? cores(pod.usage.cpu_millicores) : "–"}</span>
-    <span class="r num">${pod.usage ? bytesShort(pod.usage.memory_bytes) : "–"}</span></button>
+    <span class="r num">${pod.usage ? bytesShort(pod.usage.memory_bytes) : "–"}</span>
+    ${disk ? percentCell(podDiskPercent(pod), volumeLines(pod).join("\n") || "no volumes") : ""}</button>
     ${expanded ? podDetail(nav, pod) : ""}</div>`;
 }
 
 function podDetail(nav, pod) {
   const u = pod.usage;
-  const bars = u
-    ? `<div class="bars">${bar("CPU", u.cpu_percent)}${bar("MEM", u.memory_percent)}${pod.pvc ? bar("PVC", diskPercent(pod.pvc)) : ""}</div>`
-    : '<p class="wait inline">No metrics sample for this pod yet.</p>';
+  const bars = usageBars(u, podDiskPercent(pod), "pod");
+  const volumes = volumeLines(pod);
   const rows = [
     u ? `<dt>CPU</dt><dd>${ofCeiling(u.cpu_millicores, u.ceiling.cpu, cores)}</dd>` : "",
     u ? `<dt>Memory</dt><dd>${ofCeiling(u.memory_bytes, u.ceiling.memory, bytesShort)}</dd>` : "",
     `<dt>Status</dt><dd>${escapeHtml(pod.status ?? "unknown")}${pod.restart_count ? ` · ${pod.restart_count} restarts` : ""}</dd>`,
     pod.node ? `<dt>Node</dt><dd>${escapeHtml(pod.node)}</dd>` : "<dt>Node</dt><dd>not scheduled</dd>",
-    pod.pvc ? `<dt>Volume</dt><dd>${capacity(pod.pvc.used_bytes, pod.pvc.capacity_bytes)}</dd>` : "",
+    volumes.length > 0 ? `<dt>${volumes.length === 1 ? "Volume" : "Volumes"}</dt><dd>${volumes.map(escapeHtml).join("<br>")}</dd>` : "",
     pod.net ? `<dt>Network</dt><dd>↑ ${rate(pod.net.tx_bytes_per_sec)} · ↓ ${rate(pod.net.rx_bytes_per_sec)}</dd>` : "",
     `<dt>Pod</dt><dd>${escapeHtml(pod.name)}</dd>`,
   ].join("");

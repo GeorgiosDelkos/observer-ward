@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::WorkloadRef;
 use crate::metrics::{
     Bound, Capacity, Ceiling, CeilingSource, NetRate, NodeMetrics, PodMetrics, PodStatus, PodUsage,
-    Resources, Usage,
+    PodVolume, Resources, Usage, fullest_percent,
 };
 
 use super::error::K8sError;
@@ -74,8 +74,16 @@ pub(super) struct ResourceRequirementsItem {
 #[serde(rename_all = "camelCase")]
 pub(super) struct VolumeItem {
     #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
     pub(super) persistent_volume_claim: Option<PvcVolumeSourceItem>,
+    #[serde(default)]
+    pub(super) ephemeral: Option<EphemeralVolumeItem>,
 }
+
+/// A generic ephemeral volume; only its presence matters.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub(super) struct EphemeralVolumeItem {}
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +162,7 @@ pub(super) struct PodContext<'a> {
     pub(super) nodes: &'a [NodeMetrics],
     /// Precomputed total allocatable across `nodes` (`None` when zero).
     pub(super) cluster_allocatable: Option<Resources>,
+    /// Volume usage per claim name.
     pub(super) pvc: &'a HashMap<String, Capacity>,
     /// Throughput per pod name.
     pub(super) net: &'a HashMap<String, NetRate>,
@@ -193,8 +202,9 @@ pub(super) fn assemble_pods(
             if is_hidden(&workload, ctx) {
                 return None;
             }
+            let volumes = pod_volumes(name, spec, ctx.pvc);
             let usage = sample_by_name.get(name).and_then(|sample| {
-                sample_usage_with(name, sample, spec, ctx, ctx.cluster_allocatable)
+                sample_usage(sample, spec, &volumes, ctx)
                     .inspect_err(|e| {
                         tracing::warn!(
                             "ignoring metrics for pod {name}: {}",
@@ -204,7 +214,7 @@ pub(super) fn assemble_pods(
                     .ok()
                     .flatten()
             });
-            Some(pod_card(name, spec, status, workload, usage, ctx))
+            Some(pod_card(name, spec, status, workload, usage, volumes, ctx))
         })
         .collect();
 
@@ -243,9 +253,9 @@ fn pod_card(
     status: Option<PodStatus>,
     workload: WorkloadRef,
     usage: Option<PodUsage>,
+    volumes: Vec<PodVolume>,
     ctx: &PodContext<'_>,
 ) -> PodMetrics {
-    let net = ctx.net.get(name).copied();
     PodMetrics {
         name: name.to_string(),
         workload,
@@ -255,29 +265,18 @@ fn pod_card(
         last_event: ctx.events.get(name).cloned(),
         node: spec.spec.as_ref().and_then(|s| s.node_name.clone()),
         usage,
-        net,
-        pvc: ctx.pvc.get(name).copied(),
+        net: ctx.net.get(name).copied(),
+        volumes,
     }
 }
 
 /// Usage of one pod from its metrics-server sample, as a share of its
 /// [`pod_ceiling`]; `None` when it has none.
-#[cfg(test)]
 fn sample_usage(
-    name: &str,
     sample: &PodMetricsSample,
     spec: &PodItem,
+    volumes: &[PodVolume],
     ctx: &PodContext<'_>,
-) -> Result<Option<PodUsage>, K8sError> {
-    sample_usage_with(name, sample, spec, ctx, ctx.cluster_allocatable)
-}
-
-fn sample_usage_with(
-    name: &str,
-    sample: &PodMetricsSample,
-    spec: &PodItem,
-    ctx: &PodContext<'_>,
-    cluster_allocatable: Option<Resources>,
 ) -> Result<Option<PodUsage>, K8sError> {
     let mut used = Resources::default();
     for container in &sample.containers {
@@ -287,14 +286,13 @@ fn sample_usage_with(
         });
     }
 
-    let Some(ceiling) = pod_ceiling(spec, ctx.nodes, cluster_allocatable) else {
+    let Some(ceiling) = pod_ceiling(spec, ctx.nodes, ctx.cluster_allocatable) else {
         return Ok(None);
     };
-    let disk = ctx.pvc.get(name);
 
     Ok(Some(PodUsage {
         usage: Usage {
-            disk_percent: disk.map_or(0.0, Capacity::percent),
+            disk_percent: fullest_percent(volumes).unwrap_or(0.0),
             ..used.share_of(&ceiling.resources())
         },
         used,
@@ -369,34 +367,24 @@ fn node_allocatable(
     cluster_allocatable.map(|cluster| (cluster, CeilingSource::Cluster))
 }
 
-/// PVC usage per pod name, summed over the unique claims each pod in `specs`
-/// mounts, from usage keyed by claim. A pod without a known claim is absent.
-pub(super) fn pvc_by_pod(
-    specs: &[PodItem],
-    by_claim: &HashMap<String, Capacity>,
-) -> HashMap<String, Capacity> {
-    specs
+/// The claims pod `name` mounts, each once, with their usage from `by_claim`.
+/// The claim behind a generic ephemeral volume is named `<pod>-<volume>`.
+fn pod_volumes(name: &str, pod: &PodItem, by_claim: &HashMap<String, Capacity>) -> Vec<PodVolume> {
+    let mut seen = HashSet::new();
+    pod.spec
         .iter()
-        .filter_map(|pod| {
-            let name = pod.metadata.name.clone()?;
-            let volumes = pod.spec.as_ref()?.volumes.as_ref()?;
-            let mut seen_claims: HashSet<&str> = HashSet::new();
-            let mut total: Option<Capacity> = None;
-            for volume in volumes {
-                let Some(claim) = &volume.persistent_volume_claim else {
-                    continue;
-                };
-                if !seen_claims.insert(claim.claim_name.as_str()) {
-                    continue;
-                }
-                let Some(usage) = by_claim.get(&claim.claim_name) else {
-                    continue;
-                };
-                let sum = total.get_or_insert_with(Capacity::default);
-                sum.used_bytes = sum.used_bytes.saturating_add(usage.used_bytes);
-                sum.capacity_bytes = sum.capacity_bytes.saturating_add(usage.capacity_bytes);
-            }
-            Some((name, total?))
+        .flat_map(|spec| spec.volumes.iter().flatten())
+        .filter_map(|volume| match &volume.persistent_volume_claim {
+            Some(source) => Some(source.claim_name.clone()),
+            None => volume
+                .ephemeral
+                .as_ref()
+                .map(|_| format!("{name}-{}", volume.name)),
+        })
+        .filter(|claim| seen.insert(claim.clone()))
+        .map(|claim| PodVolume {
+            usage: by_claim.get(&claim).copied(),
+            claim,
         })
         .collect()
 }
@@ -1061,9 +1049,9 @@ mod tests {
         let maps = Maps::empty();
 
         let usage = sample_usage(
-            "hcfs-server",
             &sample("hcfs-server", "1600m", "2Gi"),
             &spec,
+            &[],
             &maps.ctx(),
         )
         .expect("usage")
@@ -1112,7 +1100,7 @@ mod tests {
             on_node(spec.clone(), "node-b"),
             on_node(spec, "gone"),
         ] {
-            let usage = sample_usage("worker", &sampled, &spec, &maps.ctx())
+            let usage = sample_usage(&sampled, &spec, &[], &maps.ctx())
                 .expect("usage")
                 .expect("a ceiling");
             assert_f64_near(usage.usage.cpu_percent, 40.0, 0.01);
@@ -1146,10 +1134,10 @@ mod tests {
             }],
         );
 
-        let usage = sample_usage("worker", &sampled, &half_limited, &maps.ctx()).expect("usage");
+        let usage = sample_usage(&sampled, &half_limited, &[], &maps.ctx()).expect("usage");
         assert_eq!(usage, None);
 
-        let usage = sample_usage("worker", &sampled, &limited, &maps.ctx())
+        let usage = sample_usage(&sampled, &limited, &[], &maps.ctx())
             .expect("usage")
             .expect("both resources have limits");
         assert_f64_near(usage.usage.cpu_percent, 40.0, 0.01);
@@ -1172,9 +1160,9 @@ mod tests {
         // 90m / 1 core = 9%, 64Mi / 1Gi = 6.25%. Against requests these
         // would look like 90% and 50%.
         let usage = sample_usage(
-            "hcfs-server",
             &sample("hcfs-server", "90m", "64Mi"),
             &spec,
+            &[],
             &maps.ctx(),
         )
         .expect("usage")
@@ -1251,51 +1239,62 @@ mod tests {
     }
 
     #[test]
-    fn pvc_usage_by_claim_is_summed_per_pod() {
+    fn a_pod_is_rated_by_its_fullest_volume() {
         let claim = |name: &str| VolumeItem {
             persistent_volume_claim: Some(PvcVolumeSourceItem {
                 claim_name: name.to_string(),
             }),
+            ..VolumeItem::default()
         };
-        let mut db = named_pod("db-0");
-        db.spec = Some(PodSpecItem {
-            volumes: Some(vec![
-                claim("data-db-0"),
-                claim("data-db-0"),
-                claim("wal-db-0"),
-                claim("gone"),
-            ]),
-            ..PodSpecItem::default()
-        });
-        let by_claim = HashMap::from([
-            (
-                "data-db-0".to_string(),
-                Capacity {
-                    used_bytes: 1,
-                    capacity_bytes: 10,
-                },
-            ),
-            (
-                "wal-db-0".to_string(),
-                Capacity {
-                    used_bytes: 2,
-                    capacity_bytes: 20,
-                },
-            ),
+        let mut db = on_node(named_pod("db-0"), NODE);
+        db.spec.get_or_insert_default().volumes = Some(vec![
+            claim("data-db-0"),
+            claim("data-db-0"),
+            claim("wal-db-0"),
+            claim("unread"),
+            VolumeItem {
+                name: "scratch".to_string(),
+                ephemeral: Some(EphemeralVolumeItem {}),
+                ..VolumeItem::default()
+            },
+            VolumeItem {
+                name: "config".to_string(),
+                ..VolumeItem::default()
+            },
+        ]);
+        let usage = |used_bytes, capacity_bytes| Capacity {
+            used_bytes,
+            capacity_bytes,
+        };
+        let mut maps = Maps::empty();
+        maps.pvc = HashMap::from([
+            ("data-db-0".to_string(), usage(100, 1000)),
+            ("wal-db-0".to_string(), usage(9, 10)),
+            ("db-0-scratch".to_string(), usage(1, 10)),
         ]);
 
-        let by_pod = pvc_by_pod(&[db, named_pod("web")], &by_claim);
+        // With a sample or without one, the nearly full WAL volume counts.
+        for samples in [vec![sample("db-0", "1m", "1Mi")], Vec::new()] {
+            let pods = assemble_pods(&samples, std::slice::from_ref(&db), &maps.ctx());
 
-        assert_eq!(
-            by_pod,
-            HashMap::from([(
-                "db-0".to_string(),
-                Capacity {
-                    used_bytes: 3,
-                    capacity_bytes: 30
-                }
-            )])
-        );
+            let volumes: Vec<_> = pods[0]
+                .volumes
+                .iter()
+                .map(|v| (v.claim.as_str(), v.usage))
+                .collect();
+            assert_eq!(
+                volumes,
+                [
+                    ("data-db-0", Some(usage(100, 1000))),
+                    ("wal-db-0", Some(usage(9, 10))),
+                    ("unread", None),
+                    ("db-0-scratch", Some(usage(1, 10))),
+                ]
+            );
+            assert_eq!(pods[0].usage.is_some(), !samples.is_empty());
+            let rated = pods[0].rated_usage().expect("a volume reports usage");
+            assert_f64_near(rated.disk_percent, 90.0, 0.01);
+        }
     }
 
     fn owned_pod(kind: &str, owner: &str, hash_label: Option<(&str, &str)>) -> PodItem {

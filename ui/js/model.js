@@ -1,7 +1,7 @@
 // App state and everything derived from it: per-card history, restart
 // tracking, health levels, and notifications. No DOM here.
 
-import { level, setThresholds, worse } from "./format.js";
+import { fullPercent, level, setThresholds, worse } from "./format.js";
 
 const HISTORY_MAX = 20;
 
@@ -111,14 +111,7 @@ export function isAutoDiscover(name) {
 
 /** Whether a namespace report carries auxiliary Kubernetes resources. */
 export function hasResources(ns) {
-  const r = ns?.resources;
-  if (!r) {
-    return false;
-  }
-  return (r.workloads?.length ?? 0) > 0
-    || (r.services?.length ?? 0) > 0
-    || (r.pvcs?.length ?? 0) > 0
-    || (r.configmaps ?? 0) > 0;
+  return resourceCount(ns) > 0;
 }
 
 /** Total count of discovered auxiliary resources in a namespace. */
@@ -359,7 +352,12 @@ export function nodeLevel(node) {
   if (!node.ready || node.problems.length > 0) {
     return "crit";
   }
-  return usageLevel(node.usage);
+  return usageLevel(nodeUsage(node));
+}
+
+/** What a node is rated by: its sample, or its disk alone without one. */
+function nodeUsage(node) {
+  return node.usage ?? (node.disk ? { cpu_percent: 0, memory_percent: 0, disk_percent: fullPercent(node.disk) } : null);
 }
 
 export function recentlyRestarted(key) {
@@ -367,11 +365,29 @@ export function recentlyRestarted(key) {
   return Boolean(entry?.raisedAt && Date.now() - entry.raisedAt < RECENT_RESTART_MS);
 }
 
+/**
+ * How full a pod's fullest volume is, or null when none reports usage. Never
+ * the sum: a full WAL volume would disappear behind a large data volume.
+ */
+export function podDiskPercent(pod) {
+  const percents = (pod.volumes ?? []).filter((v) => v.usage).map((v) => fullPercent(v.usage));
+  return percents.length > 0 ? Math.max(...percents) : null;
+}
+
+/** What a pod is rated by: its sample, with its fullest volume as disk. */
+function podUsage(pod) {
+  return {
+    cpu_percent: pod.usage?.cpu_percent ?? 0,
+    memory_percent: pod.usage?.memory_percent ?? 0,
+    disk_percent: podDiskPercent(pod) ?? 0,
+  };
+}
+
 export function podLevel(cluster, namespace, pod) {
   if (FAILED_STATUSES.has(pod.status)) {
     return "crit";
   }
-  let result = level(Math.max(pod.usage?.cpu_percent ?? 0, pod.usage?.memory_percent ?? 0));
+  let result = usageLevel(podUsage(pod));
   if (pod.status === "Pending" || recentlyRestarted(podKey(cluster, namespace, pod.name))) {
     result = worse(result, "warn");
   }
@@ -595,7 +611,7 @@ function clusterAttention(cluster) {
         detail: label,
         go,
       });
-    } else if (usageLevel(node.usage) === "crit") {
+    } else if (usageLevel(nodeUsage(node)) === "crit") {
       items.push({
         id: `node-usage:${cluster}/${node.name}`,
         scope,
@@ -603,7 +619,7 @@ function clusterAttention(cluster) {
         level: "crit",
         icon: "▲",
         title: `${node.name} is near capacity`,
-        detail: `${label} · ${hottest(node.usage)}`,
+        detail: `${label} · ${hottest(nodeUsage(node))}`,
         go,
       });
     }
@@ -677,7 +693,7 @@ function podAttention(cluster, namespace, pod) {
       go,
     };
   }
-  if (level(Math.max(pod.usage?.cpu_percent ?? 0, pod.usage?.memory_percent ?? 0)) === "crit") {
+  if (usageLevel(podUsage(pod)) === "crit") {
     return {
       id: `pod-usage:${cluster}/${namespace}/${pod.name}`,
       scope,
@@ -685,7 +701,7 @@ function podAttention(cluster, namespace, pod) {
       level: "crit",
       icon: "▲",
       title: `${pod.name} is near its ceiling`,
-      detail: `${where} · ${hottest(pod.usage)}`,
+      detail: `${where} · ${hottest(podUsage(pod))}`,
       go,
     };
   }
@@ -765,7 +781,7 @@ function hottest(usage) {
   const metrics = [
     ["CPU", usage.cpu_percent],
     ["memory", usage.memory_percent],
-    ["disk", usage.disk_percent ?? 0],
+    ["disk", usage.disk_percent],
   ];
   const [name, value] = metrics.reduce((a, b) => (b[1] > a[1] ? b : a));
   return `${name} ${Math.round(value)}%`;

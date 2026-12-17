@@ -37,23 +37,16 @@ impl HostFigures {
 pub(super) struct NamespaceFigures {
     /// Throughput per pod name.
     pub(super) pod_net: HashMap<String, NetRate>,
-    pub(super) pvc: PvcUsage,
+    /// Usage per claim name. A claim no running pod mounts has none.
+    pub(super) pvc: HashMap<String, Capacity>,
 }
 
-/// PVC usage as the source reports it. Kubelet stats list volumes per pod;
-/// Prometheus reports per claim, which the pod specs map to pods.
-#[derive(Debug)]
-pub(super) enum PvcUsage {
-    /// Summed over each pod's PVC-backed volumes, keyed by pod name.
-    ByPod(HashMap<String, Capacity>),
-    /// Keyed by claim name.
-    ByClaim(HashMap<String, Capacity>),
-}
-
-impl Default for PvcUsage {
-    fn default() -> Self {
-        Self::ByPod(HashMap::new())
-    }
+/// Throughput of every entry together, or `None` when there is none.
+pub(super) fn total_rate(rates: &HashMap<String, NetRate>) -> Option<NetRate> {
+    rates.values().copied().reduce(|total, rate| NetRate {
+        rx_bytes_per_sec: total.rx_bytes_per_sec.saturating_add(rate.rx_bytes_per_sec),
+        tx_bytes_per_sec: total.tx_bytes_per_sec.saturating_add(rate.tx_bytes_per_sec),
+    })
 }
 
 /// Throughput per key between two sets of cumulative counters. A key

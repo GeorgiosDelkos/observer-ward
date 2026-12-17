@@ -36,7 +36,7 @@ Built with [Tauri](https://tauri.app/) 2, Rust and plain JavaScript. The fronten
   </tr>
   <tr>
     <td valign="top"><b>Cluster</b><br>Usage over the last polls, with requested capacity. Every node with its health, roles, kubelet version, usage and the pods it runs, or the list of watched namespaces.</td>
-    <td valign="top"><b>Namespace</b><br>Pods grouped by the workload that owns them, with a ready count. Open a pod for its usage against its limits (or its node, for a pod without limits), node, volume, network, last event, current and previous logs, and a button to hide it.</td>
+    <td valign="top"><b>Namespace</b><br>Pods grouped by the workload that owns them, with a ready count. Open a pod for its usage against its limits (or its node, for a pod without limits), node, volumes, network, last event, current and previous logs, and a button to hide it.</td>
   </tr>
 </table>
 
@@ -101,6 +101,8 @@ Adding checks that the kubeconfig can be read and that the context resolves to a
 A cluster is one entry however many namespaces it watches. Picking a context that is already configured adds the namespaces to that cluster, and the form says which one. To watch another namespace later, use **+ Watch another namespace** on the cluster page. To stop watching one, use **⋯ → Stop watching** on its page. A cluster keeps at least one namespace; remove the cluster to drop the last.
 
 The cluster needs [Metrics Server](https://github.com/kubernetes-sigs/metrics-server) and a kubeconfig that can read nodes, pods, events and the metrics API, plus `list` on Jobs to hide CronJobs. With `list` on pods in all namespaces, the cluster also shows how much CPU and memory its pods request. With `list` on namespaces, the add form offers them. Without either permission, that part is simply left out.
+
+Disk and network figures (nodes, pods and their volumes, Ceph included) need one more permission: `get` on `nodes/proxy`, to read them from the kubelet, or `services/proxy` in the namespace of a Prometheus that scrapes the kubelets (**⋯ → Prometheus…**). Without either, disk shows "–". A raw block volume has no usage to report.
 
 <br clear="right">
 

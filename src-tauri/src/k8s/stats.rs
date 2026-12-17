@@ -25,7 +25,6 @@ pub(super) struct StatsSummary {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NodeStats {
-    node_name: Option<String>,
     fs: Option<FsStats>,
     network: Option<NetworkStats>,
 }
@@ -106,7 +105,18 @@ pub(super) struct VolumeStats {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct PvcRef {}
+pub(super) struct PvcRef {
+    name: String,
+}
+
+/// A filesystem's usage. Needs both figures and a positive capacity, so a
+/// partial summary reads as unknown rather than as empty or full.
+fn known_capacity(used_bytes: Option<u64>, capacity_bytes: Option<u64>) -> Option<Capacity> {
+    Some(Capacity {
+        used_bytes: used_bytes?,
+        capacity_bytes: capacity_bytes.filter(|&c| c > 0)?,
+    })
+}
 
 const NODE_STATS_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -148,11 +158,12 @@ pub(super) struct FetchedNodeStats {
     pub(super) summary: StatsSummary,
 }
 
-/// Cumulative pod network and PVC totals extracted for one watched namespace.
+/// Cumulative pod network counters and PVC usage of one watched namespace.
 #[derive(Debug, Default)]
 pub(super) struct WatchedPodStats {
     pub(super) pod_net: HashMap<String, NetSample>,
-    pub(super) pod_pvc: HashMap<String, Capacity>,
+    /// Keyed by claim name.
+    pub(super) pvc: HashMap<String, Capacity>,
 }
 
 /// Per-node cumulative network counters, keyed by node name and stamped with
@@ -163,16 +174,9 @@ pub(super) fn extract_node_network(summaries: &[FetchedNodeStats]) -> HashMap<St
         .iter()
         .filter_map(|fetched| {
             let net = fetched.summary.node.network.as_ref()?;
-            let name = fetched
-                .summary
-                .node
-                .node_name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .unwrap_or(&fetched.node_name);
             let (rx_bytes, tx_bytes) = net.effective_bytes();
             Some((
-                name.to_string(),
+                fetched.node_name.clone(),
                 NetSample {
                     rx_bytes,
                     tx_bytes,
@@ -183,34 +187,15 @@ pub(super) fn extract_node_network(summaries: &[FetchedNodeStats]) -> HashMap<St
         .collect()
 }
 
-/// Each node's root filesystem, keyed by node name. Requires both `usedBytes`
-/// and a positive `capacityBytes` so a partial summary cannot skew the cluster
-/// disk percentage, and falls back to the requested node name when kubelet
-/// omits `node.nodeName`.
+/// Each node's root filesystem, keyed by node name. A node with a partial
+/// summary is left out, so it cannot skew the cluster disk percentage.
 pub(super) fn node_disks(summaries: &[FetchedNodeStats]) -> HashMap<String, Capacity> {
     summaries
         .iter()
         .filter_map(|fetched| {
-            let name = fetched
-                .summary
-                .node
-                .node_name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .unwrap_or(&fetched.node_name);
-            if name.is_empty() {
-                return None;
-            }
             let fs = fetched.summary.node.fs.as_ref()?;
-            let used_bytes = fs.used_bytes?;
-            let capacity_bytes = fs.capacity_bytes.filter(|&c| c > 0)?;
-            Some((
-                name.to_string(),
-                Capacity {
-                    used_bytes,
-                    capacity_bytes,
-                },
-            ))
+            let disk = known_capacity(fs.used_bytes, fs.capacity_bytes)?;
+            Some((fetched.node_name.clone(), disk))
         })
         .collect()
 }
@@ -245,15 +230,14 @@ pub(super) fn extract_watched_pod_figures(
                 entry.tx_bytes = entry.tx_bytes.saturating_add(tx);
             }
 
-            for vol in pod.volume.iter().filter(|v| v.pvc_ref.is_some()) {
-                let entry = ns_stats
-                    .pod_pvc
-                    .entry(pod.pod_ref.name.clone())
-                    .or_default();
-                entry.used_bytes = entry.used_bytes.saturating_add(vol.used_bytes.unwrap_or(0));
-                entry.capacity_bytes = entry
-                    .capacity_bytes
-                    .saturating_add(vol.capacity_bytes.unwrap_or(0));
+            // Several pods can mount one claim, each reporting the same
+            // filesystem, so a claim is recorded once, never summed.
+            for volume in &pod.volume {
+                if let Some(claim) = &volume.pvc_ref
+                    && let Some(usage) = known_capacity(volume.used_bytes, volume.capacity_bytes)
+                {
+                    ns_stats.pvc.insert(claim.name.clone(), usage);
+                }
             }
         }
     }
@@ -392,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_node_network_keys_per_node_and_falls_back_to_requested_name() {
+    fn extract_node_network_keys_per_requested_node() {
         let a = fetched_json(
             "n1",
             r#"{"node": {"nodeName": "n1", "network": {"rxBytes": 1, "txBytes": 2}}}"#,
@@ -455,14 +439,18 @@ mod tests {
     }
 
     #[test]
-    fn extract_pod_pvc_sums_only_pvc_volumes_in_namespace() {
+    fn pvc_usage_is_keyed_by_claim_once_per_namespace() {
         let summary = fetched_json(
             "n1",
             r#"{"node": {}, "pods": [
                 {"podRef": {"name": "db-0", "namespace": "prod"}, "volume": [
-                    {"usedBytes": 5, "capacityBytes": 10, "pvcRef": {"name": "a"}},
-                    {"usedBytes": 1, "capacityBytes": 2, "pvcRef": {"name": "b"}},
+                    {"usedBytes": 5, "capacityBytes": 10, "pvcRef": {"name": "data"}},
+                    {"usedBytes": 1, "capacityBytes": 2, "pvcRef": {"name": "wal"}},
+                    {"capacityBytes": 2, "pvcRef": {"name": "partial"}},
                     {"usedBytes": 99, "capacityBytes": 99}
+                ]},
+                {"podRef": {"name": "backup", "namespace": "prod"}, "volume": [
+                    {"usedBytes": 5, "capacityBytes": 10, "pvcRef": {"name": "data"}}
                 ]},
                 {"podRef": {"name": "db-0", "namespace": "other"}, "volume": [
                     {"usedBytes": 7, "capacityBytes": 7, "pvcRef": {"name": "c"}}
@@ -471,16 +459,19 @@ mod tests {
         );
 
         let by_ns = extract_watched_pod_figures(&[summary], &HashSet::from(["prod"]));
-        let pvc = &by_ns["prod"].pod_pvc;
 
+        let usage = |used_bytes, capacity_bytes| Capacity {
+            used_bytes,
+            capacity_bytes,
+        };
+        assert_eq!(by_ns.len(), 1);
         assert_eq!(
-            pvc.get("db-0"),
-            Some(&Capacity {
-                used_bytes: 6,
-                capacity_bytes: 12
-            })
+            by_ns["prod"].pvc,
+            HashMap::from([
+                ("data".to_string(), usage(5, 10)),
+                ("wal".to_string(), usage(1, 2)),
+            ])
         );
-        assert_eq!(pvc.len(), 1);
     }
 
     #[test]

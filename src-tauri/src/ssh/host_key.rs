@@ -2,14 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
-use russh::client;
+use russh::client::{self, Session};
 use russh::keys::known_hosts::{known_host_keys_path, learn_known_hosts_path};
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
+use russh::{Names, kex};
 
 pub(super) struct SshHandler {
     host: String,
     port: u16,
     known_hosts: Option<PathBuf>,
+    /// Whether this connection was already reported as not post-quantum, so
+    /// a rekey does not repeat it.
+    classical_kex_logged: bool,
 }
 
 impl SshHandler {
@@ -20,8 +24,15 @@ impl SshHandler {
             host: known_hosts_host(host).to_string(),
             port,
             known_hosts: dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")),
+            classical_kex_logged: false,
         }
     }
+}
+
+/// Whether `kex` resists a quantum computer: the ML-KEM hybrids do, and
+/// russh has no other exchange that does.
+fn is_post_quantum(kex: &kex::Name) -> bool {
+    kex.as_ref().starts_with("mlkem")
 }
 
 /// The host form `known_hosts` records: an IPv6 literal without brackets
@@ -224,6 +235,32 @@ fn check_known_hosts(path: &Path, host: &str, port: u16, key: &PublicKey) -> Hos
 impl client::Handler for SshHandler {
     type Error = russh::Error;
 
+    /// Warn, as OpenSSH 10.1 does, when the server only has classical key
+    /// exchange: whoever records the session could decrypt it later. The
+    /// connection goes on, since refusing would take older hosts offline.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "russh Handler requires async fn; logging is synchronous"
+    )]
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &Names,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if !is_post_quantum(&names.kex) && !self.classical_kex_logged {
+            self.classical_kex_logged = true;
+            tracing::warn!(
+                "{}:{} negotiated {}, which is not post-quantum; OpenSSH 9.9 or newer on the \
+                 host offers mlkem768x25519-sha256",
+                self.host,
+                self.port,
+                names.kex.as_ref()
+            );
+        }
+        Ok(())
+    }
+
     /// Verify the server's host key using TOFU (Trust On First Use).
     ///
     /// Security note: the first key seen for a host is trusted without
@@ -324,6 +361,14 @@ mod tests {
         let path = dir.path().join("known_hosts");
         std::fs::write(&path, contents).expect("write known_hosts");
         (dir, path)
+    }
+
+    #[test]
+    fn only_ml_kem_exchanges_are_post_quantum() {
+        assert!(is_post_quantum(&kex::MLKEM768X25519_SHA256));
+        for classical in [kex::CURVE25519, kex::DH_G16_SHA512] {
+            assert!(!is_post_quantum(&classical), "{classical:?}");
+        }
     }
 
     #[test]
@@ -527,6 +572,7 @@ mod tests {
             host: "box".to_string(),
             port: 22,
             known_hosts: Some(path),
+            classical_kex_logged: false,
         }
     }
 
@@ -573,6 +619,7 @@ mod tests {
             host: "box".to_string(),
             port: 22,
             known_hosts: None,
+            classical_kex_logged: false,
         };
         let accepted = handler
             .check_server_key(&key(ED_A).into())

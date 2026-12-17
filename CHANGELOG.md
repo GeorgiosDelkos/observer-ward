@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- A pod's full volume was averaged with its other volumes, so a full WAL volume could stay green. The fullest volume now decides
+- A pod's volumes were added together, so a full WAL volume could stay green. The fullest volume now decides
 - A full volume or node disk now colours the pod or node in the popover, as it already did the tray, also when the metrics API has no CPU and memory sample
 - Offline notifications for clusters use the display name
 

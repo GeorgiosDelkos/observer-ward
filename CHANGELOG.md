@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
 ### Added
 
 - Namespace pages show how full each pod's volumes are: a Disk column (the fullest volume of the pod), the bytes used across the namespace in the summary, one line per claim in the opened pod, and a percentage per claim in the Volumes list. This covers Ceph RBD and CephFS claims, and Postgres clusters with separate data and WAL volumes

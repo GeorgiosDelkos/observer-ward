@@ -18,6 +18,7 @@ import {
   isDismissed,
   metricsOf,
   namespaceLevel,
+  podDiskPercent,
   recentlyRestarted,
   resourceCount,
   restoreAllNotifications,
@@ -41,7 +42,7 @@ function pod(name, extra = {}) {
     node: "n1",
     usage: { cpu_percent: 10, memory_percent: 10, disk_percent: 0, cpu_millicores: 100, memory_bytes: 1 },
     net: null,
-    pvc: null,
+    volumes: [],
     ...extra,
   };
 }
@@ -606,4 +607,31 @@ test("update banner visibility respects dismissed version, error dismissal, and 
   assert.equal(showUpdateBanner(), true);
   dismissUpdateError();
   assert.equal(showUpdateBanner(), false);
+});
+
+test("a pod is rated by its fullest volume, with or without a metrics sample", () => {
+  const volumes = [
+    { claim: "data-db-1", usage: { used_bytes: 100, capacity_bytes: 1000 } },
+    { claim: "wal-db-1", usage: { used_bytes: 95, capacity_bytes: 100 } },
+    { claim: "unread", usage: null },
+  ];
+  assert.equal(podDiskPercent(pod("db-1", { volumes })), 95);
+  assert.equal(podDiskPercent(pod("db-1", { volumes: [volumes[2]] })), null);
+  assert.equal(podDiskPercent(pod("web-1")), null);
+
+  const namespaces = [{ name: "s3", pods: [pod("db-1", { volumes }), pod("db-2", { volumes, usage: null })] }];
+  ingestMetrics({ servers: [cluster({ namespaces })] });
+
+  assert.equal(clusterLevel("prod"), "crit");
+  const items = attention();
+  assert.deepEqual(items.map((i) => i.title), ["db-1 is near its ceiling", "db-2 is near its ceiling"]);
+  assert.ok(items.every((i) => i.detail.endsWith("disk 95%")), items[0].detail);
+});
+
+test("a full node disk counts without a metrics sample", () => {
+  const disk = { used_bytes: 95, capacity_bytes: 100 };
+  ingestMetrics({ servers: [cluster({ nodes: [node("n1", { usage: null, disk })], namespaces: [] })] });
+
+  assert.equal(clusterLevel("prod"), "crit");
+  assert.ok(attention()[0].detail.endsWith("disk 95%"));
 });

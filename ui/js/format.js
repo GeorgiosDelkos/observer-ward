@@ -51,6 +51,11 @@ export function percentText(percent) {
   return String(Math.round(clamped));
 }
 
+/** How full a `{ used_bytes, capacity_bytes }` is, as a percentage. */
+export function fullPercent(disk) {
+  return disk.capacity_bytes > 0 ? (disk.used_bytes / disk.capacity_bytes) * 100 : 0;
+}
+
 /** "250m" below one core, "1.4c" from one core. */
 export function cores(millicores) {
   if (millicores >= 1000) {
@@ -68,18 +73,16 @@ export function ofCeiling(used, ceiling, unit) {
   return `${unit(used)} of ${unit(ceiling.amount)} · ${ceiling.source}`;
 }
 
-/** Bytes as the largest unit that keeps a short number: "512M", "1.4G", "4.5T". */
+/** Bytes as the largest unit that keeps a short number: "512M", "1.4G", "536G", "4.5T". */
 export function bytesShort(bytes) {
   if (!bytes || bytes <= 0) {
     return "0";
   }
-  if (bytes >= TIB) {
-    return `${(bytes / TIB).toFixed(1)}T`;
+  if (bytes < GIB) {
+    return `${Math.round(bytes / KIB ** 2)}M`;
   }
-  if (bytes >= GIB) {
-    return `${(bytes / GIB).toFixed(1)}G`;
-  }
-  return `${Math.round(bytes / KIB ** 2)}M`;
+  const [value, unit] = sized(bytes);
+  return `${value}${unit[0]}`;
 }
 
 /** Human-readable transfer size for update downloads: "0 B", "420 KB", "4.8 MB". */

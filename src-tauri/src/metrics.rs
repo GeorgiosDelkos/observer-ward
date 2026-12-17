@@ -45,6 +45,15 @@ impl ServerReport {
             ServerReport::Ssh { name, .. } | ServerReport::K8s { name, .. } => name,
         }
     }
+
+    /// Why the server is offline, `None` while it is online.
+    #[must_use]
+    pub(crate) fn offline_error(&self) -> Option<&str> {
+        match self {
+            ServerReport::Ssh { health, .. } => health.offline_error(),
+            ServerReport::K8s { health, .. } => health.offline_error(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +69,15 @@ pub(crate) enum Health<T> {
         /// `k8s_login` command) may bring it back. Always false for hosts.
         needs_login: bool,
     },
+}
+
+impl<T> Health<T> {
+    fn offline_error(&self) -> Option<&str> {
+        match self {
+            Health::Offline { error, .. } => Some(error),
+            Health::Online { .. } => None,
+        }
+    }
 }
 
 /// The three percentages every card shows as bars.
@@ -305,6 +323,27 @@ pub(crate) struct NodeMetrics {
     pub(crate) disk: Option<Capacity>,
 }
 
+impl NodeMetrics {
+    /// What the node is rated by: its sample, or its disk alone while
+    /// metrics-server has no sample for it.
+    #[must_use]
+    pub(crate) fn rated_usage(&self) -> Option<Usage> {
+        let disk = self.disk.as_ref().map(Capacity::percent);
+        rated(self.usage.map(|sample| sample.usage), disk)
+    }
+}
+
+/// `sample`, which counts the disk already, or `disk_percent` alone without
+/// one: a full disk matters whether or not metrics-server answers.
+fn rated(sample: Option<Usage>, disk_percent: Option<f64>) -> Option<Usage> {
+    sample.or_else(|| {
+        Some(Usage {
+            disk_percent: disk_percent?,
+            ..Usage::default()
+        })
+    })
+}
+
 /// A node condition that is `True` when something is wrong. Serialized
 /// with Kubernetes' own spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -421,6 +460,10 @@ pub(crate) struct PvcSummary {
     /// Reported capacity or requested storage (e.g. `10Gi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capacity: Option<String>,
+    /// `None` while no running pod mounts the claim, or when its usage
+    /// cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<Capacity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -440,8 +483,37 @@ pub(crate) struct PodMetrics {
     /// `None` when metrics-server has no sample for the pod yet.
     pub(crate) usage: Option<PodUsage>,
     pub(crate) net: Option<NetRate>,
-    /// Summed over the pod's PVC-backed volumes; `None` without any.
-    pub(crate) pvc: Option<Capacity>,
+    /// The volume claims the pod mounts, each once, in spec order.
+    pub(crate) volumes: Vec<PodVolume>,
+}
+
+impl PodMetrics {
+    /// What the pod is rated by: its sample with its fullest volume as disk,
+    /// or the volume alone while metrics-server has no sample for it.
+    #[must_use]
+    pub(crate) fn rated_usage(&self) -> Option<Usage> {
+        let disk = fullest_percent(&self.volumes);
+        rated(self.usage.map(|sample| sample.usage), disk)
+    }
+}
+
+/// One persistent volume claim a pod mounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PodVolume {
+    pub(crate) claim: String,
+    /// `None` when neither the kubelet nor Prometheus reports the claim.
+    pub(crate) usage: Option<Capacity>,
+}
+
+/// The percentage of the fullest of `volumes`, `None` when none reports
+/// usage. Never their sum: a full WAL volume would disappear behind a large
+/// data volume, and it stops the database all the same.
+#[must_use]
+pub(crate) fn fullest_percent(volumes: &[PodVolume]) -> Option<f64> {
+    volumes
+        .iter()
+        .filter_map(|volume| volume.usage.as_ref().map(Capacity::percent))
+        .max_by(f64::total_cmp)
 }
 
 /// Usage from a metrics-server sample, as percentages and raw values.
@@ -646,14 +718,14 @@ pub(crate) fn online_usage(reports: &[ServerReport]) -> impl Iterator<Item = (St
                         &[]
                     };
                     for node in nodes {
-                        if let Some(usage) = node.usage {
-                            entries.push((format!("{name} node {}", node.name), usage.usage));
+                        if let Some(usage) = node.rated_usage() {
+                            entries.push((format!("{name} node {}", node.name), usage));
                         }
                     }
                 }
                 for (namespace, pod) in metrics.pods() {
-                    if let Some(usage) = pod.usage {
-                        entries.push((format!("{name}/{namespace}/{}", pod.name), usage.usage));
+                    if let Some(usage) = pod.rated_usage() {
+                        entries.push((format!("{name}/{namespace}/{}", pod.name), usage));
                     }
                 }
             }
@@ -697,9 +769,9 @@ pub(crate) fn worst_level_with(reports: &[ServerReport], thresholds: Thresholds)
                             return MetricLevel::Crit;
                         }
                         if capacity.nodes.len() > 1
-                            && let Some(usage) = node.usage
+                            && let Some(usage) = node.rated_usage()
                         {
-                            worst = max_usage_level(worst, usage.usage, thresholds);
+                            worst = max_usage_level(worst, usage, thresholds);
                         }
                     }
                 }
@@ -712,8 +784,8 @@ pub(crate) fn worst_level_with(reports: &[ServerReport], thresholds: Thresholds)
                             worst = worst.max(MetricLevel::Warn);
                         }
                     }
-                    if let Some(usage) = pod.usage {
-                        worst = max_usage_level(worst, usage.usage, thresholds);
+                    if let Some(usage) = pod.rated_usage() {
+                        worst = max_usage_level(worst, usage, thresholds);
                     }
                 }
                 for namespace in &metrics.namespaces {
@@ -934,7 +1006,7 @@ pub(crate) mod tests {
                 },
             }),
             net: None,
-            pvc: None,
+            volumes: Vec::new(),
         }
     }
 
@@ -1212,6 +1284,30 @@ pub(crate) mod tests {
             ["prod", "prod/default/web"],
             "a lone node is the cluster total"
         );
+    }
+
+    #[test]
+    fn a_full_disk_counts_without_a_metrics_sample() {
+        let full = Capacity {
+            used_bytes: 95,
+            capacity_bytes: 100,
+        };
+        let mut db = pod("db-0", 0, None);
+        db.volumes = vec![PodVolume {
+            claim: "data-db-0".to_string(),
+            usage: Some(full),
+        }];
+        let reports = [cluster("prod", Usage::default(), Some(vec![db]))];
+        assert_eq!(worst_level(&reports), MetricLevel::Crit, "a pod's volume");
+        let labels: Vec<String> = online_usage(&reports).map(|(label, _)| label).collect();
+        assert_eq!(labels, ["prod", "prod/default/db-0"]);
+
+        let mut report = cluster("prod", Usage::default(), None);
+        let mut unsampled = node("n1", Usage::default());
+        unsampled.usage = None;
+        unsampled.disk = Some(full);
+        *nodes_mut(&mut report) = vec![unsampled, node("n2", Usage::default())];
+        assert_eq!(worst_level(&[report]), MetricLevel::Crit, "a node's disk");
     }
 
     #[test]

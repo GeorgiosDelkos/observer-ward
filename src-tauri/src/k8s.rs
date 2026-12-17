@@ -21,8 +21,8 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::config::{K8sTarget, PrometheusService};
 use crate::metrics::{
-    ClusterCapacity, ClusterMetrics, NamespaceMetrics, NamespaceResources, NetRate, NetSample,
-    NodeMetrics, PodMetrics, Requested, ResourceUsage, Resources, Usage,
+    ClusterCapacity, ClusterMetrics, NamespaceMetrics, NamespaceResources, NetSample, NodeMetrics,
+    PodMetrics, Requested, ResourceUsage, Resources, Usage,
 };
 
 mod discover;
@@ -46,11 +46,11 @@ pub(crate) use exec_auth::{login, stderr_summary};
 pub(crate) use kubeconfig::{KubeconfigSummary, inspect, validate_server};
 
 use events::fetch_pod_events;
-use figures::{HostFigures, NamespaceFigures, PvcUsage, rates_since};
+use figures::{HostFigures, NamespaceFigures, rates_since, total_rate};
 use jobs::{JobList, JobOwners, list_job_owners};
 use metrics_api::{NodeMetrics as NodeMetricsSample, PodMetrics as PodMetricsSample};
 use nodes::{NodeItem, node_metrics, node_totals};
-use pods::{PodContext, PodItem, assemble_pods, jobs_of, pvc_by_pod};
+use pods::{PodContext, PodItem, assemble_pods, jobs_of};
 use quantity::{parse_cpu_quantity, parse_memory_quantity};
 use requests::{ClusterPods, RequestList, fetch_cluster_pods};
 use resources::{ClusterResources, ResourceRefusals, ServiceItem};
@@ -554,7 +554,6 @@ impl K8sBackend {
                 false,
                 &[],
                 watched,
-                None,
                 limit,
             ),
         );
@@ -715,7 +714,6 @@ impl K8sBackend {
                 stats_refused,
                 node_names,
                 watched,
-                None,
                 limit,
             )),
             fetch_node_usage(client, skip_node_metrics, limit),
@@ -1060,18 +1058,9 @@ impl K8sBackend {
         let node_samples = extract_node_network(stats);
         let node_rates = rates_since(&node_samples, &self.prev_node_net);
         self.prev_node_net = node_samples;
-        let cluster_net = (!node_rates.is_empty()).then(|| {
-            node_rates
-                .values()
-                .fold(NetRate::default(), |total, rate| NetRate {
-                    rx_bytes_per_sec: total.rx_bytes_per_sec.saturating_add(rate.rx_bytes_per_sec),
-                    tx_bytes_per_sec: total.tx_bytes_per_sec.saturating_add(rate.tx_bytes_per_sec),
-                })
-        });
-
         let mut figures = HostFigures {
             node_disks: node_disks(stats),
-            cluster_net,
+            cluster_net: total_rate(&node_rates),
             namespaces: HashMap::with_capacity(watched.len()),
         };
 
@@ -1086,7 +1075,7 @@ impl K8sBackend {
                 namespace.clone(),
                 NamespaceFigures {
                     pod_net,
-                    pvc: PvcUsage::ByPod(pod_stats.pod_pvc),
+                    pvc: pod_stats.pvc,
                 },
             );
         }
@@ -1167,9 +1156,15 @@ impl K8sBackend {
             pods,
             events,
             events_forbidden,
-            resources,
+            mut resources,
             resources_refused,
         } = listing;
+        let figures = figures.namespaces.get(&name);
+        if let (Some(resources), Some(figures)) = (&mut resources, figures) {
+            for claim in &mut resources.pvcs {
+                claim.usage = figures.pvc.get(&claim.name).copied();
+            }
+        }
         {
             let state = self.namespaces.entry(name.clone()).or_default();
             state.resources_refused = resources_refused;
@@ -1194,7 +1189,6 @@ impl K8sBackend {
                         .refused
                         .set(NamespaceRefusals::POD_METRICS);
                 }
-                let figures = figures.namespaces.get(&name);
                 Some(self.pod_cards(
                     &name,
                     &samples,
@@ -1327,14 +1321,6 @@ impl K8sBackend {
     ) -> Vec<PodMetrics> {
         let none = NamespaceFigures::default();
         let figures = figures.unwrap_or(&none);
-        let by_claim;
-        let pvc = match &figures.pvc {
-            PvcUsage::ByPod(pvc) => pvc,
-            PvcUsage::ByClaim(claims) => {
-                by_claim = pvc_by_pod(specs, claims);
-                &by_claim
-            }
-        };
         let unhidden = BTreeSet::new();
         let hidden = self
             .target
@@ -1348,7 +1334,7 @@ impl K8sBackend {
             &PodContext {
                 nodes,
                 cluster_allocatable,
-                pvc,
+                pvc: &figures.pvc,
                 net: &figures.pod_net,
                 events,
                 hidden,
@@ -1415,10 +1401,6 @@ async fn list_nodes(
 /// Optionally run Prometheus auto-discovery, then fetch host figures from
 /// Prometheus or kubelet stats. Returns `(discovered, host_source)` where
 /// `discovered` is `Some(found)` when discovery ran on this poll.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper coordinating concurrent host figure acquisition"
-)]
 async fn fetch_host_with_discovery(
     client: &Client,
     existing_prom: Option<PrometheusService>,
@@ -1426,14 +1408,12 @@ async fn fetch_host_with_discovery(
     stats_refused: bool,
     node_names: &[String],
     watched: &[String],
-    prefetched_services: Option<&[ServiceItem]>,
     limit: &Arc<Semaphore>,
 ) -> (DiscoveryOutcome, HostSource) {
     let (discovered, service) = if let Some(service) = existing_prom {
         (DiscoveryOutcome::Skipped, Some(service))
     } else if probe_prom {
-        let found =
-            discover::discover_prometheus(client, watched, prefetched_services, limit).await;
+        let found = discover::discover_prometheus(client, watched, None, limit).await;
         (DiscoveryOutcome::from(found.clone()), found)
     } else {
         (DiscoveryOutcome::Skipped, None)
@@ -1648,14 +1628,14 @@ async fn fetch_namespaces(
             };
             let resources_fut = async {
                 if opt.collect_resources {
-                    resources::fetch_namespace_resources(
+                    Box::pin(resources::fetch_namespace_resources(
                         &client,
                         &name,
                         opt.resources_refused,
                         opt.resources_covered,
                         opt.resources_base,
                         &req_limit,
-                    )
+                    ))
                     .await
                 } else {
                     (None, opt.resources_refused)
@@ -1893,7 +1873,7 @@ mod tests {
 
     use super::*;
     use crate::config::{K8sTarget, PrometheusService, WatchedNamespace};
-    use crate::metrics::Capacity;
+    use crate::metrics::{Capacity, NetRate};
 
     #[tokio::test]
     async fn join_ordered_keeps_input_order_and_reports_panics_in_place() {
@@ -1942,6 +1922,19 @@ current-context: "local"
         std::fs::write(&path, kubeconfig).expect("write test kubeconfig");
 
         connect(Some(path), "local").await.expect("client builds");
+    }
+
+    /// rustls sends a key share only for its first group, and by default lists
+    /// the hybrid last, so a server would pick a classical exchange. The
+    /// `prefer-post-quantum` feature puts it first for every TLS client here:
+    /// kube, Grafana and the updater share this provider.
+    #[test]
+    fn tls_offers_post_quantum_key_exchange_first() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
     }
 
     /// The request lines a stub API server has seen.
@@ -2134,10 +2127,7 @@ current-context: "local"
             Some((10, 20))
         );
         assert_eq!(default.pod_net.len(), 1, "unwatched namespace left out");
-        let PvcUsage::ByClaim(claims) = &default.pvc else {
-            unreachable!("Prometheus reports usage per claim");
-        };
-        assert_eq!(claims["data"].capacity_bytes, 30);
+        assert_eq!(default.pvc["data"].capacity_bytes, 30);
 
         let seen = seen.lock().expect("stub log lock");
         assert!(
@@ -2184,7 +2174,7 @@ current-context: "local"
         assert_eq!(reading.figures.node_disks.len(), 1, "node disks still read");
         let default = &reading.figures.namespaces["default"];
         assert_eq!(default.pod_net.len(), 1, "pod network still read");
-        assert!(matches!(&default.pvc, PvcUsage::ByClaim(claims) if claims.is_empty()));
+        assert!(default.pvc.is_empty());
     }
 
     /// Pod `web` in `default`, mounting claim `data`.
@@ -2229,7 +2219,9 @@ current-context: "local"
         assert_eq!(capacity.net.map(|n| n.tx_bytes_per_sec), Some(2000));
         // The claim reaches the pod through its spec.
         let pods = metrics.namespaces[0].pods.as_deref().expect("pods listed");
-        assert_eq!(pods[0].pvc.map(|c| c.capacity_bytes), Some(30));
+        let volume = &pods[0].volumes[0];
+        assert_eq!(volume.claim, "data");
+        assert_eq!(volume.usage.map(|c| c.capacity_bytes), Some(30));
         assert_eq!(pods[0].net.map(|n| n.rx_bytes_per_sec), Some(10));
         let seen = seen.lock().expect("stub log lock");
         assert!(

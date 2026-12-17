@@ -656,11 +656,7 @@ pub(crate) async fn open_pod_logs(
     previous: Option<bool>,
 ) -> CommandResult<()> {
     let config = store.snapshot().await;
-    let target = match config.server(&server) {
-        Some(ServerConfig::K8s(target)) => target,
-        Some(ServerConfig::Ssh(_)) => return Err(wrong_kind(server, "a Kubernetes")),
-        None => return Err(CommandError::UnknownServer(server)),
-    };
+    let target = cluster_target(&config, &server)?;
     if target.namespace(&namespace).is_none()
         && target.auto_discover != Some(true)
         && !discovered_namespace(&latest, &server, &namespace)
@@ -696,15 +692,19 @@ pub(crate) async fn k8s_login(
     server: String,
 ) -> CommandResult<()> {
     let config = store.snapshot().await;
-    let target = match config.server(&server) {
-        Some(ServerConfig::K8s(target)) => target,
-        Some(ServerConfig::Ssh(_)) => return Err(wrong_kind(server, "a Kubernetes")),
-        None => return Err(CommandError::UnknownServer(server)),
-    };
+    let target = cluster_target(&config, &server)?;
     k8s::login(target.kubeconfig.clone(), target.context.clone()).await?;
     retry.0.request(target.name.clone());
     wake.0.notify_one();
     Ok(())
+}
+
+fn cluster_target<'c>(config: &'c AppConfig, server: &str) -> CommandResult<&'c K8sTarget> {
+    match config.server(server) {
+        Some(ServerConfig::K8s(target)) => Ok(target),
+        Some(ServerConfig::Ssh(_)) => Err(wrong_kind(server.to_string(), "a Kubernetes")),
+        None => Err(CommandError::UnknownServer(server.to_string())),
+    }
 }
 
 fn wrong_kind(name: String, expected: &'static str) -> CommandError {

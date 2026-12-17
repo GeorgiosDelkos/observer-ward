@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
-import { dismissUpdateVersion, ingestUpdate, setConfig, state } from "../../ui/js/model.js";
+import { dismissUpdateVersion, ingestMetrics, ingestUpdate, setConfig, state } from "../../ui/js/model.js";
 import {
   bottom,
+  clusterPage,
   filterNotifications,
   homePage,
   homeTop,
+  namespacePage,
   notificationsPage,
   notificationsTop,
 } from "../../ui/js/view.js";
@@ -184,4 +186,73 @@ test("homePage and bottom surface available updates, download/install/restart pr
   assert.ok(errHome.includes('data-action="dismiss-update-error"'));
   assert.ok(errHome.includes("Open GitHub Releases"));
   assert.equal(bottom([], [], "home").includes("gear-dot"), false);
+});
+
+/** A cluster whose Postgres pods mount `volumes` in namespace `db`. */
+function ingestPostgres(volumes, resources) {
+  setConfig({
+    servers: [{ type: "k8s", name: "prod", context: "prod", kubeconfig: null, namespaces: [{ name: "db" }, { name: "web" }] }],
+    grafana: null,
+  });
+  const base = {
+    status: "Running", restart_count: 0, start_time: null, last_event: null, node: "n1", net: null, usage: null,
+  };
+  ingestMetrics({
+    servers: [{
+      kind: "k8s",
+      name: "prod",
+      status: "online",
+      metrics: {
+        cpu_percent: 0, memory_percent: 0, disk_percent: 0, cpu_millicores: 0, memory_bytes: 0,
+        net: null, requested: null, disk: { used_bytes: 0, capacity_bytes: 0 },
+        nodes: [{
+          name: "n1", roles: [], ready: true, unschedulable: false, problems: [], kubelet_version: null,
+          allocatable: null, usage: null, disk: null,
+        }],
+        namespaces: [
+          { name: "db", pods: [{ ...base, name: "pg-1", workload: { kind: "Cluster", name: "pg" }, volumes }], resources },
+          { name: "web", pods: [{ ...base, name: "web-1", workload: { kind: "Deployment", name: "web" }, volumes: [] }] },
+        ],
+      },
+    }],
+  });
+}
+
+const GIB = 1024 ** 3;
+
+test("volume usage shows on the pod row, its detail, the node and the claim", () => {
+  const usage = { used_bytes: 72 * GIB, capacity_bytes: 100 * GIB };
+  const pvcs = [{ name: "pg-1", phase: "Bound", capacity: "100Gi", usage }, { name: "spare", phase: "Bound", capacity: "1Gi" }];
+  ingestPostgres([{ claim: "pg-1", usage }, { claim: "pg-1-wal", usage: null }], { pvcs });
+  const page = { page: "namespace", cluster: "prod", namespace: "db", tab: "pods", filter: "" };
+
+  const closed = namespacePage({ ...page, open: null });
+  assert.ok(closed.includes('<span class="label">Disk</span><b>72.0G</b>'));
+  assert.ok(closed.includes('class="r num warn" title="pg-1: 72.0 / 100 GiB\npg-1-wal: no usage reported">72%</span>'), closed);
+
+  // No CPU/memory sample: the disk still shows.
+  const open = namespacePage({ ...page, open: "pg-1" });
+  assert.ok(open.includes("No metrics sample for this pod yet."));
+  assert.ok(open.includes('<span class="label">DISK</span>'));
+  assert.ok(open.includes("<dt>Volumes</dt><dd>pg-1: 72.0 / 100 GiB<br>pg-1-wal: no usage reported</dd>"));
+
+  const resources = namespacePage({ ...page, tab: "resources", open: null });
+  assert.ok(resources.includes('title="72.0 / 100 GiB">72%</span>'));
+  assert.ok(resources.includes('title="no usage reported">–</span>'));
+
+  const node = clusterPage({ page: "cluster", cluster: "prod", tab: "nodes", open: "n1", filter: "" });
+  assert.ok(node.includes("db/pg-1 ·\u00a0disk\u00a072%"));
+  assert.ok(node.includes("<dt>Disk</dt><dd>no usage reported</dd>"));
+});
+
+test("unknown usage is a dash, never 0%, and pods without volumes get no disk column", () => {
+  ingestPostgres([{ claim: "pg-1", usage: null }]);
+  const page = { page: "namespace", cluster: "prod", tab: "pods", open: null, filter: "" };
+
+  assert.ok(namespacePage({ ...page, namespace: "db" }).includes('title="pg-1: no usage reported">–</span>'));
+  assert.equal(namespacePage({ ...page, namespace: "web" }).includes("Disk"), false);
+
+  const nodes = clusterPage({ page: "cluster", cluster: "prod", tab: "nodes", open: null, filter: "" });
+  assert.equal(nodes.includes('class="micro"><i class="ok" style="width:0%"'), false);
+  assert.equal(homePage().includes("disk 0%"), false);
 });

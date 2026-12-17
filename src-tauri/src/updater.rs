@@ -169,6 +169,19 @@ impl UpdateManager {
         next
     }
 
+    /// Show `err` in the UI and hand it back for the caller to return.
+    fn fail(&self, app: &AppHandle, err: UpdateError, release_url: String) -> UpdateError {
+        let message = err.to_string();
+        self.set_phase(
+            app,
+            UpdatePhase::Error {
+                message,
+                release_url,
+            },
+        );
+        err
+    }
+
     /// Check GitHub Releases for a newer signed version.
     ///
     /// When `interactive` is `false` (scheduled background check), transient
@@ -255,15 +268,8 @@ impl UpdateManager {
                 Err(UpdateError::AlreadyUpToDate)
             }
             Err(err) => {
-                let message = friendly_error(&err);
-                self.set_phase(
-                    app,
-                    UpdatePhase::Error {
-                        message: message.clone(),
-                        release_url: release_url_for(None),
-                    },
-                );
-                Err(UpdateError::Failed(message))
+                let err = UpdateError::Failed(friendly_error(&err));
+                Err(self.fail(app, err, release_url_for(None)))
             }
         }
     }
@@ -284,15 +290,7 @@ impl UpdateManager {
 
         #[cfg(target_os = "macos")]
         if !running_from_macos_app_bundle() {
-            let err = UpdateError::Unbundled;
-            self.set_phase(
-                app,
-                UpdatePhase::Error {
-                    message: err.to_string(),
-                    release_url,
-                },
-            );
-            return Err(err);
+            return Err(self.fail(app, UpdateError::Unbundled, release_url));
         }
 
         let bytes = self
@@ -335,15 +333,8 @@ impl UpdateManager {
             }
             Err(err) => {
                 tracing::warn!("update v{version} install failed: {}", error_chain(&err));
-                let message = friendly_error(&err);
-                self.set_phase(
-                    app,
-                    UpdatePhase::Error {
-                        message: message.clone(),
-                        release_url,
-                    },
-                );
-                Err(UpdateError::Failed(message))
+                let err = UpdateError::Failed(friendly_error(&err));
+                Err(self.fail(app, err, release_url))
             }
         }
     }
@@ -399,27 +390,12 @@ impl UpdateManager {
             Ok(Ok(bytes)) => Ok(bytes),
             Ok(Err(err)) => {
                 tracing::warn!("update v{version} download failed: {}", error_chain(&err));
-                let message = friendly_error(&err);
-                self.set_phase(
-                    app,
-                    UpdatePhase::Error {
-                        message: message.clone(),
-                        release_url: release_url.to_string(),
-                    },
-                );
-                Err(UpdateError::Failed(message))
+                let err = UpdateError::Failed(friendly_error(&err));
+                Err(self.fail(app, err, release_url.to_string()))
             }
             Err(_) => {
                 tracing::warn!("update v{version} download timed out");
-                let err = UpdateError::DownloadTimeout;
-                self.set_phase(
-                    app,
-                    UpdatePhase::Error {
-                        message: err.to_string(),
-                        release_url: release_url.to_string(),
-                    },
-                );
-                Err(err)
+                Err(self.fail(app, UpdateError::DownloadTimeout, release_url.to_string()))
             }
         }
     }

@@ -291,7 +291,7 @@ function animate(direction) {
   els.page.classList.add(direction);
 }
 
-/** Fit the window to its content, between MIN_HEIGHT and MAX_HEIGHT. */
+/** Show the filter bar on pages that can filter, with a placeholder for what it filters. */
 function syncFilterBar(hasNotifs = true) {
   const canFilter = FILTER_PAGES.has(nav.page) && (nav.page !== "notifications" || hasNotifs);
   const show = canFilter && (nav.filterOpen || nav.filter.length > 0);
@@ -328,6 +328,7 @@ function clearFilter() {
   }
 }
 
+/** Fit the window to its content, between MIN_HEIGHT and MAX_HEIGHT. */
 function resize() {
   const chrome = els.top.offsetHeight + els.filterBar.offsetHeight + els.bottom.offsetHeight;
   const pagePad = parseFloat(getComputedStyle(els.page).paddingBottom) || 0;

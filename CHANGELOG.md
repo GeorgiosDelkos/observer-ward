@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Namespace pages show how full each pod's volumes are: a Disk column (the fullest volume of the pod), the bytes used across the namespace in the summary, one line per claim in the opened pod, and a percentage per claim in the Volumes list. This covers Ceph RBD and CephFS claims, and Postgres clusters with separate data and WAL volumes
+- A node's pod list shows each pod's disk use
+- TLS connections (Kubernetes, Grafana) offer the post-quantum hybrid `X25519MLKEM768` first
+- A warning in the log when an SSH host negotiates a key exchange that is not post-quantum
+
+### Changed
+
+- `metrics-update` payload: a pod has `volumes` (each `{ claim, usage }`) instead of `pvc`, and each entry of the namespace's `pvcs` has `usage`
+- A volume that nothing measured shows "–" instead of 0%
+- russh 0.66 and the other Rust dependencies of the group update. russh 0.66 puts each algorithm behind a Cargo feature, so ML-KEM, ECDSA and AES are now named explicitly
+
+### Fixed
+
+- A pod's volumes were added together, so a full WAL volume could stay green. The fullest volume now decides
+- A full volume or node disk now colours the pod or node in the popover, as it already did the tray, also when the metrics API has no CPU and memory sample
+- Offline notifications for clusters use the display name
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

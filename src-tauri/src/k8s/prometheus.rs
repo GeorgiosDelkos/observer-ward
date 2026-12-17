@@ -35,15 +35,15 @@ use crate::config::PrometheusService;
 use crate::metrics::{Capacity, NetRate};
 
 use super::K8sError;
-use super::figures::{HostFigures, NamespaceFigures, PvcUsage};
+use super::figures::{HostFigures, NamespaceFigures, total_rate};
 
 /// Per-query budget for Prometheus instant queries. Disk, network, and PVC
 /// figures are optional, so a slow Prometheus must not push the cluster poll
 /// past its overall timeout and take the cluster offline.
 const PROMETHEUS_BUDGET: Duration = Duration::from_secs(8);
 
-/// Maximum byte length of the `namespace=~` regex before falling back to
-/// unscoped `namespace!=""` queries (filtered client-side). Keeps `GET` URLs
+/// Maximum byte length of the `namespace=~` regex before matching every
+/// namespace instead (results are filtered client-side). Keeps `GET` URLs
 /// well below API-server / proxy limits while preserving read-only `get` RBAC
 /// on `services/proxy` (`POST` would require `create`).
 const MAX_NAMESPACE_REGEX_LEN: usize = 1500;
@@ -74,15 +74,6 @@ const POD_TX: &str = r#"max by (namespace, pod) (rate(container_network_transmit
 const PVC_USED: &str = r"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace=~`{namespaces}`})";
 const PVC_CAPACITY: &str = r"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes{namespace=~`{namespaces}`})";
 
-/// Unscoped fallbacks used when the namespace regex exceeds
-/// [`MAX_NAMESPACE_REGEX_LEN`]; results are filtered to watched namespaces in
-/// Rust.
-const POD_RX_ALL: &str = r#"max by (namespace, pod) (rate(container_network_receive_bytes_total{interface="eth0",namespace!=""}[5m]))"#;
-const POD_TX_ALL: &str = r#"max by (namespace, pod) (rate(container_network_transmit_bytes_total{interface="eth0",namespace!=""}[5m]))"#;
-const PVC_USED_ALL: &str =
-    r#"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes{namespace!=""})"#;
-const PVC_CAPACITY_ALL: &str = r#"max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes{namespace!=""})"#;
-
 /// What one poll read from Prometheus: the figures of every query that
 /// answered, and the first failure if any did not. A failed query leaves
 /// only its own figures out.
@@ -109,7 +100,9 @@ pub(super) async fn host_figures(
     namespaces: &[String],
 ) -> Reading {
     let watched = namespace_regex(namespaces);
-    let (pod_rx, pod_tx, pvc_used, pvc_capacity) = namespace_queries(&watched);
+    let scoped = |query: &str| query.replace("{namespaces}", &watched);
+    let (pod_rx, pod_tx) = (scoped(POD_RX), scoped(POD_TX));
+    let (pvc_used, pvc_capacity) = (scoped(PVC_USED), scoped(PVC_CAPACITY));
     let node_query = |promql| query_if(!nodes.is_empty(), client, service, promql);
     let namespace_query = |promql| query_if(!watched.is_empty(), client, service, promql);
 
@@ -158,7 +151,7 @@ pub(super) async fn host_figures(
     let empty = HashMap::new();
     let mut figures = HostFigures {
         node_disks,
-        cluster_net: total(&node_net),
+        cluster_net: total_rate(&node_net),
         namespaces: HashMap::with_capacity(namespaces.len()),
     };
     for namespace in namespaces {
@@ -170,33 +163,11 @@ pub(super) async fn host_figures(
             namespace.clone(),
             NamespaceFigures {
                 pod_net: rates(rx, tx),
-                pvc: PvcUsage::ByClaim(capacities(used, cap)),
+                pvc: capacities(used, cap),
             },
         );
     }
     Reading { figures, failure }
-}
-
-/// Build the four per-namespace `PromQL` queries. Falls back to unscoped
-/// `namespace!=""` queries when the namespace alternation would push `GET`
-/// URLs past [`MAX_NAMESPACE_REGEX_LEN`].
-fn namespace_queries(watched_regex: &str) -> (String, String, String, String) {
-    if watched_regex.len() > MAX_NAMESPACE_REGEX_LEN {
-        (
-            POD_RX_ALL.to_string(),
-            POD_TX_ALL.to_string(),
-            PVC_USED_ALL.to_string(),
-            PVC_CAPACITY_ALL.to_string(),
-        )
-    } else {
-        let scoped = |query: &str| query.replace("{namespaces}", watched_regex);
-        (
-            scoped(POD_RX),
-            scoped(POD_TX),
-            scoped(PVC_USED),
-            scoped(PVC_CAPACITY),
-        )
-    }
 }
 
 /// Single-pass O(samples) grouping into `namespace -> (key -> bytes)` for
@@ -349,7 +320,8 @@ pub(super) async fn probe(client: &Client, service: &PrometheusService) -> bool 
 /// (backtick) query string, with regex metacharacters backslash-escaped.
 /// Prometheus anchors such matchers itself. A name containing a backtick
 /// cannot be written in a raw string and is left out; Kubernetes names
-/// never contain one.
+/// never contain one. An alternation past [`MAX_NAMESPACE_REGEX_LEN`] becomes
+/// a match for every namespace.
 fn namespace_regex(namespaces: &[String]) -> String {
     let escaped: Vec<String> = namespaces
         .iter()
@@ -364,7 +336,12 @@ fn namespace_regex(namespaces: &[String]) -> String {
                 .collect()
         })
         .collect();
-    escaped.join("|")
+    let regex = escaped.join("|");
+    if regex.len() > MAX_NAMESPACE_REGEX_LEN {
+        ".+".to_string()
+    } else {
+        regex
+    }
 }
 
 /// Each sample's value keyed by its `key` label; samples without the label
@@ -406,19 +383,6 @@ fn rates(rx: &HashMap<String, u64>, tx: &HashMap<String, u64>) -> HashMap<String
             ))
         })
         .collect()
-}
-
-/// All nodes' throughput together, or `None` when no node reported both
-/// directions.
-fn total(per_node: &HashMap<String, NetRate>) -> Option<NetRate> {
-    (!per_node.is_empty()).then(|| {
-        per_node
-            .values()
-            .fold(NetRate::default(), |total, node| NetRate {
-                rx_bytes_per_sec: total.rx_bytes_per_sec.saturating_add(node.rx_bytes_per_sec),
-                tx_bytes_per_sec: total.tx_bytes_per_sec.saturating_add(node.tx_bytes_per_sec),
-            })
-    })
 }
 
 #[cfg(test)]
@@ -508,16 +472,11 @@ mod tests {
     }
 
     #[test]
-    fn long_namespace_regex_falls_back_to_unscoped_queries() {
-        let small = super::namespace_queries("default|prod");
-        assert!(small.0.contains("namespace=~`default|prod`"));
-
-        let huge_regex = (0..120)
+    fn a_long_namespace_list_matches_every_namespace() {
+        let names: Vec<String> = (0..120)
             .map(|i| format!("team-service-namespace-{i:03}"))
-            .collect::<Vec<_>>()
-            .join("|");
-        let fallback = super::namespace_queries(&huge_regex);
-        assert!(fallback.0.contains(r#"namespace!="""#));
-        assert!(fallback.2.contains(r#"namespace!="""#));
+            .collect();
+
+        assert_eq!(namespace_regex(&names), ".+");
     }
 }
